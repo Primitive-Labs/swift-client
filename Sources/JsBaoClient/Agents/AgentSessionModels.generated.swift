@@ -11,7 +11,7 @@ import Foundation
 /// an app's own models never collide with these names.
 public enum AgentSessionModels {
     /// The generation of the `primitive:agentSession` type a session's db3 holds.
-    public static let schemaVersion: Double = 3
+    public static let schemaVersion: Double = 4
     /// The models of a session's db3.
     public static let modelNames: [String] = ["Session", "Member", "Turn", "Message", "Part", "ToolCall", "Step"]
 }
@@ -371,6 +371,11 @@ public struct AgentSessionRecord: Sendable, Equatable {
     public let createdAt: String?
     public let modifiedAt: String?
     public let deletingAt: String?
+    public let createTotalMs: Double?
+    public let createResolveMs: Double?
+    public let createDb3Ms: Double?
+    public let createBindMs: Double?
+    public let createRowsMs: Double?
     public let row: [String: JSONValue]
 
     /// Decode a row. `nil` when a required column is missing or does not read;
@@ -393,6 +398,11 @@ public struct AgentSessionRecord: Sendable, Equatable {
         self.createdAt = row["createdAt"]?.stringValue
         self.modifiedAt = row["modifiedAt"]?.stringValue
         self.deletingAt = row["deletingAt"]?.stringValue
+        self.createTotalMs = AgentSessionJSON.number(row["createTotalMs"])
+        self.createResolveMs = AgentSessionJSON.number(row["createResolveMs"])
+        self.createDb3Ms = AgentSessionJSON.number(row["createDb3Ms"])
+        self.createBindMs = AgentSessionJSON.number(row["createBindMs"])
+        self.createRowsMs = AgentSessionJSON.number(row["createRowsMs"])
         self.row = row
     }
 }
@@ -691,6 +701,9 @@ public struct AgentSessionStepRecord: Sendable, Equatable {
     public let errorCode: String?
     public let errorMessage: String?
     public let resolvedByUserId: String?
+    public let dispatchMs: Double?
+    public let authorizeMs: Double?
+    public let handlerMs: Double?
     public let row: [String: JSONValue]
 
     /// Decode a row. `nil` when a required column is missing or does not read;
@@ -731,6 +744,9 @@ public struct AgentSessionStepRecord: Sendable, Equatable {
         self.errorCode = row["errorCode"]?.stringValue
         self.errorMessage = row["errorMessage"]?.stringValue
         self.resolvedByUserId = row["resolvedByUserId"]?.stringValue
+        self.dispatchMs = AgentSessionJSON.number(row["dispatchMs"])
+        self.authorizeMs = AgentSessionJSON.number(row["authorizeMs"])
+        self.handlerMs = AgentSessionJSON.number(row["handlerMs"])
         self.row = row
     }
 }

@@ -109,6 +109,7 @@ final class TypedQueryCompileHermeticTests: XCTestCase {
             #"        public let bookedOn: Entry6270._DateFieldToken = .init("bookedOn")"#,
             #"        public let tags: Entry6270._StringSetFieldToken = .init("tags")"#,
             #"        public let memo: Entry6270._StringFieldToken = .init("memo")"#,
+            #"        public let embedding: Entry6270._VectorFieldToken = .init("embedding")"#,
             #"        public let status: Entry6270._EnumFieldToken<Status6270> = .init("status")"#,
             #"        public let `default`: Entry6270._NumberFieldToken = .init("default")"#,
             #"        public let dueAt: Entry6270._NumberFieldToken = .init("dueAt")"#,
@@ -117,7 +118,6 @@ final class TypedQueryCompileHermeticTests: XCTestCase {
         let block = "    public struct Fields: Sendable {\n" + tokens.joined(separator: "\n") + "\n    }\n"
         XCTAssertTrue(entry.contains(block), entry)
         XCTAssertTrue(entry.contains("\n    public static let fields = Fields()\n"), entry)
-        XCTAssertFalse(entry.contains("let embedding: Model"), "a vector field has no token")
 
         let account = try XCTUnwrap(files["Account6270.swift"])
         XCTAssertTrue(account.contains("    public struct Fields: Sendable {\n"
@@ -142,6 +142,91 @@ final class TypedQueryCompileHermeticTests: XCTestCase {
         let result = try typecheck(ledger: Self.refused)
         XCTAssertNotEqual(result.status, 0, result.output)
         XCTAssertEqual(errorLines(result.output, file: "usage.swift"), refuseLines(Self.refused), result.output)
+    }
+
+    // MARK: - Parity with the db3 query capability manifest (#6372)
+
+    /// The ledger's field of each db3 field kind the manifest names. Web's
+    /// `json` kind (and `ModelJSONField`) is not a db3 field kind, so it is
+    /// not probed.
+    private static let fieldOfKind: [String: String] = [
+        "string": "accountId", "number": "amount", "boolean": "cleared", "date": "bookedOn",
+        "id": "id", "stringset": "tags", "vector": "embedding",
+    ]
+
+    /// Each manifest operator's token method.
+    private static let methodOfOperator: [String: String] = [
+        "$eq": "eq", "$ne": "ne", "$in": "in", "$nin": "notIn", "$exists": "exists",
+        "$gt": "gt", "$gte": "gte", "$lt": "lt", "$lte": "lte",
+        "$startsWith": "startsWith", "$endsWith": "endsWith", "$containsText": "containsText",
+        "$contains": "contains", "$all": "all", "$size": "size",
+    ]
+
+    /// Each kind's value as a Swift literal; a kind that takes no value is probed with a string.
+    private static let scalarOfKind: [String: String] = [
+        "string": #""a""#, "number": "1", "boolean": "true", "date": #""2026-01-01""#,
+        "id": #""a""#, "stringset": #""a""#, "vector": #""a""#,
+    ]
+
+    /// A well-shaped operand of each manifest value class for a field of `kind`.
+    private static func operand(_ valueClass: String, kind: String) throws -> String {
+        let scalar = try XCTUnwrap(scalarOfKind[kind], kind)
+        switch valueClass {
+        case "field": return scalar
+        case "field-list": return "[\(scalar)]"
+        case "boolean": return "true"
+        case "string": return #""a""#
+        case "string-list": return #"["a"]"#
+        case "size": return "1"
+        default:
+            XCTFail("unknown value class \(valueClass)")
+            return ""
+        }
+    }
+
+    /// `tests/fixtures/db3-query-capabilities.generated.json`, which
+    /// `pnpm functions:profile` renders from the manifest.
+    private static func manifest() throws -> [String: Any] {
+        let url = packageRoot.deletingLastPathComponent().appending(path: "tests/fixtures/db3-query-capabilities.generated.json")
+        let data = try Data(contentsOf: url)
+        return try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    /// For every kind and operator row the manifest names, the token's method
+    /// compiles exactly when the manifest lists the pair; `isNull()` exactly
+    /// where the kind's shorthand takes `null`; a `Date` operand on the date
+    /// token never. No pair is excepted.
+    func testEachTokenTakesExactlyTheManifestsOperators() throws {
+        let manifest = try Self.manifest()
+        let kinds = try XCTUnwrap(manifest["kinds"] as? [String])
+        let rows = try XCTUnwrap(manifest["operators"] as? [[String: Any]])
+        let capabilities = try XCTUnwrap(manifest["capabilities"] as? [String: [String: Any]])
+        XCTAssertEqual(Set(kinds), Set(Self.fieldOfKind.keys), "the ledger has a field of every kind the manifest names")
+        var lines = ["import Foundation", "import JsBaoClient", "", "func parity() {", "    let f = Entry6270.fields"]
+        for kind in kinds {
+            let field = try XCTUnwrap(Self.fieldOfKind[kind])
+            let capability = try XCTUnwrap(capabilities[kind], kind)
+            let listed = try XCTUnwrap(capability["operators"] as? [String], kind)
+            for row in rows {
+                let op = try XCTUnwrap(row["operator"] as? String)
+                let method = try XCTUnwrap(Self.methodOfOperator[op], "no token method for \(op)")
+                let value = try Self.operand(try XCTUnwrap(row["value"] as? String), kind: kind)
+                lines.append("    _ = f.\(field).\(method)(\(value))" + (listed.contains(op) ? "" : " // REFUSE"))
+            }
+            let shorthand = try XCTUnwrap(capability["shorthand"] as? String, kind)
+            lines.append("    _ = f.\(field).isNull()" + (shorthand == "value" || shorthand == "null" ? "" : " // REFUSE"))
+        }
+        lines.append("    _ = f.bookedOn.eq(Date()) // REFUSE")
+        lines.append("    _ = f.bookedOn.gte(Date()) // REFUSE")
+        lines.append("    _ = f.bookedOn.in([Date()]) // REFUSE")
+        lines.append("}")
+        let usage = lines.joined(separator: "\n") + "\n"
+        let refused = refuseLines(usage)
+        let probes = lines.filter { $0.hasPrefix("    _ = f.") }.count
+        XCTAssertGreaterThan(refused.count, 0, "the usage file refuses nothing")
+        XCTAssertGreaterThan(probes - refused.count, 0, "the usage file accepts nothing")
+        let result = try typecheck(ledger: usage)
+        XCTAssertEqual(errorLines(result.output, file: "usage.swift"), refused, usage + "\n" + result.output)
     }
 
     func testAJSONFieldTakesExistsOnlyAndNoSort() throws {
@@ -414,6 +499,8 @@ final class TypedQueryCompileHermeticTests: XCTestCase {
             _ = f.tags.all(["a", "b"]); _ = f.tags.size(2); _ = f.tags.exists(false); _ = f.tags.startsWith("a"); _ = f.tags.isNull()
             _ = f.tags.size(.gt(1)); _ = f.tags.size(.gte(1), .lt(3)); _ = f.tags.size(.eq(0)); _ = f.tags.size(.ne(1)); _ = f.tags.size(.lte(2))
             _ = f.tags.all([])
+            _ = f.embedding.exists(); _ = f.embedding.exists(false)
+            let _: [Entry6270] = try Entry6270.query(where: .and([f.embedding.exists(), f.amount.gt(1)]))
             _ = f.default.lt(3); _ = f.dueAt.gte(1); _ = f.createdAt.gt(0)
             _ = ModelFilter<Entry6270>(unchecked: ["$search": "rent"])
             _ = ModelFilter<Entry6270>.and([])
@@ -498,7 +585,10 @@ final class TypedQueryCompileHermeticTests: XCTestCase {
             _ = try Entry6270.query(where: f.bookedOn.gt(Date())) // REFUSE
             _ = try Entry6270.query(where: f.bookedOn.in([Date()])) // REFUSE
             _ = try Entry6270.query(where: f.due.eq(1)) // REFUSE
-            _ = try Entry6270.query(where: f.embedding.exists()) // REFUSE
+            _ = try Entry6270.query(where: f.embedding.eq("x")) // REFUSE
+            _ = try Entry6270.query(where: f.embedding.isNull()) // REFUSE
+            _ = try Entry6270.query(where: f.embedding.size(1)) // REFUSE
+            _ = try Entry6270.query(where: nil, sort: [.asc(f.embedding)]) // REFUSE
             _ = try Entry6270.query(where: Account6270.fields.name.eq("x")) // REFUSE
             _ = try Account6270.query(where: Account6270.fields.createdAt.gt(0)) // REFUSE
             _ = try Entry6270.query(where: nil, sort: [.asc(Account6270.fields.name)]) // REFUSE

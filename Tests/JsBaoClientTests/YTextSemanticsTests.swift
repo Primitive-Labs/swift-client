@@ -3,7 +3,7 @@ import XCTest
 import YSwift
 import Yniffi
 
-/// Verifies YText semantics that the LiveText helper in primitive-app depends on.
+/// Verifies YText semantics that a LiveText-style string binding depends on.
 ///
 /// **Key finding: YText indices are UTF-16 code units** (matching Yjs's JS heritage),
 /// even though the Swift docstring on YText.insert(at:) says "UTF-8 buffer view".
@@ -256,9 +256,8 @@ final class YTextSemanticsTests: XCTestCase {
         }
     }
 
-    /// Inline copy of the StringEditDelta algorithm from primitive-app's LiveText —
-    /// kept here so this test stays self-contained against YText. If you change the
-    /// algorithm, update this and `Sources/PrimitiveApp/State/LiveText.swift` together.
+    /// Inline copy of the StringEditDelta algorithm a LiveText binding uses —
+    /// kept here so this test stays self-contained against YText.
     private func computeDelta(from old: String, to new: String) -> (start: Int, removeCount: Int, insert: String) {
         let oldUnits = Array(old.utf16)
         let newUnits = Array(new.utf16)

@@ -887,8 +887,10 @@ public final class JsBaoClient: @unchecked Sendable {
         self._resourceMetadata = ResourceMetadataAPI(transport: gatedTransport)
         #endif
         // Blob upload/download go through `Transport.requestData`, which
-        // returns the untouched response bytes.
-        self.blobBuckets = BlobBucketsAPI(transport: gatedTransport)
+        // returns the untouched response bytes. The bucket blob objects
+        // (`blobBuckets.blobs(_:)`) share the client's one blob manager: its
+        // queue, its stored uploads and its local copies.
+        self.blobBuckets = BlobBucketsAPI(transport: gatedTransport, blobManager: blobManager)
         self._databaseTypeConfigs = DatabaseTypeConfigsAPI(transport: gatedTransport)
         // Server functions ride the same transport, and post their own
         // control routes.
@@ -1849,7 +1851,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// Configure the process-wide default client that the codegen'd static
     /// query facade (`TodoRecord.query()`, `.count()`, `.findAll()`,
     /// `.subscribe(_:)`) reads. Call once after constructing your client —
-    /// in a `PrimitiveApp` host this is wired for you. Replacing it (e.g.
+    /// the template's `AppState` wires it for you. Replacing it (e.g.
     /// across a sign-out/sign-in) is allowed.
     /// - Stability: production
     public static func configureDefault(_ client: JsBaoClient) {
@@ -1884,8 +1886,8 @@ public final class JsBaoClient: @unchecked Sendable {
             preconditionFailure(
                 "No default JsBaoClient configured. Call " +
                 "JsBaoClient.configureDefault(client) at startup before " +
-                "using a generated Model.query()/count()/findAll(). In a " +
-                "PrimitiveApp host this is wired during initialize().",
+                "using a generated Model.query()/count()/findAll(). The " +
+                "template's AppState wires this during initialize().",
                 file: file, line: line
             )
         }

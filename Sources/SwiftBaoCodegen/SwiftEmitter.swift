@@ -627,11 +627,11 @@ struct SwiftEmitter {
     // MARK: - Field tokens
 
     /// Emit `Fields`, one typed token per field (`id` first, then the rest
-    /// in declaration order; a vector field has none), and `static let
+    /// in declaration order), and `static let
     /// fields`, which conform the model to `TypedQueryModel`. The token's
     /// type fixes the operators its field takes and their operand: a
     /// shared-enum field takes the enum as well as a `String`, and a JSON
-    /// field `exists` only. Each token names the field by its key, which a
+    /// or vector field `exists` only. Each token names the field by its key, which a
     /// renamed field's reads translate to the stored name.
     ///
     /// A token is declared with its type and built with `.init`: inside the
@@ -689,8 +689,7 @@ struct SwiftEmitter {
         return name
     }
 
-    /// The token type for a field, `nil` for a vector field, which a filter
-    /// cannot name.
+    /// The token type for a field.
     private func tokenType(_ fname: String, _ f: ParsedField, model: String) -> String? {
         if jsonDef(fname, f) != nil { return "\(model)._JSONFieldToken" }
         if let shared = sharedEnumName(fname, f) { return "\(model)._EnumFieldToken<\(shared)>" }
@@ -701,7 +700,7 @@ struct SwiftEmitter {
         case .date:      return "\(model)._DateFieldToken"
         case .id:        return "\(model)._IdFieldToken"
         case .stringset: return "\(model)._StringSetFieldToken"
-        case .vector:    return nil
+        case .vector:    return "\(model)._VectorFieldToken"
         }
     }
 

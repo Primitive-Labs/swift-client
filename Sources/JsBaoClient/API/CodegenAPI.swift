@@ -13,9 +13,9 @@ import Foundation
 /// ## Why a facade rather than `@_spi(Codegen)`
 ///
 /// SPI narrows *discoverability*, not access, and — decisively — it is not
-/// re-exported through `@_exported import JsBaoClient`. `PrimitiveApp`
-/// re-exports the client that way, so under SPI every scaffolded app's
-/// generated models would need their own `@_spi(Codegen) import JsBaoClient`,
+/// re-exported through `@_exported import JsBaoClient`. Behind a module that
+/// re-exports the client that way, an app's generated models would need
+/// their own `@_spi(Codegen) import JsBaoClient`,
 /// and any hand-written app code that touched one of these would fail with
 /// "cannot find in scope" rather than something a reader can act on. A plain
 /// namespace has neither problem.

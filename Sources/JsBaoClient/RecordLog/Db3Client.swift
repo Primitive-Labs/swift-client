@@ -10,7 +10,13 @@ extension JsBaoClient {
     /// The lifecycle's deps over this client. Every closure holds the client weakly.
     func makeDb3LifecycleDeps() -> Db3LifecycleDeps {
         Db3LifecycleDeps(
-            emit: { [weak self] payload in self?.eventEmitter.emitErased(payload) },
+            emit: { [weak self] payload in
+                guard let self else { return }
+                // A db3 that is gone or evicted loses its blobs' local copies,
+                // scheduled before the event reaches the app.
+                self.blobManager.dropLocalCopies(onDb3Loss: payload)
+                self.eventEmitter.emitErased(payload)
+            },
             socketUp: { [weak self] in
                 guard let self else { return false }
                 return self.wsManager.isSocketOpen && self.networkingAllowed()

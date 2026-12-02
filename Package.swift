@@ -42,8 +42,8 @@ let package = Package(
         // The SQLite every connection in this package opens (#4700): the
         // release sqlite-wasm carries for the JS client, built from source, so
         // the store answers the same SQL on every OS it runs on. A product so
-        // a package that reads the client's database file (the debug
-        // inspector in PrimitiveApp) opens it with the same library: two
+        // a package that reads the client's database file (a debug
+        // inspector, say) opens it with the same library: two
         // SQLite builds on one file in one process do not see each other's
         // locks.
         .library(

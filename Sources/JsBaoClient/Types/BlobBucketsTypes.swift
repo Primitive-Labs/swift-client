@@ -184,6 +184,46 @@ public struct BucketBlobListResult: Decodable, Sendable, Equatable {
     }
 }
 
+// MARK: Bucket blob upload options
+
+/// Options for `BucketBlobContext.upload(data:options:)`.
+///
+/// ```swift
+/// let options = BucketBlobUploadOptions(filename: "me.png", contentType: "image/png", tags: ["profile"])
+/// ```
+/// - Stability: beta
+public struct BucketBlobUploadOptions: Sendable, Equatable {
+    /// The filename the download is served under; the blob id when `nil`.
+    public var filename: String?
+    /// The MIME type; `application/octet-stream` when `nil`.
+    public var contentType: String?
+    /// Tags stored with the blob.
+    public var tags: [String]?
+    /// The blob's id, a ULID; minted when `nil`. Uploading the same bytes
+    /// under an id again stores nothing new; other bytes are refused.
+    public var blobId: String?
+    /// Whether to keep the bytes as a local copy once the upload lands
+    /// (`true` when `nil`).
+    public var retainLocal: Bool?
+
+    /// - Parameters:
+    ///   - filename: The filename the download is served under.
+    ///   - contentType: The MIME type.
+    ///   - tags: Tags stored with the blob.
+    ///   - blobId: The blob's id, a ULID.
+    ///   - retainLocal: Whether to keep a local copy once it lands.
+    public init(
+        filename: String? = nil, contentType: String? = nil, tags: [String]? = nil, blobId: String? = nil,
+        retainLocal: Bool? = nil
+    ) {
+        self.filename = filename
+        self.contentType = contentType
+        self.tags = tags
+        self.blobId = blobId
+        self.retainLocal = retainLocal
+    }
+}
+
 // MARK: Blob list options
 
 /// Options for `list`. Mirrors JS `BlobListOptions`.

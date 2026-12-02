@@ -7,7 +7,7 @@ import XCTest
 /// source-text grep:
 ///
 ///  1. `URLError.cancelled` normalizes to `CancellationError`, **not** to a
-///     network error. `packages/swift-primitive-app` deleted its
+///     network error. App code drops its
 ///     `catch let urlError as URLError where …cancelled` clauses on the
 ///     strength of that, so inverting the branch would silently reroute every
 ///     task-cancellation to the network handler.

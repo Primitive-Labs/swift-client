@@ -20,6 +20,96 @@ true: the mirror has no tags. Corrected in #2367.)
 
 ## Unreleased
 
+### Added: a bucket's blobs as an object, `client.blobBuckets.blobs(_:)` (beta)
+
+`client.blobBuckets.blobs(bucketIdOrKey)` returns a `BucketBlobContext` with
+the methods of `client.db3.blobs(_:)`: `upload(data:options:)` and
+`uploadFile` (`BucketBlobUploadOptions`: `filename`, `contentType`, `tags`,
+`blobId`, `retainLocal`), `list(limit:cursor:)`, `get(blobId:)`, the three
+`read` forms, `prefetch(blobIds:)`, `delete(blobId:)`, `deleteBatch(blobIds:)`,
+`downloadUrl(blobId:disposition:)`, `downloadRequest(blobId:disposition:)` and
+the upload queue (`uploadsAsync`, `pauseUploadAsync`, `resumeUploadAsync`,
+`pauseAllAsync`, `resumeAllAsync`). Uploads join the client's queue: offline or
+unreachable, an upload is stored, queued and answered with
+`bytesTransferred == 0`, and the queue survives a restart. A `blobId` the
+caller names is checked as a ULID on the device, waits for this user's stored
+uploads to be restored (`.unavailable` when they cannot be read), and is
+refused with `.invalidArgument` when it is already held here for another
+target, other bytes or another user. As for db3 paths, a bucket or blob id
+of exactly `.` or `..` throws `.invalidArgument` before any request
+(`downloadUrl` answers an empty string for one): URL parsing would turn
+`blob-buckets/<bucket>/blobs/..` into the route that deletes the bucket. The
+flat calls on `client.blobBuckets` are unchanged.
+
+### Added: `BlobImage` shows a bucket blob
+
+`BlobImage(client.blobBuckets.blobs(bucket), blobId:)`, in the same three
+forms as for a db3's blobs.
+
+### Changed: db3 blob copies follow the cache rules
+
+A db3 or bucket blob's local copy is now served only to the user it was kept
+under (a second user in the same process downloads it again). A copy
+confirmed less than 30 minutes ago is served with no request; an older one is
+checked by the read that finds it while online: `304` keeps it, `403` or
+`404` removes every copy of the blob and the read throws, `200` replaces it,
+and a check that cannot decide (network error, `401`, `429`, `5xx`) serves the
+copy as it is. A blob over 10 MB is returned and not kept, and `prefetch`
+skips it. A db3's copies are removed when the db3 is gone or evicted.
+
+### Changed: a db3 blob upload answered 409 is not retried
+
+A db3 blob upload answered `409` (other bytes are already stored under the
+id) is now terminal, as a bucket upload's is: the first attempt throws the
+`HttpError` and queues nothing, and a queued attempt is dropped with one
+`blobs:upload-failed` event, `willRetry: false`. It used to be retried for
+ever. Upload the bytes under a new id. Document blob uploads are unchanged.
+
+### Changed: a db3 or bucket blob read belongs to the user who called it
+
+A db3 or bucket `read` or `prefetch` belongs to the user signed in when it is
+called. Once another user is signed in, `read` sends nothing and throws
+`JsBaoError` `.blobReadIdentityChanged` (`BLOB_READ_IDENTITY_CHANGED`, the JS
+client's code), and `prefetch` requests none of its remaining blobs. A
+download already sent returns its bytes to its caller and keeps no copy. Before,
+the read was sent with the new user's token. Read again as the new user.
+### Added: a typed token for a `vector` field
+
+A generated model's `fields` now carries a token for each `vector` field,
+which takes `exists` and nothing else, as a JSON field's does:
+
+```swift
+let withEmbedding = try NoteRecord.query(where: NoteRecord.fields.embedding.exists())
+```
+
+It builds `["embedding": ["$exists": true]]`. Nearest-neighbour search is
+still a `$near` filter, written with `ModelFilter(unchecked:)`. Regenerate your
+models with `swift-bao-codegen` to get the token; models generated before keep
+compiling.
+
+### Added: agent session timings
+
+`AgentSessionStepRecord` carries `dispatchMs`, `authorizeMs` and `handlerMs`,
+which split a `tool_call` step's `durationMs` (a task tool's step carries
+`dispatchMs` for its start), and `AgentSessionRecord` carries the create's
+`createTotalMs`, `createResolveMs`, `createDb3Ms`, `createBindMs` and
+`createRowsMs`. All are optional and `nil` on rows written before.
+### Breaking: a batch read `query` takes a `projection`
+
+`Db3BatchReadOperation.query` and `Db3BatchOperation.query` take
+`projection: [String: Int]? = nil`, the fields each record answers: `1`s
+answer only those fields plus `id` and `type`, `0`s every field but those.
+
+```swift
+let answer = try await client.db3.batchRead(db3Id, [
+    .query(model: "Task", filter: ["done": false], projection: ["title": 1, "done": 1]),
+])
+```
+
+A call that builds the op compiles unchanged. A `switch` that binds the
+associated values of `Db3BatchReadOperation.query` now binds seven, the last
+the projection: add a binding (`case let .query(model, filter, sort, limit,
+cursor, include, _)`).
 ### Changed (breaking): db3 tags follow one rule, and db3 paths refuse `.` and `..` (beta)
 
 A db3 tag is 1 to 48 characters, each one of `A-Z`, `a-z`, `0-9`, `_` and

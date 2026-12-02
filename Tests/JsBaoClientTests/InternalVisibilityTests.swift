@@ -203,7 +203,7 @@ final class InternalVisibilityTests: XCTestCase {
     /// (`client.codegen`), not on `JsBaoClient`.
     ///
     /// The sponsor chose a facade over `@_spi(Codegen)` because SPI is not
-    /// re-exported through `PrimitiveApp`'s `@_exported import JsBaoClient`.
+    /// re-exported through a wrapping module's `@_exported import JsBaoClient`.
     /// The decision is encoded here rather than left in prose: if someone
     /// moves one of these back onto the client — or reaches for `@_spi` — the
     /// suite says so.
@@ -231,9 +231,9 @@ final class InternalVisibilityTests: XCTestCase {
     }
 
     /// `inspectableSharedMembers()` is the one member of that family that
-    /// stays on the client: it backs the debug inspector
-    /// (`PrimitiveAppState.swift`), not codegen. Moving it would break the
-    /// inspector for a reason that does not apply to it.
+    /// stays on the client: it backs debug inspection of shared models, not
+    /// codegen. Moving it would break that use for a reason that does not
+    /// apply to it.
     func testInspectableSharedMembersStaysOnTheClient() throws {
         let client = ClientSourceText.stripComments(
             try ClientSourceText.clientSource("JsBaoClient.swift")
@@ -254,8 +254,9 @@ final class InternalVisibilityTests: XCTestCase {
             facade.contains("@_spi("),
             """
             CodegenAPI must stay a plain public namespace — @_spi is not \
-            re-exported through PrimitiveApp's @_exported import, so scaffolded \
-            apps would fail with "cannot find in scope" (#2367, decision D)
+            re-exported through an @_exported import, so an app reaching the \
+            client through a wrapping module would fail with "cannot find in \
+            scope" (#2367, decision D)
             """
         )
     }

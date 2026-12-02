@@ -123,15 +123,40 @@ public actor BlobManager {
     private var isShutdown = false
     /// The last write issued; each write waits for the one before it.
     private var persistenceTail: Task<Void, Never>?
-    /// Every upload this manager has queued or attempted. A restored row
-    /// whose upload is one of them is not queued again: the task in memory
-    /// is newer than any row.
-    private var knownUploads: Set<String> = []
-    /// The uploads successful db3 batches removed, by requester, db3 and blob
-    /// id. A restore of stored uploads still out when a batch answered, or
-    /// started after it, drops a row naming one of them instead of queueing
-    /// it, so a deleted blob is not uploaded again (CSO-6245-013).
-    private var db3BatchDeleted: Set<Db3BatchDeletedUpload> = []
+    /// Every upload this manager has queued or attempted, by owner and blob
+    /// id. A restored row whose upload is one of them is not queued again:
+    /// the task in memory is newer than any row. Another user's upload of the
+    /// same id does not hide the row (CSO-6247-003).
+    private var knownUploads: Set<KnownUpload> = []
+    /// What the last restore for the identity generation in force could not
+    /// put in the queue: whether the stored records could not be listed, and
+    /// the ids of rows left stored (bytes unreadable, or the id held here by
+    /// another user's upload). An upload naming one of those ids is refused,
+    /// so it never overwrites a row it could not be checked against
+    /// (CSO-6247-002).
+    private var restoreGaps: (generation: UInt64, listFailed: Bool, unrestored: Set<String>)?
+    /// Uploads naming their own id that wait for a restore under way, by
+    /// waiter id: resumed when it ends, thrown `.unavailable` by `shutdown()`
+    /// (CSO-6247-005).
+    private var restoreWaiters: [UInt64: CheckedContinuation<Void, any Error>] = [:]
+    private var nextRestoreWaiter: UInt64 = 0
+    /// Unbound uploads (nobody signed in) whose first PUT is in flight: never
+    /// written, but their ids are held here until the attempt settles, so an
+    /// upload naming the same id is checked against them (CSO-6247-004).
+    private var unboundUploads: [String: UploadTask] = [:]
+    /// The uploads successful db3 and bucket deletes removed, by requester,
+    /// target and blob id. A restore of stored uploads still out when a
+    /// delete answered, or started after it, drops a row naming one of them
+    /// instead of queueing it, so a deleted blob is not uploaded again
+    /// (CSO-6245-013).
+    private var deletedUploads: Set<DeletedUpload> = []
+    /// Uploads naming their own id that wait for storage to bind before they
+    /// are admitted (`uploadsRestored()`): resumed once it binds, thrown
+    /// `.unavailable` by `shutdown()`.
+    private var storageWaiters: [CheckedContinuation<Void, any Error>] = []
+    /// The restore of stored uploads in progress or last started, with the
+    /// identity generation it restores for.
+    private var hydration: (generation: UInt64, task: Task<Void, Never>)?
     /// Owned document uploads whose first PUT is in flight: not queued (not
     /// listed, not attempted), but written, so a process that ends during
     /// the PUT restores them.
@@ -148,12 +173,36 @@ public actor BlobManager {
     /// "one coalesced timer, not one per failure" invariant can be asserted.
     private var queueTimerStartCountValue = 0
 
-    // Memory cache for blobs
-    private var memoryBlobs: [String: Data] = [:]
+    // Memory cache for blobs: the bytes, and for the db3 and bucket families
+    // the tag, the time last confirmed and the user each copy was kept under.
+    private var memoryBlobs: [String: LocalBlobCopy] = [:]
+
+    // Removal marks (DSO-6247-002). Every removal of db3 or bucket copies
+    // advances the counters that cover what it removed: one for every copy,
+    // one per family and container, one per blob. A download or revalidation
+    // reads the three that cover its key, and the user, when it looks for
+    // the copy; its write is applied only while they are unchanged. The
+    // per-container and per-blob tables are emptied whenever no such
+    // download is running, so they do not grow.
+    private var removalsOfAll: UInt64 = 0
+    private var removalsByContainer: [String: UInt64] = [:]
+    private var removalsByBlob: [String: UInt64] = [:]
+    private var managedDownloads = 0
+    /// The status the last revalidation of each copy was answered (0 for a
+    /// network error). Test-visible through `lastRevalidation`.
+    private var lastRevalidationStatus: [String: Int] = [:]
+    /// How many times a db3's copies were dropped (`dropLocalCopies(db3Id:)`).
+    private(set) var db3CopyDrops = 0
 
     // Backoff settings. `nonisolated` so `computeBackoff` needs no actor hop.
     private nonisolated let backoffBase: Int
     private nonisolated let backoffMax: Int
+
+    /// The largest db3 or bucket blob kept as a local copy: a larger one is
+    /// returned and not kept, and `prefetch` skips it. A queued upload keeps
+    /// its bytes at any size until it lands.
+    nonisolated let localCopyMaxBytes: Int
+    static let defaultLocalCopyMaxBytes = 10 * 1024 * 1024
 
     /// The one designated initializer. Every collaborator is supplied here —
     /// there is no post-construction setter, because an `actor` cannot have one,
@@ -184,9 +233,11 @@ public actor BlobManager {
         offlineStore: OfflineStore? = nil,
         networkSession: URLSession = NetworkSession.uncached,
         versionHeaders: ClientVersionHeaders = .none,
-        onUpdateRequired: (@Sendable () -> Void)? = nil
+        onUpdateRequired: (@Sendable () -> Void)? = nil,
+        localCopyMaxBytes: Int? = nil
     ) {
         self.logger = logger.forScope(scope: "blob")
+        self.localCopyMaxBytes = max(0, localCopyMaxBytes ?? BlobManager.defaultLocalCopyMaxBytes)
         self.uploadConcurrency = uploadConcurrency
         self.backoffBase = max(1, backoffBaseMs ?? BlobManager.defaultBackoffBaseMs)
         self.backoffMax = max(1, backoffMaxMs ?? BlobManager.defaultBackoffMaxMs)
@@ -297,21 +348,32 @@ public actor BlobManager {
     /// the first dispatch and on its refresh-and-retry alike, so a queued
     /// attempt never takes on whoever is signed in when it leaves. `nil`
     /// sends the transport's current token.
+    ///
+    /// Answers the response body: a bucket upload reads its
+    /// `bytesTransferred` and `etag` from it. A bucket PUT also carries
+    /// `tags` (`X-Blob-Tags`) and never a disposition, which its route does
+    /// not take.
+    @discardableResult
     nonisolated func putDocumentBlob(
         documentId: String,
         blobId: String,
         data: Data,
         options: BlobUploadSourceOptions,
         token: String?,
-        family: BlobRouteFamily = .documents
-    ) async throws {
+        family: BlobRouteFamily = .documents,
+        tags: [String]? = nil
+    ) async throws -> Data {
         var headers = Self.uploadHeaders(
             byteCount: data.count,
             filename: options.filename ?? blobId,
             contentType: options.contentType ?? "application/octet-stream",
             sha256: options.sha256Base64 ?? hashSHA256Base64(data),
-            disposition: options.disposition
+            disposition: family == .bucket ? nil : options.disposition
         )
+        if family == .bucket, let tags, !tags.isEmpty,
+           let encoded = try? JSONEncoder().encode(tags), let text = String(data: encoded, encoding: .utf8) {
+            headers["X-Blob-Tags"] = text
+        }
         if let token { headers["Authorization"] = "Bearer \(token)" }
 
         guard let transport = transport else {
@@ -335,6 +397,35 @@ public actor BlobManager {
                 message: "Blob upload failed",
                 body: responseData
             )
+        }
+        return responseData
+    }
+
+    /// What an upload's answer says, as far as a local copy needs it: the
+    /// bytes the server took and the tag the download route answers for
+    /// them (a bucket's 201 and its readable 200 carry one; a db3's answer
+    /// and a non-reader's repeat do not).
+    struct UploadAnswer: Decodable, Sendable {
+        let bytesTransferred: Int?
+        let etag: String?
+
+        static func parse(_ body: Data) -> UploadAnswer {
+            (try? JSONDecoder().decode(UploadAnswer.self, from: body)) ?? UploadAnswer(bytesTransferred: nil, etag: nil)
+        }
+    }
+
+    /// Whether `id` is a ULID: 26 Crockford base-32 characters, read without
+    /// regard to case, whose first is 0 to 7.
+    static func isULID(_ id: String) -> Bool {
+        id.range(of: "^[0-7][0-9A-HJKMNP-TV-Z]{25}$", options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// Where an upload over `family`'s routes to `container` goes.
+    static func destination(_ family: BlobRouteFamily, _ container: String) -> UploadDestination {
+        switch family {
+        case .documents: return .document
+        case .db3: return .db3(container)
+        case .bucket: return .bucket(container)
         }
     }
 
@@ -367,20 +458,52 @@ public actor BlobManager {
     /// JS client's rules where the documents family does not: while the
     /// client may not use the network nothing is sent and the queued result
     /// (`bytesTransferred: 0`) is answered; an attempt refused for a
-    /// retryable reason answers the queued result instead of throwing; a
-    /// `NOT_A_DB3` refusal is terminal.
+    /// retryable reason answers the queued result instead of throwing; a 409
+    /// (other bytes under the id, or `NOT_A_DB3`) is terminal.
+    ///
+    /// The bucket family follows the db3 family's rules, sends `tags`, and
+    /// takes the caller's `blobId`. An upload that names its own id is
+    /// admitted only once the requesting user's stored uploads are restored
+    /// (`uploadsRestored()`); an id that is not a ULID throws
+    /// `.invalidArgument` before anything is stored or awaited. When the id
+    /// is already held here (queued or in flight) for the same bucket, with
+    /// the same bytes, by the same owner, the queued result is answered and
+    /// nothing is added; held otherwise, it throws `.invalidArgument` and the
+    /// held upload, its record and its bytes stay as they were. An upload
+    /// with a minted id takes none of these steps.
     nonisolated func uploadFromSource(
         documentId: String,
         source: Data,
         options: BlobUploadSourceOptions,
-        family: BlobRouteFamily
+        family: BlobRouteFamily,
+        blobId suppliedId: String? = nil,
+        tags: [String]? = nil
     ) async throws -> BlobUploadResult {
-        let blobId = ULID.generate()
+        if let suppliedId {
+            guard Self.isULID(suppliedId) else {
+                throw JsBaoError(
+                    code: .invalidArgument, message: "Blob id \"\(suppliedId)\" is not a ULID",
+                    details: ["blobId": .string(suppliedId)]
+                )
+            }
+        }
+        var restoredFor: UInt64?
+        if suppliedId != nil { restoredFor = try await uploadsRestored() }
+        let blobId = suppliedId ?? ULID.generate()
         let sha256 = options.sha256Base64 ?? hashSHA256Base64(source)
+        let queuedResult = BlobUploadResult(
+            blobId: blobId,
+            numBytes: source.count,
+            contentType: options.contentType ?? "application/octet-stream",
+            bytesTransferred: 0
+        )
 
         // Keep the bytes, take the upload's owner (the user signed in now,
-        // whose upload it stays if it is queued) and write it.
-        let begun = await beginDocumentUpload(UploadTask(
+        // whose upload it stays if it is queued) and write it. A supplied id
+        // is checked and reserved in the same isolated step, under the user
+        // whose restore it waited for; a change of user meanwhile sends it
+        // back to wait for that user's restore.
+        let pending = UploadTask(
             blobId: blobId,
             documentId: documentId,
             data: source,
@@ -388,8 +511,27 @@ public actor BlobManager {
             sha256: sha256,
             attempts: 0,
             lastError: nil,
-            destination: family == .db3 ? .db3(documentId) : .document
-        ))
+            destination: Self.destination(family, documentId),
+            tags: family == .bucket ? tags : nil
+        )
+        var admitted: (task: UploadTask, token: String?, write: Task<Void, Never>?)?
+        while admitted == nil {
+            switch await admitUpload(pending, restoredFor: restoredFor) {
+            case .begun(let started):
+                admitted = started
+            case .held:
+                return queuedResult
+            case .refused:
+                throw JsBaoError(
+                    code: .invalidArgument,
+                    message: "An upload of blob \"\(blobId)\" is already held on this device for another target, with other bytes or by another user",
+                    details: ["blobId": .string(blobId)]
+                )
+            case .stale:
+                restoredFor = try await uploadsRestored()
+            }
+        }
+        guard let begun = admitted else { preconditionFailure("admission loop ended without an admission") }
         await begun.write?.value
 
         let immediateOptions = BlobUploadSourceOptions(
@@ -399,19 +541,13 @@ public actor BlobManager {
             disposition: options.disposition,
             retainLocal: options.retainLocal
         )
-        let queuedResult = BlobUploadResult(
-            blobId: blobId,
-            numBytes: source.count,
-            contentType: options.contentType ?? "application/octet-stream",
-            bytesTransferred: 0
-        )
 
-        if family == .db3 {
+        if family.queuesWhileOffline {
             emitUploadProgress(begun.task, status: "queued")
             // JS `runUploadTask`: no attempt while the network is not allowed,
             // or while the server does not have the db3 yet (#5000): its route
             // would answer 404, and that answer drops the upload.
-            guard networkingAllowed?() ?? true, !isHeldForDb3Create(documentId) else {
+            guard networkingAllowed?() ?? true, family != .db3 || !isHeldForDb3Create(documentId) else {
                 var task = begun.task
                 task.nextAttemptAt = Date().timeIntervalSince1970
                 let queued = await queueForRetry(task)
@@ -429,17 +565,20 @@ public actor BlobManager {
 
         // Try immediate upload
         do {
-            try await putOwnedDocumentBlob(begun.task, options: immediateOptions, token: begun.token)
+            let body = try await putOwnedDocumentBlob(begun.task, options: immediateOptions, token: begun.token)
+            let answer = UploadAnswer.parse(body)
+            // A bucket answers what it stored (0 when the same bytes were
+            // already there); the other routes are answered with the size sent.
             let result = BlobUploadResult(
                 blobId: blobId,
                 numBytes: source.count,
                 contentType: options.contentType ?? "application/octet-stream",
-                bytesTransferred: source.count
+                bytesTransferred: family == .bucket ? (answer.bytesTransferred ?? source.count) : source.count
             )
             // After `shutdown()` the outcome changes nothing: the row stays as
             // written and nothing is emitted. Under another user the rows go
             // and nothing is emitted.
-            let finished = await finishImmediateUpload(begun.task)
+            let finished = await finishImmediateUpload(begun.task, answer: answer)
             guard finished.live else {
                 await finished.write?.value
                 return result
@@ -504,9 +643,9 @@ public actor BlobManager {
 
             await scheduleQueueProcessing()
             await queued.write?.value
-            // The db3 family answers the queued upload, as JS does; the
-            // documents family keeps throwing the failure.
-            if family == .db3 { return queuedResult }
+            // The db3 and bucket families answer the queued upload, as JS
+            // does; the documents family keeps throwing the failure.
+            if family.queuesWhileOffline { return queuedResult }
             throw error
         }
     }
@@ -626,9 +765,24 @@ public actor BlobManager {
     /// are its own, and with no local copy it refuses to download while the
     /// client may not use the network (JS: "Blob cache unavailable while
     /// offline"), on the `readSessionAttachment` precedent.
+    ///
+    /// The db3 and bucket families follow the cache rules
+    /// (`readManaged(…)`): a copy is served only to the user it was kept
+    /// under, a copy 30 minutes old is revalidated while the client is
+    /// online, a 403 or 404 removes every copy of the blob, and a blob over
+    /// `localCopyMaxBytes` is returned and not kept. The read is the user's
+    /// signed in when it is called: once another is, it sends nothing and
+    /// throws `.blobReadIdentityChanged`.
     nonisolated func read(
         family: BlobRouteFamily, documentId: String, blobId: String, force: Bool = false, disposition: BlobDisposition? = nil
     ) async throws -> Data {
+        if family.keepsCacheRules {
+            let startedIn = currentIdentity?().epoch
+            return try await readManaged(
+                family: family, documentId: documentId, blobId: blobId, force: force, disposition: disposition, prefetching: false,
+                startedIn: startedIn
+            ) ?? Data()
+        }
         // Effective disposition for both the cache key and the request — JS
         // defaults `read` to the inline variant when none is supplied.
         let effectiveDisposition = disposition ?? .inline
@@ -641,13 +795,6 @@ public actor BlobManager {
                 return cached
             }
         }
-        if family == .db3, !(networkingAllowed?() ?? true) {
-            throw JsBaoError(
-                code: .offline, message: "Blob \(blobId) has no local copy and the client is offline",
-                details: ["blobId": .string(blobId)]
-            )
-        }
-
         // Download from server
         guard let request = try downloadRequest(
             family: family, documentId: documentId, blobId: blobId, disposition: effectiveDisposition
@@ -682,19 +829,36 @@ public actor BlobManager {
     }
 
     /// `prefetch` over `family`'s route and local copies. A blob that fails
-    /// is skipped; the db3 family logs why.
+    /// is skipped; the db3 and bucket families log why. A db3 or bucket
+    /// prefetch is the user's signed in when it is called: once another is,
+    /// none of its remaining blobs is requested.
     nonisolated func prefetch(family: BlobRouteFamily, documentId: String, blobIds: [String], concurrency: Int = 2) async {
+        let startedIn = family.keepsCacheRules ? currentIdentity?().epoch : nil
         await withTaskGroup(of: Void.self) { group in
             var active = 0
-            for blobId in blobIds {
+            for (index, blobId) in blobIds.enumerated() {
                 if active >= concurrency {
                     await group.next()
                     active -= 1
                 }
+                if let startedIn, currentIdentity?().epoch != startedIn {
+                    self.logger.debug(
+                        "Prefetch stopped: the signed-in user changed",
+                        "family=\(family) container=\(documentId) remaining=\(blobIds.count - index)"
+                    )
+                    break
+                }
                 group.addTask {
                     do {
-                        _ = try await self.read(family: family, documentId: documentId, blobId: blobId)
-                    } catch where family == .db3 {
+                        if family.keepsCacheRules {
+                            _ = try await self.readManaged(
+                                family: family, documentId: documentId, blobId: blobId, force: false, disposition: nil,
+                                prefetching: true, startedIn: startedIn
+                            )
+                        } else {
+                            _ = try await self.read(family: family, documentId: documentId, blobId: blobId)
+                        }
+                    } catch where family.keepsCacheRules {
                         self.logger.debug("Prefetch skipped a blob", "documentId=\(documentId) blobId=\(blobId) error=\(error)")
                     } catch {}
                 }
@@ -874,7 +1038,17 @@ public actor BlobManager {
     /// restore, and the rows still stored are deleted before this returns
     /// (CSO-6245-013).
     nonisolated func cancelQueuedUploadsInDb3(db3Id: String, blobIds: [String], requester: String?) async {
-        let (outcome, stored) = await removeDb3BatchUploads(db3Id: db3Id, blobIds: blobIds, requester: requester)
+        await cancelQueuedUploads(family: .db3, container: db3Id, blobIds: blobIds, requester: requester)
+    }
+
+    /// The same cleanup for any target: `family`'s uploads to `container`
+    /// (a db3, or a bucket as the caller named it).
+    nonisolated func cancelQueuedUploads(
+        family: BlobRouteFamily, container: String, blobIds: [String], requester: String?
+    ) async {
+        let (outcome, stored) = await removeTargetUploads(
+            Self.destination(family, container), blobIds: blobIds, requester: requester
+        )
         if outcome.removed { await rearmQueueTimer() }
         if outcome.removed && outcome.queueEmpty { emit?(BlobsQueueDrainedEvent()) }
         await stored?.value
@@ -885,20 +1059,20 @@ public actor BlobManager {
     /// uploads, and the write deletes the named rows no restore has queued.
     /// A row of an upload whose first PUT is in flight is left to that
     /// upload's outcome, as the queue cleanup leaves the upload.
-    private func removeDb3BatchUploads(
-        db3Id: String, blobIds: [String], requester: String?
+    private func removeTargetUploads(
+        _ target: UploadDestination, blobIds: [String], requester: String?
     ) -> (outcome: (removed: Bool, queueEmpty: Bool), stored: Task<Void, Never>?) {
-        let outcome = removeQueuedDb3Uploads(db3Id: db3Id, blobIds: blobIds, requester: requester)
+        let outcome = removeQueuedTargetUploads(target, blobIds: blobIds, requester: requester)
         guard let requester else { return (outcome, nil) }
         let named = Set(blobIds)
         for blobId in named {
-            db3BatchDeleted.insert(Db3BatchDeletedUpload(userId: requester, db3Id: db3Id, blobId: blobId))
+            deletedUploads.insert(DeletedUpload(userId: requester, destination: target, blobId: blobId))
         }
         let ids = named.filter { immediateUploads[$0] == nil }
         guard !ids.isEmpty else { return (outcome, nil) }
-        let stored = schedulePersistence("delete db3 batch rows db3Id=\(db3Id) count=\(ids.count)") { store, appId in
+        let stored = schedulePersistence("delete rows of deleted blobs target=\(target) count=\(ids.count)") { store, appId in
             for record in try await store.loadBlobUploads(appId: appId, userId: requester)
-            where ids.contains(record.blobId) && Self.isDb3Upload(record, of: db3Id) {
+            where ids.contains(record.blobId) && record.destination == target {
                 try await store.deleteBlobUpload(
                     appId: appId, userId: requester, queueId: record.queueId,
                     documentId: record.documentId, blobId: record.blobId
@@ -908,25 +1082,28 @@ public actor BlobManager {
         return (outcome, stored)
     }
 
-    /// Whether a stored row is an upload to db3 `db3Id`.
-    private static func isDb3Upload(_ record: PersistedUploadRecord, of db3Id: String) -> Bool {
-        guard case .db3? = record.destination else { return false }
-        return record.documentId == db3Id
-    }
-
     /// The user signed in now, read before a request whose cleanup must be
     /// that user's whoever is signed in when the answer arrives.
     nonisolated func requestingUserId() -> String? {
         currentIdentity?().userId
     }
 
-    private func removeQueuedDb3Uploads(db3Id: String, blobIds: [String], requester: String?) -> (removed: Bool, queueEmpty: Bool) {
+    private func removeQueuedTargetUploads(
+        _ target: UploadDestination, blobIds: [String], requester: String?
+    ) -> (removed: Bool, queueEmpty: Bool) {
         // Settles an identity change before the queue is read, as every decision does.
         _ = runContext()
         var removed = false
+        let family: BlobRouteFamily
+        let container: String
+        switch target {
+        case .db3(let id): (family, container) = (.db3, id)
+        case .bucket(let id): (family, container) = (.bucket, id)
+        case .document, .agentSession: return (false, uploadQueue.isEmpty)
+        }
         for blobId in Set(blobIds) {
             if let task = uploadQueue[blobId], !task.isSession, task.userId == nil || task.userId == requester,
-               task.family == .db3, task.documentId == db3Id {
+               task.destination == target {
                 // A transfer in flight is stopped, and its outcome finds the
                 // entry gone, so it completes nothing (CSO-6245-011).
                 task.cancelQueuedTransfer?()
@@ -934,7 +1111,7 @@ public actor BlobManager {
                 unpersist(task)
                 removed = true
             }
-            evict(documentId: db3Id, blobId: blobId, family: .db3)
+            evict(documentId: container, blobId: blobId, family: family)
         }
         return (removed, uploadQueue.isEmpty)
     }
@@ -1043,7 +1220,8 @@ public actor BlobManager {
         guard !task.paused, !task.uploading else { return false }
         guard task.isSession else {
             return isAvailable(task, to: context.identity)
-                && (task.family != .db3 || (context.networking && !isHeldForDb3Create(task.documentId)))
+                && (task.family == .documents
+                    || (context.networking && (task.family != .db3 || !isHeldForDb3Create(task.documentId))))
         }
         return !task.failed && context.networking && isOwned(task, by: context.identity)
     }
@@ -1159,7 +1337,7 @@ public actor BlobManager {
         let context = runContext()
         guard let userId = context.identity.userId else { return .direct(token: context.identity.token) }
         let now = Date().timeIntervalSince1970
-        knownUploads.insert(task.blobId)
+        knownUploads.insert(KnownUpload(userId: userId, blobId: task.blobId))
         task.userId = userId
         task.generation = identityGeneration
         task.nextAttemptAt = now
@@ -1282,8 +1460,8 @@ public actor BlobManager {
     /// always did, and its outcome is judged by its attempt token. An attempt
     /// whose entry was removed before it left (a delete or a cancel came
     /// first) is not sent, and gives back its slot.
-    private func startQueuedTransfer(_ task: UploadTask, token: String?) -> Task<Void, any Error>? {
-        guard var current = uploadQueue[task.blobId] else {
+    private func startQueuedTransfer(_ task: UploadTask, token: String?) -> Task<Data, any Error>? {
+        guard var current = uploadQueue[task.blobId], current.reservation == task.reservation else {
             activeUploads = max(0, activeUploads - 1)
             return nil
         }
@@ -1297,7 +1475,7 @@ public actor BlobManager {
         return transfer
     }
 
-    private nonisolated func makeQueuedTransfer(_ task: UploadTask, token: String?) -> Task<Void, any Error> {
+    private nonisolated func makeQueuedTransfer(_ task: UploadTask, token: String?) -> Task<Data, any Error> {
         Task { try await self.putOwnedDocumentBlob(task, options: task.options, token: token) }
     }
 
@@ -1563,9 +1741,9 @@ public actor BlobManager {
     /// else under any other: the bytes do not depend on it, and an upload
     /// keeps its bytes under the disposition it was made with.
     private func localSessionCopy(_ documentId: String, _ blobId: String, preferring key: String) -> Data? {
-        if let exact = memoryBlobs[key] { return exact }
+        if let exact = memoryBlobs[key] { return exact.data }
         let prefix = "\(documentId)::\(blobId)::disp="
-        return memoryBlobs.first { $0.key.hasPrefix(prefix) }?.value
+        return memoryBlobs.first { $0.key.hasPrefix(prefix) }?.value.data
     }
 
     /// The identity generation now: a session call captures it before its
@@ -1694,6 +1872,7 @@ public actor BlobManager {
             uploadQueue[blobId] = task
         }
         completedSessionUploads.removeAll()
+        dropOtherUsersCopies(keeping: identity.userId)
         let waiting = uploadWaiters
         uploadWaiters.removeAll()
         if changed { rearmQueueTimer() }
@@ -1859,7 +2038,12 @@ public actor BlobManager {
             inFlight.uploading = true
             persist(inFlight, withBytes: true)
         }
-        return startHydration(for: identity)
+        let restore = startHydration(for: identity)
+        // Uploads naming their own id go on to wait for this restore.
+        let waiting = storageWaiters
+        storageWaiters.removeAll()
+        for waiter in waiting { waiter.resume() }
+        return restore
     }
 
     /// Read `identity`'s rows after every write issued so far, and queue
@@ -1869,30 +2053,48 @@ public actor BlobManager {
     private func startHydration(for identity: UploadIdentity) -> Task<Void, Never>? {
         guard let store = offlineStore, storageBound, !isShutdown, let appId = getAppId?(),
               let userId = identity.userId
-        else { return nil }
-        return makeHydration(
+        else {
+            hydration = nil
+            return nil
+        }
+        let task = makeHydration(
             after: persistenceTail, store: store, appId: appId, userId: userId, generation: identityGeneration
         )
+        hydration = (identityGeneration, task)
+        return task
     }
 
     /// The read, off the actor. Bytes are read only for rows of uploads this
     /// manager does not hold. A row is missing its bytes only when the read
-    /// answers none; a read that fails leaves the row as it is, for the
-    /// next hydration.
+    /// answers none; a read that fails, of a row's record or of its bytes,
+    /// leaves the row as it is, for the next hydration, and is recorded as a
+    /// gap of this restore, as is a listing that fails (`restoreGaps`).
     private nonisolated func makeHydration(
         after previous: Task<Void, Never>?, store: OfflineStore, appId: String, userId: String, generation: UInt64
     ) -> Task<Void, Never> {
         Task { [weak self, logger] in
             await previous?.value
             let records: [PersistedUploadRecord]
+            // Rows whose record could not be read: their key is their blob id.
+            var unread: Set<String> = []
             do {
-                records = try await store.loadBlobUploads(appId: appId, userId: userId)
+                let loaded = try await store.loadBlobUploadsReportingUnread(appId: appId, userId: userId)
+                records = loaded.records
+                unread = Set(loaded.unreadKeys)
             } catch {
                 logger.warn("Could not read the stored uploads", "error=\(error)")
+                await self?.noteRestoreGaps(generation: generation, listFailed: true, unrestored: [])
                 return
             }
-            guard let self, !records.isEmpty else { return }
-            let unknown = await self.unknownUploads(records)
+            for key in unread.sorted() {
+                logger.warn("Could not read a stored upload's record; it stays stored", "queueId=\(key)")
+            }
+            guard let self else { return }
+            guard !records.isEmpty else {
+                await self.noteRestoreGaps(generation: generation, listFailed: false, unrestored: unread)
+                return
+            }
+            let unknown = await self.unknownUploads(records, userId: userId)
             var restorable: [(record: PersistedUploadRecord, data: Data)] = []
             var missing: [PersistedUploadRecord] = []
             for record in unknown {
@@ -1906,6 +2108,7 @@ public actor BlobManager {
                         "Could not read a stored upload's bytes; it stays stored",
                         "queueId=\(record.queueId) error=\(error)"
                     )
+                    unread.insert(record.blobId)
                     continue
                 }
                 if let data {
@@ -1917,48 +2120,80 @@ public actor BlobManager {
             // The drops are part of the restore: storage reports ready only
             // once they are written.
             let drops = await self.adoptRestoredUploads(
-                restorable, missing: missing, userId: userId, generation: generation
+                restorable, missing: missing, unread: unread, userId: userId, generation: generation
             )
             for drop in drops { await drop.value }
         }
     }
 
-    private func unknownUploads(_ records: [PersistedUploadRecord]) -> [PersistedUploadRecord] {
-        records.filter { !knownUploads.contains($0.blobId) && $0.status != "uploaded" }
+    private func unknownUploads(_ records: [PersistedUploadRecord], userId: String) -> [PersistedUploadRecord] {
+        records.filter { !knownUploads.contains(KnownUpload(userId: userId, blobId: $0.blobId)) && $0.status != "uploaded" }
+    }
+
+    /// Record what the restore for `generation` left stored, when it is still
+    /// the generation in force (a restore read for an earlier user says
+    /// nothing about this one's rows).
+    private func noteRestoreGaps(generation: UInt64, listFailed: Bool, unrestored: Set<String>) {
+        guard generation == identityGeneration else { return }
+        restoreGaps = (generation, listFailed, unrestored)
+    }
+
+    /// Whether `blobId` is held here by an upload of another owner than
+    /// `userId`, queued or in flight. The queue is keyed by blob id alone, so
+    /// a restored row of that id waits stored instead of replacing it.
+    private func heldByAnotherOwner(_ blobId: String, userId: String) -> Bool {
+        [uploadQueue[blobId], immediateUploads[blobId], unboundUploads[blobId]].contains { held in
+            guard let held else { return false }
+            return held.userId != userId
+        }
     }
 
     /// Queue the restored uploads, unless the signed-in user changed while
     /// they were read: then they are not this user's, and their owner's next
     /// sign-in reads them again. A row whose bytes are gone is deleted;
-    /// returns those deletes.
+    /// returns those deletes. A row whose id another user's upload holds here
+    /// stays stored, as does one whose bytes could not be read (`unread`);
+    /// both are recorded as this restore's gaps.
     private func adoptRestoredUploads(
         _ rows: [(record: PersistedUploadRecord, data: Data)], missing: [PersistedUploadRecord],
-        userId: String, generation: UInt64
+        unread: Set<String>, userId: String, generation: UInt64
     ) -> [Task<Void, Never>] {
         guard !isShutdown, generation == identityGeneration else {
             logger.debug("Discarded the uploads read for a user no longer signed in", "rows=\(rows.count)")
             return []
         }
+        var unrestored = unread
+        defer { noteRestoreGaps(generation: generation, listFailed: false, unrestored: unrestored) }
         var drops: [Task<Void, Never>] = []
-        for record in missing where !knownUploads.contains(record.blobId) {
+        for record in missing where !knownUploads.contains(KnownUpload(userId: userId, blobId: record.blobId)) {
             logger.warn("Dropped a stored upload whose bytes are missing", "queueId=\(record.queueId)")
             if let drop = unpersist(UploadTask(restoring: record, data: Data(), userId: userId, generation: generation)) {
                 drops.append(drop)
             }
         }
         var restored = 0
-        for row in rows where !knownUploads.contains(row.record.blobId) {
+        for row in rows where !knownUploads.contains(KnownUpload(userId: userId, blobId: row.record.blobId)) {
+            guard !heldByAnotherOwner(row.record.blobId, userId: userId) else {
+                // Not queued now (it would replace the other owner's task),
+                // nor marked known: a later restore of this user's queues it.
+                logger.debug(
+                    "Left a stored upload stored: another user's upload holds its id here",
+                    "queueId=\(row.record.queueId)"
+                )
+                unrestored.insert(row.record.blobId)
+                continue
+            }
             let task = UploadTask(restoring: row.record, data: row.data, userId: userId, generation: generation)
-            if task.family == .db3,
-               db3BatchDeleted.contains(Db3BatchDeletedUpload(userId: userId, db3Id: task.documentId, blobId: task.blobId)) {
-                // A batch of this user's removed it while it was stored (CSO-6245-013).
-                logger.debug("Dropped a stored upload a db3 batch deleted", "queueId=\(task.queueId)")
+            if task.family != .documents,
+               deletedUploads.contains(DeletedUpload(userId: userId, destination: task.destination, blobId: task.blobId)) {
+                // A delete of this user's removed it while it was stored (CSO-6245-013).
+                logger.debug("Dropped a stored upload a delete removed", "queueId=\(task.queueId)")
                 if let drop = unpersist(task) { drops.append(drop) }
                 continue
             }
-            knownUploads.insert(task.blobId)
+            knownUploads.insert(KnownUpload(userId: userId, blobId: task.blobId))
             uploadQueue[task.blobId] = task
-            cacheBlob(row.data, forKey: task.cacheKey)
+            cacheBlob(row.data, forKey: task.cacheKey, userId: userId)
             restored += 1
         }
         guard restored > 0 else { return drops }
@@ -1987,6 +2222,18 @@ public actor BlobManager {
             let error = Self.uploadWaitError(.unavailable, blobId: blobId)
             for waiter in waiters { waiter.continuation.resume(throwing: error) }
         }
+        let admissions = storageWaiters
+        storageWaiters.removeAll()
+        for waiter in admissions {
+            waiter.resume(throwing: JsBaoError(code: .unavailable, message: "The client was destroyed before the upload was admitted"))
+        }
+        // An admission waiting on a restore under way ends now, whether or
+        // not the storage read it waits on ever returns (CSO-6247-005).
+        let restoring = restoreWaiters
+        restoreWaiters.removeAll()
+        for waiter in restoring.values {
+            waiter.resume(throwing: JsBaoError(code: .unavailable, message: "The client was destroyed before the upload was admitted"))
+        }
         logger.debug("Upload queue shut down", "queued=\(uploadQueue.count) waits=\(waiting.count)")
     }
 
@@ -2003,6 +2250,8 @@ public actor BlobManager {
     /// all-members-async break anyway.
     public func clearCache() {
         memoryBlobs.removeAll()
+        lastRevalidationStatus.removeAll()
+        removalsOfAll &+= 1
     }
 
     /// Evict a single blob from the local memory cache (no server call).
@@ -2014,9 +2263,446 @@ public actor BlobManager {
         // deleted blob can't be served stale under any disposition. Only
         // `family`'s copies go: the other family's are its own.
         let prefix = Self.cachePrefix(family, documentId, blobId)
+        let removed = removeCopies(prefix: prefix, keepingPendingUpload: nil)
+        if family.keepsCacheRules {
+            noteRemoval(blob: prefix)
+            if removed > 0 {
+                logger.debug("Removed local copies", "family=\(family) container=\(documentId) blobId=\(blobId) reason=evicted")
+            }
+        }
+    }
+
+    // MARK: - Local copies (db3 and bucket cache rules)
+
+    /// How long a db3 or bucket copy is served with no request after it was
+    /// last confirmed.
+    static let localCopyMaxAge: TimeInterval = 30 * 60
+
+    /// Remove every copy under `prefix` (each disposition), except, when
+    /// `keepingPendingUpload` names the blob's family and container, while
+    /// an upload of the blob to it is queued or in flight. Answers how many
+    /// were removed.
+    @discardableResult
+    private func removeCopies(prefix: String, keepingPendingUpload pending: (BlobRouteFamily, String, String)?) -> Int {
+        if let (family, container, blobId) = pending, hasPendingUpload(family, container, blobId) { return 0 }
+        var removed = 0
         for key in memoryBlobs.keys where key == prefix || key.hasPrefix("\(prefix)::") {
             memoryBlobs.removeValue(forKey: key)
+            lastRevalidationStatus.removeValue(forKey: key)
+            removed += 1
         }
+        return removed
+    }
+
+    /// Whether an upload of `blobId` to `family`'s `container` is queued or in flight here.
+    private func hasPendingUpload(_ family: BlobRouteFamily, _ container: String, _ blobId: String) -> Bool {
+        [uploadQueue[blobId], immediateUploads[blobId]].contains { task in
+            guard let task else { return false }
+            return !task.isSession && task.family == family && task.documentId == container
+        }
+    }
+
+    /// Advance the mark of one blob's copies, while a download could hold it.
+    private func noteRemoval(blob prefix: String) {
+        guard managedDownloads > 0 else { return }
+        removalsByBlob[prefix, default: 0] &+= 1
+    }
+
+    /// Advance the mark of one container's copies, while a download could hold it.
+    private func noteRemoval(container: String) {
+        guard managedDownloads > 0 else { return }
+        removalsByContainer[container, default: 0] &+= 1
+    }
+
+    private static func containerMark(_ family: BlobRouteFamily, _ container: String) -> String {
+        "\(family)::\(container)"
+    }
+
+    /// The marks a db3 or bucket download read before it left, and the user
+    /// signed in then.
+    struct CopyTicket: Sendable {
+        let key: String
+        let prefix: String
+        let container: String
+        let family: BlobRouteFamily
+        let documentId: String
+        let blobId: String
+        let all: UInt64
+        let byContainer: UInt64
+        let byBlob: UInt64
+        let userId: String?
+        let revalidating: Bool
+    }
+
+    /// How a db3 or bucket read starts.
+    private enum ManagedReadStart: Sendable {
+        /// The copy, served with no request.
+        case serve(Data)
+        /// No copy, and the client may not use the network.
+        case offline
+        /// The user signed in is not the one the read was called under.
+        case identityChanged
+        /// A request, revalidating `copy` when there is one.
+        case fetch(CopyTicket, copy: LocalBlobCopy?)
+    }
+
+    /// Look for the copy and, when a request must leave, read the marks that
+    /// cover it, in one isolated step. A copy kept under another user is not
+    /// this user's. A copy is served as it is while it is fresh, while its
+    /// upload is queued or in flight, and while the client may not use the
+    /// network. A read called under another auth epoch (`startedIn`) is
+    /// served nothing and sends nothing.
+    private func beginManagedRead(
+        family: BlobRouteFamily, documentId: String, blobId: String, key: String, force: Bool, startedIn: UInt64?
+    ) -> ManagedReadStart {
+        let context = runContext()
+        if let startedIn, context.identity.epoch != startedIn { return .identityChanged }
+        let userId = context.identity.userId
+        var copy: LocalBlobCopy?
+        if !force, let entry = memoryBlobs[key], entry.userId == userId {
+            let fresh = Date().timeIntervalSince1970 - entry.confirmedAt < Self.localCopyMaxAge
+            if fresh || !context.networking || hasPendingUpload(family, documentId, blobId) {
+                return .serve(entry.data)
+            }
+            copy = entry
+        }
+        guard context.networking else { return .offline }
+        let prefix = Self.cachePrefix(family, documentId, blobId)
+        let container = Self.containerMark(family, documentId)
+        managedDownloads += 1
+        return .fetch(CopyTicket(
+            key: key, prefix: prefix, container: container, family: family, documentId: documentId, blobId: blobId,
+            all: removalsOfAll, byContainer: removalsByContainer[container] ?? 0, byBlob: removalsByBlob[prefix] ?? 0,
+            userId: userId, revalidating: copy != nil
+        ), copy: copy)
+    }
+
+    /// What a db3 or bucket download ended in.
+    private enum ManagedOutcome: Sendable {
+        /// New bytes and their tag: kept, unless a removal or a change of user came since.
+        case store(Data, etag: String?)
+        /// A 304 for the copy that carried `etag`: its 30 minutes restart.
+        case confirm(etag: String?)
+        /// A 403 or 404: every copy of the blob goes.
+        case remove
+        /// Nothing to keep (a prefetch over the cap, a failure).
+        case none
+    }
+
+    /// Apply a download's outcome, in one isolated step, and end its ticket.
+    private func settleManagedRead(_ ticket: CopyTicket, _ outcome: ManagedOutcome, status: Int) {
+        defer { endManagedDownload() }
+        let userId = runContext().identity.userId
+        if ticket.revalidating { lastRevalidationStatus[ticket.key] = status }
+        let unchanged = removalsOfAll == ticket.all
+            && (removalsByContainer[ticket.container] ?? 0) == ticket.byContainer
+            && (removalsByBlob[ticket.prefix] ?? 0) == ticket.byBlob
+            && userId == ticket.userId
+        let now = Date().timeIntervalSince1970
+        switch outcome {
+        case .remove:
+            let removed = removeCopies(
+                prefix: ticket.prefix, keepingPendingUpload: (ticket.family, ticket.documentId, ticket.blobId)
+            )
+            noteRemoval(blob: ticket.prefix)
+            logger.debug(
+                "Removed local copies",
+                "family=\(ticket.family) container=\(ticket.documentId) blobId=\(ticket.blobId) reason=\(status) removed=\(removed)"
+            )
+        case .store(let data, let etag):
+            guard unchanged else {
+                logger.debug(
+                    "Kept no copy: a removal or a change of user came while the download ran",
+                    "family=\(ticket.family) container=\(ticket.documentId) blobId=\(ticket.blobId)"
+                )
+                return
+            }
+            guard !hasPendingUpload(ticket.family, ticket.documentId, ticket.blobId) else { return }
+            guard data.count <= localCopyMaxBytes else {
+                memoryBlobs.removeValue(forKey: ticket.key)
+                logger.debug(
+                    "Kept no copy of a blob over the cap",
+                    "family=\(ticket.family) container=\(ticket.documentId) blobId=\(ticket.blobId) bytes=\(data.count)"
+                )
+                return
+            }
+            memoryBlobs[ticket.key] = LocalBlobCopy(data: data, etag: etag, confirmedAt: now, userId: ticket.userId)
+        case .confirm(let etag):
+            guard unchanged, var entry = memoryBlobs[ticket.key], entry.etag == etag, entry.userId == ticket.userId else { return }
+            entry.confirmedAt = now
+            memoryBlobs[ticket.key] = entry
+        case .none:
+            return
+        }
+    }
+
+    /// A db3 or bucket download ended without an outcome to apply.
+    private func abandonManagedRead(_ ticket: CopyTicket, status: Int) {
+        if ticket.revalidating { lastRevalidationStatus[ticket.key] = status }
+        endManagedDownload()
+    }
+
+    /// A db3 or bucket read that sent nothing (its user changed).
+    private func cancelManagedRead(_ ticket: CopyTicket) {
+        endManagedDownload()
+    }
+
+    /// What a db3 or bucket read throws once the user signed in is no longer
+    /// the one it was called under.
+    private static func readIdentityChanged(_ blobId: String) -> JsBaoError {
+        JsBaoError(
+            code: .blobReadIdentityChanged,
+            message: "The signed-in user changed before blob \(blobId) was read; nothing was sent or returned",
+            details: ["blobId": .string(blobId)]
+        )
+    }
+
+    private func endManagedDownload() {
+        managedDownloads = max(0, managedDownloads - 1)
+        if managedDownloads == 0 {
+            removalsByContainer.removeAll()
+            removalsByBlob.removeAll()
+        }
+    }
+
+    /// One db3 or bucket download as `readManaged` reads it.
+    private struct ManagedFetch: Sendable {
+        let status: Int
+        let etag: String?
+        /// The bytes of a 2xx; `nil` when a prefetch abandoned a body over the cap.
+        let body: Data?
+        /// The bytes of anything else, the error envelope.
+        let errorBody: Data
+    }
+
+    /// `read` and `prefetch` for the db3 and bucket families: the local copy
+    /// under the cache rules, else the server's, kept under the rules.
+    ///
+    /// A stale copy is revalidated with the download GET, carrying
+    /// `If-None-Match` when the copy has a tag of its own and none when it
+    /// does not; a HEAD is never sent. 304 restarts the copy's 30 minutes;
+    /// 200 replaces it; 403 or 404 removes every copy of the blob and throws;
+    /// anything else (a network error, 401, 429, 5xx) serves the copy
+    /// unchanged. A prefetch reads the declared length before the body and
+    /// abandons a body over the cap. Answers `nil` only for such a prefetch.
+    ///
+    /// `startedIn` is the auth epoch the read or prefetch was called under:
+    /// when the user signed in has changed since, at the read's first step
+    /// or by the time its request is built, nothing is served or sent and it
+    /// throws `.blobReadIdentityChanged` (JS `BLOB_READ_IDENTITY_CHANGED`).
+    /// The request carries a token read before that last check, so it is
+    /// never sent with another user's token.
+    nonisolated func readManaged(
+        family: BlobRouteFamily, documentId: String, blobId: String, force: Bool, disposition: BlobDisposition?,
+        prefetching: Bool, startedIn: UInt64? = nil
+    ) async throws -> Data? {
+        let effectiveDisposition = disposition ?? .inline
+        let key = Self.cacheKey(family, documentId, blobId, effectiveDisposition)
+        let ticket: CopyTicket
+        let copy: LocalBlobCopy?
+        switch await beginManagedRead(
+            family: family, documentId: documentId, blobId: blobId, key: key, force: force, startedIn: startedIn
+        ) {
+        case .serve(let data):
+            return data
+        case .identityChanged:
+            throw Self.readIdentityChanged(blobId)
+        case .offline:
+            throw JsBaoError(
+                code: .offline, message: "Blob \(blobId) has no local copy and the client is offline",
+                details: ["blobId": .string(blobId)]
+            )
+        case .fetch(let started, let local):
+            ticket = started
+            copy = local
+        }
+        let built: URLRequest?
+        do {
+            built = try downloadRequest(
+                family: family, documentId: documentId, blobId: blobId, disposition: effectiveDisposition
+            )
+        } catch {
+            await abandonManagedRead(ticket, status: 0)
+            throw error
+        }
+        guard var request = built else {
+            await abandonManagedRead(ticket, status: 0)
+            throw JsBaoError(code: .invalidArgument, message: "Invalid blob URL")
+        }
+        // The token was read above; a change of user since leaves this
+        // read with nothing to send.
+        if let startedIn, let currentIdentity, currentIdentity().epoch != startedIn {
+            await cancelManagedRead(ticket)
+            logger.debug("A read sent nothing: the signed-in user changed", "family=\(family) container=\(documentId) blobId=\(blobId)")
+            throw Self.readIdentityChanged(blobId)
+        }
+        if let etag = copy?.etag { request.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+
+        let fetched: ManagedFetch
+        do {
+            fetched = prefetching ? try await fetchStreaming(request) : try await fetchWhole(request)
+        } catch {
+            await abandonManagedRead(ticket, status: 0)
+            if let copy {
+                logger.debug("A revalidation could not reach the server; the copy is served", "blobId=\(blobId) error=\(error)")
+                return copy.data
+            }
+            throw error
+        }
+        let status = fetched.status
+        if status == 304, let copy {
+            await settleManagedRead(ticket, .confirm(etag: copy.etag), status: status)
+            return copy.data
+        }
+        if (200..<300).contains(status) {
+            guard let body = fetched.body else {
+                await settleManagedRead(ticket, .none, status: status)
+                return nil
+            }
+            await settleManagedRead(ticket, .store(body, etag: fetched.etag), status: status)
+            return body
+        }
+        if ClientVersionRules.isUpdateRequiredRefusal(status: status, body: fetched.errorBody) { onUpdateRequired?() }
+        let error = HttpError.fromBytes(status: status, message: "Blob download failed", body: fetched.errorBody)
+        if status == 403 || status == 404 {
+            await settleManagedRead(ticket, .remove, status: status)
+            throw error
+        }
+        await abandonManagedRead(ticket, status: status)
+        if let copy {
+            logger.debug("A revalidation could not decide; the copy is served", "blobId=\(blobId) status=\(status)")
+            return copy.data
+        }
+        throw error
+    }
+
+    private nonisolated func fetchWhole(_ request: URLRequest) async throws -> ManagedFetch {
+        let (data, response) = try await NetworkSession.data(for: request, using: networkSession)
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
+        let ok = (200..<300).contains(status)
+        return ManagedFetch(
+            status: status, etag: http?.value(forHTTPHeaderField: "ETag"), body: ok ? data : nil, errorBody: ok ? Data() : data
+        )
+    }
+
+    /// A prefetch's download: the declared length is read before the body,
+    /// and a body over the cap is abandoned, unread past the cap.
+    private nonisolated func fetchStreaming(_ request: URLRequest) async throws -> ManagedFetch {
+        do {
+            let (bytes, response) = try await NetworkSession.bytes(for: request, using: networkSession)
+            let http = response as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
+            let etag = http?.value(forHTTPHeaderField: "ETag")
+            let ok = (200..<300).contains(status)
+            if ok, response.expectedContentLength > Int64(localCopyMaxBytes) {
+                bytes.task.cancel()
+                logger.debug("Prefetch skipped a blob over the cap", "url=\(request.url?.path ?? "") bytes=\(response.expectedContentLength)")
+                return ManagedFetch(status: status, etag: etag, body: nil, errorBody: Data())
+            }
+            var body = Data()
+            if response.expectedContentLength > 0 { body.reserveCapacity(Int(response.expectedContentLength)) }
+            for try await byte in bytes {
+                body.append(byte)
+                if ok, body.count > localCopyMaxBytes {
+                    bytes.task.cancel()
+                    logger.debug("Prefetch skipped a blob over the cap", "url=\(request.url?.path ?? "")")
+                    return ManagedFetch(status: status, etag: etag, body: nil, errorBody: Data())
+                }
+            }
+            return ManagedFetch(status: status, etag: etag, body: ok ? body : nil, errorBody: ok ? Data() : body)
+        } catch {
+            throw JsBaoNetworkError.normalizing(error)
+        }
+    }
+
+    /// The client learned a db3 is gone or evicted: that db3's copies go,
+    /// except those of an upload still queued or in flight, and any download
+    /// of its blobs running now keeps nothing. Each removal logs one line.
+    func dropLocalCopies(db3Id: String) {
+        db3CopyDrops += 1
+        let containerPrefix = "\(Self.cachePrefix(.db3, db3Id, ""))"
+        let pending = Set(
+            (Array(uploadQueue.values) + Array(immediateUploads.values))
+                .filter { !$0.isSession && $0.family == .db3 && $0.documentId == db3Id }
+                .map { Self.cachePrefix(.db3, db3Id, $0.blobId) }
+        )
+        var removed = 0
+        for key in memoryBlobs.keys where key.hasPrefix(containerPrefix) {
+            if pending.contains(where: { key == $0 || key.hasPrefix("\($0)::") }) { continue }
+            memoryBlobs.removeValue(forKey: key)
+            lastRevalidationStatus.removeValue(forKey: key)
+            removed += 1
+        }
+        noteRemoval(container: Self.containerMark(.db3, db3Id))
+        logger.debug("Removed a db3's local copies", "family=db3 container=\(db3Id) removed=\(removed) reason=db3-gone-or-evicted")
+    }
+
+    /// The hook the client's db3 lifecycle runs on every event it emits: a
+    /// `Db3GoneEvent` or `Db3EvictedEvent`, whatever its reason, schedules
+    /// `dropLocalCopies(db3Id:)` and answers its task; any other event
+    /// schedules nothing.
+    @discardableResult
+    nonisolated func dropLocalCopies(onDb3Loss payload: any JsBaoEventPayload) -> Task<Void, Never>? {
+        let db3Id: String
+        if let gone = payload as? Db3GoneEvent {
+            db3Id = gone.id
+        } else if let evicted = payload as? Db3EvictedEvent {
+            db3Id = evicted.id
+        } else {
+            return nil
+        }
+        return Task { await self.dropLocalCopies(db3Id: db3Id) }
+    }
+
+    /// A change of user: the db3 and bucket copies kept under anyone else go
+    /// (a queued or in-flight upload's stay with its upload), and every
+    /// download running now keeps nothing.
+    private func dropOtherUsersCopies(keeping userId: String?) {
+        removalsOfAll &+= 1
+        let pending = Set(
+            (Array(uploadQueue.values) + Array(immediateUploads.values))
+                .filter { !$0.isSession && $0.family.keepsCacheRules }
+                .map { Self.cachePrefix($0.family, $0.documentId, $0.blobId) }
+        )
+        var removed = 0
+        for (key, entry) in memoryBlobs where entry.userId != userId && (key.hasPrefix("db3::") || key.hasPrefix("bucket::")) {
+            if pending.contains(where: { key.hasPrefix("\($0)::") }) { continue }
+            memoryBlobs.removeValue(forKey: key)
+            lastRevalidationStatus.removeValue(forKey: key)
+            removed += 1
+        }
+        if removed > 0 { logger.debug("Removed another user's local copies", "removed=\(removed) reason=user-changed") }
+    }
+
+    /// Test-visible: the copy kept under `key`'s parts, whoever it is for.
+    func localCopy(family: BlobRouteFamily, documentId: String, blobId: String, disposition: BlobDisposition) -> LocalBlobCopy? {
+        memoryBlobs[Self.cacheKey(family, documentId, blobId, disposition)]
+    }
+
+    /// Test hook: move every copy's confirmation `seconds` into the past, so
+    /// the 30 minutes are reached without waiting.
+    func backdateLocalCopies(by seconds: TimeInterval) {
+        for (key, var entry) in memoryBlobs {
+            entry.confirmedAt -= seconds
+            memoryBlobs[key] = entry
+        }
+    }
+
+    /// Test hook: keep a copy for the user signed in now.
+    func storeLocalCopyForTest(
+        family: BlobRouteFamily, documentId: String, blobId: String, data: Data, etag: String? = nil,
+        disposition: BlobDisposition = .inline
+    ) {
+        memoryBlobs[Self.cacheKey(family, documentId, blobId, disposition)] = LocalBlobCopy(
+            data: data, etag: etag, confirmedAt: Date().timeIntervalSince1970, userId: runContext().identity.userId
+        )
+    }
+
+    /// Test-visible: the status the last revalidation of a copy was answered
+    /// (0 for a network error), or `nil` when it was never revalidated.
+    func lastRevalidation(family: BlobRouteFamily, documentId: String, blobId: String, disposition: BlobDisposition) -> Int? {
+        lastRevalidationStatus[Self.cacheKey(family, documentId, blobId, disposition)]
     }
 
     // MARK: - Private
@@ -2024,11 +2710,133 @@ public actor BlobManager {
     /// The isolated half of the memory cache, so `read` / `uploadFromSource`
     /// can stay `nonisolated` and keep their network work off the actor.
     private func cachedBlob(forKey key: String) -> Data? {
-        memoryBlobs[key]
+        memoryBlobs[key]?.data
     }
 
-    private func cacheBlob(_ data: Data, forKey key: String) {
-        memoryBlobs[key] = data
+    /// Keep `data` under `key`, confirmed now, for `userId` (the cache rules
+    /// read it for the db3 and bucket families only).
+    private func cacheBlob(_ data: Data, forKey key: String, userId: String? = nil) {
+        memoryBlobs[key] = LocalBlobCopy(data: data, etag: nil, confirmedAt: Date().timeIntervalSince1970, userId: userId)
+    }
+
+    /// How an upload is admitted (`admitUpload(_:restoredFor:)`).
+    private enum UploadAdmission: Sendable {
+        /// Kept, bound and written, as `beginDocumentUpload` does.
+        case begun((task: UploadTask, token: String?, write: Task<Void, Never>?))
+        /// The id is held here for the same target, bytes and owner.
+        case held
+        /// The id is held here for another target, with other bytes or by
+        /// another owner.
+        case refused
+        /// The user signed in changed since the restore the caller waited
+        /// for (or that restore must be read again): wait again, then retry.
+        case stale
+    }
+
+    /// Admit an upload, in one isolated step: an upload naming its own id
+    /// is checked against the queue, the uploads in flight (bound or not)
+    /// and the rows the last restore left stored, and only a free id is
+    /// kept, bound and written. `restoredFor` is the identity generation
+    /// whose restore the caller waited for (`uploadsRestored()`); when the
+    /// user signed in now is another, nothing is decided (`.stale`), so an
+    /// upload is never bound to a user whose stored uploads were not read
+    /// first (CSO-6247-001). The user is read once, and the check and the
+    /// reservation both use that read: a change of user after it is settled
+    /// by the next step, with this upload already bound to the user it was
+    /// checked for (CSO-6247-006). Nothing is written for an id this step
+    /// does not admit.
+    private func admitUpload(_ task: UploadTask, restoredFor: UInt64?) -> UploadAdmission {
+        let identity = runContext().identity
+        if let restoredFor {
+            let owner = identity.userId
+            guard restoredFor == identityGeneration else { return .stale }
+            if let gaps = restoreGaps, gaps.generation == identityGeneration {
+                if gaps.listFailed { return .stale }
+                if gaps.unrestored.contains(task.blobId) {
+                    logger.debug("Refused an upload naming the id of a stored upload not restored", "blobId=\(task.blobId)")
+                    return .refused
+                }
+            }
+            if let held = uploadQueue[task.blobId] ?? immediateUploads[task.blobId] ?? unboundUploads[task.blobId] {
+                if !held.isSession, held.destination == task.destination, held.sha256 == task.sha256, held.userId == owner {
+                    return .held
+                }
+                logger.debug(
+                    "Refused an upload naming an id already held here",
+                    "blobId=\(task.blobId) sameTarget=\(held.destination == task.destination) sameBytes=\(held.sha256 == task.sha256)"
+                )
+                return .refused
+            }
+        }
+        return .begun(beginDocumentUpload(task, identity: identity))
+    }
+
+    /// Return once the stored uploads of the user signed in now have been
+    /// restored into the queue, answering the identity generation they were
+    /// restored for: at once with no offline store or nobody signed in;
+    /// after `storageDidBecomeReady()` when storage is not bound yet; after
+    /// the restore under way otherwise. A restore that could not read
+    /// everything is read once more; when the stored records still cannot be
+    /// listed it throws `.unavailable` (an upload naming its own id cannot be
+    /// checked against them). Throws `.unavailable` once `shutdown()` has run
+    /// or when it runs during the wait, whether or not the read it waits on
+    /// returns.
+    func uploadsRestored() async throws -> UInt64 {
+        var reread = false
+        while true {
+            guard !isShutdown else {
+                throw JsBaoError(code: .unavailable, message: "The client was destroyed before the upload was admitted")
+            }
+            guard offlineStore != nil, runContext().identity.userId != nil else { return identityGeneration }
+            guard storageBound else {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                    storageWaiters.append(continuation)
+                }
+                continue
+            }
+            let generation = identityGeneration
+            if let restore = hydration, restore.generation == generation {
+                try await awaitRestore(restore.task)
+            }
+            guard !isShutdown else { continue }
+            // A change of user meanwhile has its own restore: wait for that one.
+            let context = runContext()
+            guard generation == identityGeneration else { continue }
+            guard let gaps = restoreGaps, gaps.generation == generation,
+                  gaps.listFailed || !gaps.unrestored.isEmpty
+            else { return generation }
+            if !reread {
+                reread = true
+                logger.debug("Reading the stored uploads again before admitting an upload naming its own id")
+                startHydration(for: context.identity)
+                continue
+            }
+            guard !gaps.listFailed else {
+                throw JsBaoError(
+                    code: .unavailable,
+                    message: "The stored uploads could not be read, so an upload naming its own id cannot be admitted"
+                )
+            }
+            // The rows still left stored are refused by id at admission.
+            return generation
+        }
+    }
+
+    /// Wait for `restore`, or until `shutdown()` ends the wait.
+    private func awaitRestore(_ restore: Task<Void, Never>) async throws {
+        let id = nextRestoreWaiter
+        nextRestoreWaiter &+= 1
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            restoreWaiters[id] = continuation
+            Task {
+                await restore.value
+                self.endRestoreWait(id)
+            }
+        }
+    }
+
+    private func endRestoreWait(_ id: UInt64) {
+        restoreWaiters.removeValue(forKey: id)?.resume()
     }
 
     /// Keep a document upload's bytes and bind it to the user signed in now,
@@ -2036,21 +2844,33 @@ public actor BlobManager {
     /// and bytes. `token` is that user's, from the same read: the first PUT
     /// sends it whoever is signed in by the time it leaves. With no user
     /// signed in it stays unbound, nothing is written and the PUT sends the
-    /// transport's token.
+    /// transport's token. `identity` is the caller's read of the user, taken
+    /// in this same isolated step (`runContext()`), so the generation in
+    /// force is still that user's; it is not read again here.
     private func beginDocumentUpload(
-        _ task: UploadTask
+        _ task: UploadTask, identity: UploadIdentity
     ) -> (task: UploadTask, token: String?, write: Task<Void, Never>?) {
         var task = task
-        cacheBlob(task.data, forKey: task.cacheKey)
-        knownUploads.insert(task.blobId)
-        let identity = runContext().identity
-        guard let userId = identity.userId else { return (task, nil, nil) }
+        cacheBlob(task.data, forKey: task.cacheKey, userId: identity.userId)
+        knownUploads.insert(KnownUpload(userId: identity.userId, blobId: task.blobId))
+        guard let userId = identity.userId else {
+            // Not written, but its id is held until the first PUT settles.
+            unboundUploads[task.blobId] = task
+            return (task, nil, nil)
+        }
         task.userId = userId
         task.generation = identityGeneration
         immediateUploads[task.blobId] = task
         var inFlight = task
         inFlight.uploading = true
         return (task, identity.token, persist(inFlight, withBytes: true))
+    }
+
+    /// The first attempt of `task` settled (landed, dropped or queued): it is
+    /// no longer in flight, bound or not.
+    private func settleFirstAttempt(_ task: UploadTask) {
+        immediateUploads.removeValue(forKey: task.blobId)
+        unboundUploads.removeValue(forKey: task.blobId)
     }
 
     /// Whether the first PUT's outcome is its user's to see: the upload is
@@ -2062,10 +2882,29 @@ public actor BlobManager {
     /// The first PUT landed: its rows go. `live` is false after `shutdown()`,
     /// when nothing changes, and while another user is signed in, when the
     /// rows go and nothing is emitted.
-    private func finishImmediateUpload(_ task: UploadTask) -> (live: Bool, write: Task<Void, Never>?) {
-        immediateUploads.removeValue(forKey: task.blobId)
+    private func finishImmediateUpload(_ task: UploadTask, answer: UploadAnswer) -> (live: Bool, write: Task<Void, Never>?) {
+        settleFirstAttempt(task)
         guard !isShutdown else { return (false, nil) }
+        if task.retainLocal != false { landedUploadCopy(task, answer: answer) }
         return (ownerSignedIn(task), unpersist(task))
+    }
+
+    /// A db3 or bucket upload landed: its copy takes the tag of its own
+    /// answer (none when the answer has none) and its 30 minutes start now;
+    /// a copy over the cap is dropped. Isolated and `await`-free.
+    private func landedUploadCopy(_ task: UploadTask, answer: UploadAnswer) {
+        guard task.family.keepsCacheRules, var entry = memoryBlobs[task.cacheKey] else { return }
+        guard task.data.count <= localCopyMaxBytes else {
+            memoryBlobs.removeValue(forKey: task.cacheKey)
+            logger.debug(
+                "Kept no copy of an upload over the cap",
+                "family=\(task.family) container=\(task.documentId) blobId=\(task.blobId) bytes=\(task.data.count)"
+            )
+            return
+        }
+        entry.etag = answer.etag
+        entry.confirmedAt = Date().timeIntervalSince1970
+        memoryBlobs[task.cacheKey] = entry
     }
 
     /// The first PUT was refused: the bytes and the rows go. While another
@@ -2073,7 +2912,7 @@ public actor BlobManager {
     /// for its user instead, and `live` is false.
     private func dropImmediateUpload(_ task: UploadTask) -> (live: Bool, write: Task<Void, Never>?) {
         guard ownerSignedIn(task) else { return queueForRetry(task) }
-        immediateUploads.removeValue(forKey: task.blobId)
+        settleFirstAttempt(task)
         guard !isShutdown else { return (false, nil) }
         evict(documentId: task.documentId, blobId: task.blobId, family: task.family)
         return (true, unpersist(task))
@@ -2085,7 +2924,7 @@ public actor BlobManager {
     /// in it is queued inert for its user, who re-adopts it on sign-in, and
     /// `live` is false: nothing is emitted.
     private func queueForRetry(_ task: UploadTask) -> (live: Bool, write: Task<Void, Never>?) {
-        immediateUploads.removeValue(forKey: task.blobId)
+        settleFirstAttempt(task)
         guard !isShutdown else { return (false, nil) }
         var task = task
         let live = ownerSignedIn(task)
@@ -2103,8 +2942,8 @@ public actor BlobManager {
         let identity = runContext().identity
         guard identity.userId == userId, let current = identity.token, current != token else { return nil }
         if let queued = uploadQueue[task.blobId] {
-            guard queued.attempt == task.attempt, queued.uploading else { return nil }
-        } else if immediateUploads[task.blobId] == nil {
+            guard queued.reservation == task.reservation, queued.attempt == task.attempt, queued.uploading else { return nil }
+        } else if immediateUploads[task.blobId]?.reservation != task.reservation {
             return nil
         }
         return current
@@ -2116,19 +2955,20 @@ public actor BlobManager {
     /// so when the owner has a new token since, the PUT is sent once more
     /// with it, which is what the transport's retry did before the header
     /// was pinned.
+    @discardableResult
     private nonisolated func putOwnedDocumentBlob(
         _ task: UploadTask, options: BlobUploadSourceOptions, token: String?
-    ) async throws {
+    ) async throws -> Data {
         do {
-            try await putDocumentBlob(
+            return try await putDocumentBlob(
                 documentId: task.documentId, blobId: task.blobId, data: task.data, options: options, token: token,
-                family: task.family
+                family: task.family, tags: task.tags
             )
         } catch let error as HttpError where error.status == 401 {
             guard let token, let refreshed = await refreshedToken(for: task, replacing: token) else { throw error }
-            try await putDocumentBlob(
+            return try await putDocumentBlob(
                 documentId: task.documentId, blobId: task.blobId, data: task.data, options: options, token: refreshed,
-                family: task.family
+                family: task.family, tags: task.tags
             )
         }
     }
@@ -2159,12 +2999,18 @@ public actor BlobManager {
 
     /// Every key of `family`'s copies of a blob starts with this.
     static func cachePrefix(_ family: BlobRouteFamily, _ documentId: String, _ blobId: String) -> String {
-        family == .db3 ? "db3::\(documentId)::\(blobId)" : "\(documentId)::\(blobId)"
+        switch family {
+        case .documents: return "\(documentId)::\(blobId)"
+        case .db3: return "db3::\(documentId)::\(blobId)"
+        case .bucket: return "bucket::\(documentId)::\(blobId)"
+        }
     }
 
     /// The route of a blob in `family`: `/documents/{documentId}/blobs/{blobId}`
-    /// as it always was, or `/db3/{db3Id}/blobs/{blobId}` with each id encoded.
-    /// The db3 family throws `.invalidArgument` for an id of exactly `.` or `..`.
+    /// as it always was, or `/db3/{db3Id}/blobs/{blobId}` and
+    /// `/blob-buckets/{bucket}/blobs/{blobId}` with each id encoded.
+    /// The db3 and bucket families throw `.invalidArgument` for an id of
+    /// exactly `.` or `..`.
     static func blobPath(_ family: BlobRouteFamily, documentId: String, blobId: String) throws -> String {
         switch family {
         case .documents:
@@ -2173,6 +3019,10 @@ public actor BlobManager {
             let db3 = try URLEncoding.pathSegment(documentId, name: "db3Id")
             let blob = try URLEncoding.pathSegment(blobId, name: "blobId")
             return "/db3/\(db3)/blobs/\(blob)"
+        case .bucket:
+            let bucket = try URLEncoding.pathSegment(documentId, name: "bucket")
+            let blob = try URLEncoding.pathSegment(blobId, name: "blobId")
+            return "/blob-buckets/\(bucket)/blobs/\(blob)"
         }
     }
 
@@ -2401,7 +3251,7 @@ public actor BlobManager {
                 await rearmQueueTimer()
                 return
             }
-            try await withTaskCancellationHandler {
+            let body = try await withTaskCancellationHandler {
                 try await transfer.value
             } onCancel: {
                 transfer.cancel()
@@ -2409,7 +3259,7 @@ public actor BlobManager {
 
             // An attempt that is no longer the task's (its user signed out,
             // or it was cancelled) completes nothing and emits nothing.
-            if let queueEmpty = await completeUploadTask(task) {
+            if let queueEmpty = await completeUploadTask(task, answer: UploadAnswer.parse(body)) {
                 // Mirror JS `emitUploadComplete`: carry the full queue record.
                 emit?(BlobUploadCompletedEvent(
                     documentId: task.documentId,
@@ -2481,18 +3331,23 @@ public actor BlobManager {
     /// of an owned task is no longer the task's (a change of user or a cancel
     /// came first): nothing is completed. An unbound task completes as it
     /// always did.
-    private func completeUploadTask(_ task: UploadTask) -> Bool? {
+    private func completeUploadTask(_ task: UploadTask, answer: UploadAnswer) -> Bool? {
         activeUploads = max(0, activeUploads - 1)
         guard !isShutdown else { return nil }
         _ = runContext()
         if task.userId != nil {
             guard let current = uploadQueue[task.blobId], current.attempt == task.attempt else { return nil }
         }
+        // An upload of the same id made since this one was removed is not
+        // this one's to complete (CSO-6247-009).
+        if let current = uploadQueue[task.blobId], current.reservation != task.reservation { return nil }
         if let removed = uploadQueue.removeValue(forKey: task.blobId) { unpersist(removed) }
-        // JS `handleUploadSuccess`: a db3 upload made with `retainLocal: false`
-        // keeps no local copy once it lands, queued or not.
-        if task.family == .db3, task.retainLocal == false {
-            evict(documentId: task.documentId, blobId: task.blobId, family: .db3)
+        // JS `handleUploadSuccess`: a db3 or bucket upload made with
+        // `retainLocal: false` keeps no local copy once it lands, queued or not.
+        if task.family != .documents, task.retainLocal == false {
+            evict(documentId: task.documentId, blobId: task.blobId, family: task.family)
+        } else {
+            landedUploadCopy(task, answer: answer)
         }
         return uploadQueue.isEmpty
     }
@@ -2515,7 +3370,10 @@ public actor BlobManager {
         guard var updatedTask = uploadQueue[task.blobId] else {
             return (nil, uploadQueue.isEmpty)
         }
-        // An owned task's attempt that is no longer its own records nothing.
+        // Another upload of the id, made since this one was removed, records
+        // nothing of this attempt (CSO-6247-009); nor does an owned task's
+        // attempt that is no longer its own.
+        if updatedTask.reservation != task.reservation { return (nil, false) }
         if updatedTask.userId != nil, updatedTask.attempt != task.attempt {
             return (nil, false)
         }
@@ -2632,7 +3490,8 @@ public actor BlobManager {
     /// (`src/client/internal/blobManager.ts:1305-1318`):
     ///
     /// - `408` (request timeout), `409` (conflict) and `429` (rate limited)
-    ///   are retryable even though they are 4xx.
+    ///   are retryable even though they are 4xx; a db3 or bucket `409` is
+    ///   terminal (`shouldQueueError(_:family:)`).
     /// - Any `5xx` is retryable — the server may recover.
     /// - Every other `4xx` (400 validation, 401, 403, 404, 413, …) is
     ///   permanent: retrying re-sends the same bytes to the same rejection
@@ -2650,9 +3509,10 @@ public actor BlobManager {
     /// so no rule here needs to know how that failure is spelled.
     /// `BlobRefreshOutageTests` pins the behavior end to end.
     static func shouldQueueError(_ error: Error, family: BlobRouteFamily) -> Bool {
-        // The db3 route answers `NOT_A_DB3` for a document that is not a db3:
-        // no retry changes that (JS `isNotADb3`).
-        if family == .db3, let httpError = error as? HttpError, httpError.status == 409, httpError.serverCode == "NOT_A_DB3" {
+        // A db3 or bucket 409 says other bytes are stored under the id, or
+        // (db3 `NOT_A_DB3`) that the document is not a db3: no retry changes
+        // either. A document upload's 409 is still retried.
+        if family == .db3 || family == .bucket, let httpError = error as? HttpError, httpError.status == 409 {
             return false
         }
         return shouldQueueError(error)
@@ -2767,6 +3627,16 @@ struct UploadTask: Sendable {
     /// Cancels the transfers in flight of a queued document or db3 upload;
     /// only a db3 batch delete calls it (CSO-6245-011).
     var cancelQueuedTransfer: (@Sendable () -> Void)?
+    /// A bucket upload's tags (`X-Blob-Tags`); `nil` for every other upload.
+    var tags: [String]?
+    /// This upload, as distinct from any other upload of the same blob id:
+    /// taken when the upload is made or restored and kept by every copy of
+    /// it. The queue is keyed by blob id, and an id the caller names can be
+    /// queued again once its upload was deleted, so an attempt checks the
+    /// entry it finds is still its own upload before it starts or applies
+    /// its outcome (CSO-6247-009); the attempt token alone restarts at each
+    /// upload and can match.
+    let reservation = UUID()
 
     /// The queue identifier. Mirrors JS, where `queueId === blobId`.
     var queueId: String { blobId }
@@ -2779,8 +3649,11 @@ struct UploadTask: Sendable {
     /// The route family a document or db3 upload uses; a session upload's
     /// local copy is kept as a document one is.
     var family: BlobRouteFamily {
-        if case .db3 = destination { return .db3 }
-        return .documents
+        switch destination {
+        case .db3: return .db3
+        case .bucket: return .bucket
+        case .document, .agentSession: return .documents
+        }
     }
 
     /// The memory-cache key of the upload's bytes, under its disposition.
@@ -2840,7 +3713,8 @@ extension UploadTask {
             updatedAt: Self.milliseconds(updatedAt),
             lastError: lastError,
             lastErrorCode: lastErrorCode,
-            destination: destination == .document ? nil : destination
+            destination: destination == .document ? nil : destination,
+            tags: tags
         )
     }
 
@@ -2871,6 +3745,7 @@ extension UploadTask {
         createdAt = record.createdAt / 1000
         updatedAt = record.updatedAt / 1000
         destination = record.destination ?? .document
+        tags = record.tags
         self.userId = userId
         self.generation = generation
     }
@@ -2880,29 +3755,61 @@ extension UploadTask {
     }
 }
 
-/// An upload a successful db3 delete of `userId`'s removed.
-struct Db3BatchDeletedUpload: Hashable, Sendable {
+/// A blob's local copy: its bytes, and, read by the db3 and bucket cache
+/// rules, the tag that came with those bytes, when it was last confirmed and
+/// the user it was kept under.
+struct LocalBlobCopy: Sendable, Equatable {
+    var data: Data
+    var etag: String?
+    var confirmedAt: TimeInterval
+    var userId: String?
+}
+
+/// An upload a successful db3 or bucket delete of `userId`'s removed.
+struct DeletedUpload: Hashable, Sendable {
     let userId: String
-    let db3Id: String
+    let destination: UploadDestination
+    let blobId: String
+}
+
+/// An upload this manager has queued or attempted, by the user it is bound
+/// to (`nil` when it is unbound, which is never stored) and its blob id.
+struct KnownUpload: Hashable, Sendable {
+    let userId: String?
     let blobId: String
 }
 
 /// Where an upload goes.
-enum UploadDestination: Sendable, Equatable {
+enum UploadDestination: Sendable, Equatable, Hashable {
     /// `/documents/{documentId}/blobs/{blobId}`.
     case document
     /// `/db3/{db3Id}/blobs/{blobId}`, the db3 being the upload's document.
     case db3(String)
     /// `/agent-sessions/{sessionId}/attachments/{blobId}`.
     case agentSession(String)
+    /// `/blob-buckets/{bucket}/blobs/{blobId}`, the bucket (its id or key, as
+    /// the caller gave it) being the upload's document.
+    case bucket(String)
 }
 
 /// Which routes a blob is reached through: `documents/:id/blobs/*`, or a
 /// db3's own `db3/:id/blobs/*`. The two keep their local copies apart, and
 /// the db3 family follows the JS client's offline rules.
-enum BlobRouteFamily: Sendable, Equatable {
+enum BlobRouteFamily: Sendable, Equatable, Hashable {
     case documents
     case db3
+    /// A bucket's `blob-buckets/:bucket/blobs/*` routes.
+    case bucket
+
+    /// Whether uploads wait in the queue while the client may not use the
+    /// network, and a read with no local copy throws `.offline`: the db3 and
+    /// bucket families.
+    var queuesWhileOffline: Bool { self != .documents }
+
+    /// Whether local copies follow the cache rules (bound to a user, capped,
+    /// revalidated when 30 minutes old, removed on a 403 or 404): the db3 and
+    /// bucket families.
+    var keepsCacheRules: Bool { self != .documents }
 }
 
 /// The token in force, the user it names, and the auth epoch: a count the

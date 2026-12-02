@@ -1,0 +1,27 @@
+{
+  "model": "Session",
+  "row": {
+    "id": "01K6SESSION0000000000000000",
+    "agentKey": "support",
+    "status": "idle",
+    "createdAt": "2026-11-18T12:00:00.000Z",
+    "createTotalMs": 900,
+    "createResolveMs": 100,
+    "createDb3Ms": 400,
+    "createBindMs": 300,
+    "createRowsMs": 200
+  },
+  "expect": {
+    "id": "01K6SESSION0000000000000000",
+    "agentKey": "support",
+    "status": "idle",
+    "createTotalMs": 900,
+    "createResolveMs": 100,
+    "createDb3Ms": 400,
+    "createBindMs": 300,
+    "createRowsMs": 200,
+    "deletingAt": {
+      "$absent": true
+    }
+  }
+}

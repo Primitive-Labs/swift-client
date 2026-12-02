@@ -200,7 +200,7 @@ final class BundledSQLiteHermeticTests: XCTestCase {
 
     func testNoSourceImportsTheSystemSQLiteModule() throws {
         var importing: [String] = []
-        for directory in ["swift-client/Sources", "packages/swift-primitive-app/Sources"] {
+        for directory in ["swift-client/Sources", "templates/primitive-swift-template/Sources"] {
             let files = try Self.swiftFiles(under: directory)
             XCTAssertFalse(files.isEmpty, "\(directory) holds Swift sources")
             for (path, text) in files where text.split(separator: "\n").contains(where: {
@@ -213,7 +213,7 @@ final class BundledSQLiteHermeticTests: XCTestCase {
     }
 
     func testNoManifestLinksTheSystemSQLiteLibrary() throws {
-        for manifest in ["swift-client/Package.swift", "packages/swift-primitive-app/Package.swift"] {
+        for manifest in ["swift-client/Package.swift", "templates/primitive-swift-template/Package.swift"] {
             let text = ClientSourceText.stripComments(try ClientSourceText.repoFile(manifest))
             XCTAssertFalse(text.contains("linkedLibrary(\"sqlite3\""), "\(manifest) links the system sqlite3")
         }

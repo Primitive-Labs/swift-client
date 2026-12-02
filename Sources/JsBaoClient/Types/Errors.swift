@@ -339,6 +339,13 @@ public enum JsBaoErrorCode: String, Sendable {
     case db3IndexModelTooLarge = "DB3_INDEX_MODEL_TOO_LARGE"
     /// The upload carries no body, or headers that do not describe one.
     case db3IndexModelInvalid = "DB3_INDEX_MODEL_INVALID"
+    // The blob read code, appended for the reason given above
+    // `documentFormatMismatch`; the JS client's string verbatim.
+    /// The signed-in user changed after a db3 or bucket blob `read` started:
+    /// nothing was sent for it and nothing is returned. A `prefetch` stops at
+    /// the same change. `details` carry `blobId`. Read again as the user
+    /// signed in now.
+    case blobReadIdentityChanged = "BLOB_READ_IDENTITY_CHANGED"
 }
 
 /// Main error type for the JsBao client library
@@ -786,6 +793,21 @@ enum NetworkSession {
     ) async throws -> (Data, URLResponse) {
         do {
             return try await session.data(from: url)
+        } catch {
+            throw JsBaoNetworkError.normalizing(error)
+        }
+    }
+
+    /// Starts `request` and answers the response head with a byte stream for
+    /// the body, so a caller can read the declared length before the body.
+    /// An error raised while starting is normalized here; the caller
+    /// normalizes errors raised while it iterates the stream.
+    static func bytes(
+        for request: URLRequest,
+        using session: URLSession = NetworkSession.uncached
+    ) async throws -> (URLSession.AsyncBytes, URLResponse) {
+        do {
+            return try await session.bytes(for: request)
         } catch {
             throw JsBaoNetworkError.normalizing(error)
         }

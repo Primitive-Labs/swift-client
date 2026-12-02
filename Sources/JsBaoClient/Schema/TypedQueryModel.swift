@@ -2,7 +2,7 @@ import Foundation
 
 /// A generated model whose fields have typed tokens: `swift-bao-codegen`
 /// conforms every model it writes, with one token per field (`id` included)
-/// on `fields`. A vector field has no token.
+/// on `fields`. A vector field's token takes `exists` only.
 ///
 /// The conformance gives the model labelled reads checked against its
 /// fields, beside the `DocumentFilter` ones, which are unchanged:
@@ -42,6 +42,7 @@ public extension TypedQueryModel {
     typealias _DateFieldToken = ModelDateField<Self>
     typealias _StringSetFieldToken = ModelStringSetField<Self>
     typealias _JSONFieldToken = ModelJSONField<Self>
+    typealias _VectorFieldToken = ModelVectorField<Self>
     typealias _EnumFieldToken<Value: RawRepresentable & Sendable> = ModelEnumField<Self, Value>
         where Value.RawValue == String
 }
