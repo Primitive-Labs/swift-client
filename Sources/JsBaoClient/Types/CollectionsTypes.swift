@@ -130,6 +130,78 @@ public struct CollectionDocumentInfo: Decodable, Sendable, Equatable {
     public let tags: [String]?
 }
 
+/// One db3 in a collection, as `collections.listDb3(collectionId:options:)`
+/// lists it: the db3's row, the caller's level on it, and when and by whom it
+/// was added. Mirrors JS `CollectionDb3Info`.
+///
+/// The db3 row fields decode as `Db3Info` decodes them: a null `title` is
+/// `""`, and an absent `sync` is `true`.
+public struct CollectionDb3Info: Decodable, Sendable, Equatable {
+    public let id: String
+    /// The title, `""` when it has none.
+    public let title: String
+    /// Who created it: a user id, or `sys:<appId>` for one the app created.
+    public let createdBy: String
+    public let createdAt: String
+    public let modifiedAt: String
+    /// Who holds it: `user:<userId>`, `app`, or the platform resource that
+    /// holds it.
+    public let custodian: String?
+    /// Whether clients sync it over a socket.
+    public let sync: Bool
+    /// Its type's name, or `nil` for an untyped db3.
+    public let type: String?
+    /// The caller's level on the db3 (`.owner` for an app owner or admin). A
+    /// level this client does not know is `.unknown`.
+    public let permission: DocumentAccessLevel?
+    /// The collection it is listed in.
+    public let collectionId: String
+    /// When it was added to the collection.
+    public let addedAt: String?
+    /// Who added it.
+    public let addedBy: String?
+
+    public init(
+        id: String, title: String, createdBy: String, createdAt: String, modifiedAt: String,
+        custodian: String?, sync: Bool, type: String?, permission: DocumentAccessLevel?,
+        collectionId: String, addedAt: String?, addedBy: String?
+    ) {
+        self.id = id
+        self.title = title
+        self.createdBy = createdBy
+        self.createdAt = createdAt
+        self.modifiedAt = modifiedAt
+        self.custodian = custodian
+        self.sync = sync
+        self.type = type
+        self.permission = permission
+        self.collectionId = collectionId
+        self.addedAt = addedAt
+        self.addedBy = addedBy
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case permission, collectionId, addedAt, addedBy
+    }
+
+    public init(from decoder: Decoder) throws {
+        let row = try Db3RowFields(from: decoder)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = row.id
+        title = row.title
+        createdBy = row.createdBy
+        createdAt = row.createdAt
+        modifiedAt = row.modifiedAt
+        custodian = row.custodian
+        sync = row.sync
+        type = row.type
+        permission = try c.decodeIfPresent(DocumentAccessLevel.self, forKey: .permission)
+        collectionId = try c.decode(String.self, forKey: .collectionId)
+        addedAt = try c.decodeIfPresent(String.self, forKey: .addedAt)
+        addedBy = try c.decodeIfPresent(String.self, forKey: .addedBy)
+    }
+}
+
 /// A summary of a collection a given document belongs to. Mirrors JS
 /// `DocumentCollectionInfo`.
 public struct DocumentCollectionInfo: Decodable, Sendable, Equatable {
@@ -543,6 +615,12 @@ struct CollectionInfoPage: Decodable {
 
 struct CollectionDocumentPage: Decodable {
     let items: [CollectionDocumentInfo]
+    let nextCursor: String?
+    let hasMore: Bool?
+}
+
+struct CollectionDb3Page: Decodable {
+    let items: [CollectionDb3Info]
     let nextCursor: String?
     let hasMore: Bool?
 }

@@ -95,7 +95,7 @@ public enum TomlSchemaLoader {
         }
 
         guard let modelsTable = table["models"]?.table else {
-            throw TomlSchemaLoaderError.missingModelsTable
+            throw TomlSchemaLoaderError.noModelsTable
         }
 
         // First pass: collect field/constraint info for every model so
@@ -176,10 +176,15 @@ public enum TomlSchemaLoader {
             strict: strict,
             clearedNames: clearedFieldNames(in: table)
         )
-        // A vector cannot be part of a unique key (#5225).
+        // A vector cannot be part of a unique key (#5225), nor a point (#6583).
         for constraint in constraints.values.sorted(by: { $0.name < $1.name }) {
             if let field = constraint.fields.first(where: { fields[$0]?.type == .vector }) {
                 throw TomlSchemaLoaderError.vectorInUniqueConstraint(model: name, constraint: constraint.name, field: field)
+            }
+        }
+        for constraint in constraints.values.sorted(by: { $0.name < $1.name }) {
+            if let field = constraint.fields.first(where: { fields[$0]?.type == .geo }) {
+                throw TomlSchemaLoaderError.geoInUniqueConstraint(model: name, constraint: constraint.name, field: field)
             }
         }
         let schema = PrimitiveSchema(
@@ -238,9 +243,8 @@ public enum TomlSchemaLoader {
                 model: modelName, field: fieldName
             )
         }
-        guard let type = PrimitiveFieldType(rawValue: typeLiteral),
-              allowedFieldTypes.contains(type)
-        else {
+        let type = PrimitiveFieldType(rawValue: typeLiteral)
+        guard allowedFieldTypes.contains(type) else {
             throw TomlSchemaLoaderError.unknownFieldType(
                 model: modelName, field: fieldName, typeName: typeLiteral
             )
@@ -255,10 +259,16 @@ public enum TomlSchemaLoader {
         if type == .vector && !vectors {
             throw TomlSchemaLoaderError.vectorFieldOutsideDb3Type(model: modelName, field: fieldName)
         }
+        if type == .geo && !vectors {
+            throw TomlSchemaLoaderError.geoFieldOutsideDb3Type(model: modelName, field: fieldName)
+        }
         // Judged before the other options, so one that does not apply to a
-        // vector is named even when its value would parse.
+        // vector or a point is named even when its value would parse.
         if let reason = vectorFieldProblem(table, type: typeLiteral) {
             throw TomlSchemaLoaderError.invalidVectorField(model: modelName, field: fieldName, reason: reason)
+        }
+        if let reason = geoFieldProblem(table, type: type) {
+            throw TomlSchemaLoaderError.invalidGeoField(model: modelName, field: fieldName, reason: reason)
         }
         // `enforce_enum` takes `true` or `false`, strict or not, as js-bao's loader judges it (#5897).
         if let flag = table["enforce_enum"], flag.bool == nil {
@@ -328,6 +338,28 @@ public enum TomlSchemaLoader {
             guard let value = table[key] else { continue }
             if vectorFlagOptions.contains(key), value.bool == false { continue }
             return "`\(key)` does not apply to a vector field"
+        }
+        return nil
+    }
+
+    /// The options a geo field does not take, in js-bao's order, and whether
+    /// each is a flag, which `false` leaves off (js-bao's `geoFieldProblem`).
+    private static let notOnAPoint: [(key: String, flag: Bool)] = [
+        ("indexed", true), ("unique", true), ("default", false), ("enum", false), ("enforce_enum", true),
+        ("auto_assign", true), ("auto_stamp", false), ("max_length", false), ("max_count", false),
+        ("dims", false), ("element", false),
+    ]
+
+    /// What is wrong with a geo field's options, or `nil`: a geo field takes
+    /// `required`, `deprecated`, `cleared` and `storedAs`, and no index,
+    /// uniqueness, default, enum, auto-assignment, stamp, length or vector
+    /// option; a flag set `false` is no option.
+    private static func geoFieldProblem(_ table: TOMLTable, type: PrimitiveFieldType) -> String? {
+        guard type == .geo else { return nil }
+        for (key, flag) in notOnAPoint {
+            guard let value = table[key] else { continue }
+            if flag, value.bool == false { continue }
+            return "`\(key)` does not apply to a geo field"
         }
         return nil
     }
@@ -592,12 +624,12 @@ public enum TomlSchemaLoader {
 
     // MARK: - Allowed values
 
-    /// The wire-level field types js-bao's TOML loader accepts (`vector` in a
-    /// db3 type file only).
+    /// The wire-level field types js-bao's TOML loader accepts (`vector` and
+    /// `geo` in a db3 type file only).
     /// `.json` is supported in-memory in Swift but isn't part of the
     /// TOML surface — js-bao never declares json columns in TOML.
     private static let allowedFieldTypes: Set<PrimitiveFieldType> = [
-        .string, .number, .boolean, .date, .id, .stringset, .vector,
+        .string, .number, .boolean, .date, .id, .stringset, .vector, .geo,
     ]
 
     private static let allowedRelationshipTypes: Set<String> = [
@@ -607,85 +639,223 @@ public enum TomlSchemaLoader {
 
 // MARK: - Errors
 
-public enum TomlSchemaLoaderError: Error, CustomStringConvertible {
-    case parse(message: String)
-    case fileRead(url: URL, underlying: Error)
-    case missingModelsTable
-    case missingFieldType(model: String, field: String)
-    case unknownFieldType(model: String, field: String, typeName: String)
-    case malformedUniqueConstraint(model: String, index: Int, reason: String)
-    case uniqueConstraintUnknownField(model: String, constraint: String, field: String)
-    case missingRelationshipType(model: String, relationship: String)
-    case unknownRelationshipType(model: String, relationship: String, typeName: String)
-    case missingRelationshipModel(model: String, relationship: String)
-    case unknownRelatedModel(model: String, relationship: String, target: String)
-    case missingJoinModel(model: String, relationship: String)
-    case unknownJoinModel(model: String, relationship: String, joinModel: String)
-    case missingRelationshipField(
-        model: String, relationship: String,
-        relType: String, field: String
-    )
-    case unknownKey(context: String, key: String, allowed: [String])
-    case invalidAutoStamp(model: String, field: String, value: String)
-    /// A unique constraint on a stringset field; `message` is the
-    /// sentence js-bao's loader answers.
-    case uniqueOnStringset(message: String)
-    /// A `vector` field outside a db3 type file: a schema with no
-    /// `[type]` table describes documents, which carry no vectors.
-    case vectorFieldOutsideDb3Type(model: String, field: String)
-    /// A vector field the loader cannot encode, or `dims`/`element` on
-    /// another field; `reason` is js-bao's sentence.
-    case invalidVectorField(model: String, field: String, reason: String)
-    /// A unique constraint naming a vector field.
-    case vectorInUniqueConstraint(model: String, constraint: String, field: String)
-    /// An `enforce_enum` that is not `true` or `false`: it never
-    /// reads as enforcement off.
-    case invalidEnforceEnum(model: String, field: String)
+/// Why `TomlSchemaLoader` refused a schema: a kind (``rawValue``, one of the
+/// constants below), the sentence it prints (`description`), and the values
+/// the sentence names (``details``, keyed `model`, `field` and the like).
+///
+/// A kind is a name, not a closed set, so a later kind is additive. Compare
+/// with `==` (two errors are equal when their kinds are), match a constant with
+/// `case`, and read what the error names from `details`:
+///
+/// ```swift
+/// do {
+///     _ = try TomlSchemaLoader.load(tomlString: text)
+/// } catch let error as TomlSchemaLoaderError where error == .unknownFieldType {
+///     print("unknown type", error.details["typeName"]?.stringValue ?? "")
+/// }
+/// ```
+public struct TomlSchemaLoaderError: Error, RawRepresentable, Hashable, Sendable, CustomStringConvertible {
+    /// The kind of refusal: the name of one of the constants below.
+    public let rawValue: String
+    /// The values the refusal names, keyed as its sentence's parts:
+    /// `model`, `field`, `typeName`, `relationship`, `constraint`, `message`
+    /// and the like. Empty for an error built from a raw value.
+    public let details: [String: JSONValue]
+    /// For a `.fileRead`, the error reading the file raised.
+    public let underlying: (any Error)?
+    private let sentence: String?
 
-    public var description: String {
-        switch self {
-        case let .parse(message):
-            return "TOML parse error: \(message)"
-        case let .fileRead(url, underlying):
-            return "Failed to read \(url.path): \(underlying)"
-        case .missingModelsTable:
-            return "TOML is missing required top-level [models] table"
-        case let .missingFieldType(model, field):
-            return "Model `\(model)` field `\(field)` is missing required `type`"
-        case let .unknownFieldType(model, field, typeName):
-            return "Model `\(model)` field `\(field)` has unknown type `\(typeName)` — allowed: string, number, boolean, date, id, stringset, vector"
-        case let .malformedUniqueConstraint(model, index, reason):
-            return "Model `\(model)` unique_constraints[\(index)]: \(reason)"
-        case let .uniqueConstraintUnknownField(model, constraint, field):
-            return "Model `\(model)` unique constraint `\(constraint)` references unknown field `\(field)`"
-        case let .missingRelationshipType(model, relationship):
-            return "Model `\(model)` relationship `\(relationship)` is missing required `type`"
-        case let .unknownRelationshipType(model, relationship, typeName):
-            return "Model `\(model)` relationship `\(relationship)` has unknown type `\(typeName)` — allowed: refersTo, hasMany, hasManyThrough"
-        case let .missingRelationshipModel(model, relationship):
-            return "Model `\(model)` relationship `\(relationship)` is missing required `model`"
-        case let .unknownRelatedModel(model, relationship, target):
-            return "Model `\(model)` relationship `\(relationship)` targets undefined model `\(target)`"
-        case let .missingJoinModel(model, relationship):
-            return "Model `\(model)` hasManyThrough relationship `\(relationship)` is missing required `join_model`"
-        case let .unknownJoinModel(model, relationship, joinModel):
-            return "Model `\(model)` hasManyThrough relationship `\(relationship)` references undefined join_model `\(joinModel)`"
-        case let .missingRelationshipField(model, relationship, relType, field):
-            return "Model `\(model)` \(relType) relationship `\(relationship)` is missing required `\(field)`"
-        case let .unknownKey(context, key, allowed):
-            return "\(context): unknown key `\(key)`. Allowed: \(allowed.joined(separator: ", "))"
-        case let .invalidAutoStamp(model, field, value):
-            return "Model `\(model)` field `\(field)` has invalid auto_stamp value `\(value)` — must be one of: create, update, both"
-        case let .uniqueOnStringset(message):
-            return message
-        case let .vectorFieldOutsideDb3Type(model, field):
-            return "Model `\(model)` field `\(field)`: a vector field belongs to a db3 type (a schema with a [type] table); a document schema or a database type cannot declare one"
-        case let .invalidVectorField(model, field, reason):
-            return "Model `\(model)` field `\(field)`: \(reason)"
-        case let .invalidEnforceEnum(model, field):
-            return "[models.\(model).fields.\(field)]: enforce_enum must be true or false"
-        case let .vectorInUniqueConstraint(model, constraint, field):
-            return "[[models.\(model).unique_constraints]]: unique constraint \"\(constraint)\" names the vector field \"\(field)\", which cannot be unique"
-        }
+    /// An error of the kind `rawValue`, with no details; it prints its raw value.
+    public init(rawValue: String) {
+        self.init(rawValue, [:], nil)
+    }
+
+    private init(_ rawValue: String, _ details: [String: JSONValue], _ sentence: String?, underlying: (any Error)? = nil) {
+        self.rawValue = rawValue
+        self.details = details
+        self.sentence = sentence
+        self.underlying = underlying
+    }
+
+    /// The sentence the loader refused the schema with.
+    public var description: String { sentence ?? rawValue }
+
+    /// Equal when the kinds are.
+    public static func == (a: TomlSchemaLoaderError, b: TomlSchemaLoaderError) -> Bool { a.rawValue == b.rawValue }
+
+    /// Hashes the kind.
+    public func hash(into hasher: inout Hasher) { hasher.combine(rawValue) }
+
+    /// The text is not TOML. `details`: `message`.
+    public static let parse = TomlSchemaLoaderError(rawValue: "parse")
+    /// The file could not be read; ``underlying`` says why. `details`: `url`.
+    public static let fileRead = TomlSchemaLoaderError(rawValue: "fileRead")
+    /// The schema has no `[models]` table.
+    public static let missingModelsTable = TomlSchemaLoaderError(rawValue: "missingModelsTable")
+    /// A field has no `type`. `details`: `model`, `field`.
+    public static let missingFieldType = TomlSchemaLoaderError(rawValue: "missingFieldType")
+    /// A field's `type` is not one the loader accepts. `details`: `model`, `field`, `typeName`.
+    public static let unknownFieldType = TomlSchemaLoaderError(rawValue: "unknownFieldType")
+    /// A unique constraint is malformed. `details`: `model`, `index`, `reason`.
+    public static let malformedUniqueConstraint = TomlSchemaLoaderError(rawValue: "malformedUniqueConstraint")
+    /// A unique constraint names a field the model does not declare. `details`: `model`, `constraint`, `field`.
+    public static let uniqueConstraintUnknownField = TomlSchemaLoaderError(rawValue: "uniqueConstraintUnknownField")
+    /// A relationship has no `type`. `details`: `model`, `relationship`.
+    public static let missingRelationshipType = TomlSchemaLoaderError(rawValue: "missingRelationshipType")
+    /// A relationship's `type` is unknown. `details`: `model`, `relationship`, `typeName`.
+    public static let unknownRelationshipType = TomlSchemaLoaderError(rawValue: "unknownRelationshipType")
+    /// A relationship has no `model`. `details`: `model`, `relationship`.
+    public static let missingRelationshipModel = TomlSchemaLoaderError(rawValue: "missingRelationshipModel")
+    /// A relationship targets a model the schema does not declare. `details`: `model`, `relationship`, `target`.
+    public static let unknownRelatedModel = TomlSchemaLoaderError(rawValue: "unknownRelatedModel")
+    /// A `hasManyThrough` relationship has no `join_model`. `details`: `model`, `relationship`.
+    public static let missingJoinModel = TomlSchemaLoaderError(rawValue: "missingJoinModel")
+    /// A `join_model` the schema does not declare. `details`: `model`, `relationship`, `joinModel`.
+    public static let unknownJoinModel = TomlSchemaLoaderError(rawValue: "unknownJoinModel")
+    /// A relationship lacks a field its type requires. `details`: `model`, `relationship`, `relType`, `field`.
+    public static let missingRelationshipField = TomlSchemaLoaderError(rawValue: "missingRelationshipField")
+    /// A key the table does not take, in strict mode. `details`: `context`, `key`, `allowed`.
+    public static let unknownKey = TomlSchemaLoaderError(rawValue: "unknownKey")
+    /// An `auto_stamp` that is not `create`, `update` or `both`. `details`: `model`, `field`, `value`.
+    public static let invalidAutoStamp = TomlSchemaLoaderError(rawValue: "invalidAutoStamp")
+    /// A unique constraint on a string-set field; the sentence is js-bao's. `details`: `message`.
+    public static let uniqueOnStringset = TomlSchemaLoaderError(rawValue: "uniqueOnStringset")
+    /// A `vector` field outside a db3 type file: a schema with no `[type]`
+    /// table describes documents, which carry no vectors. `details`: `model`, `field`.
+    public static let vectorFieldOutsideDb3Type = TomlSchemaLoaderError(rawValue: "vectorFieldOutsideDb3Type")
+    /// A vector field the loader cannot encode, or `dims`/`element` on
+    /// another field; the reason is js-bao's sentence. `details`: `model`, `field`, `reason`.
+    public static let invalidVectorField = TomlSchemaLoaderError(rawValue: "invalidVectorField")
+    /// A unique constraint naming a vector field. `details`: `model`, `constraint`, `field`.
+    public static let vectorInUniqueConstraint = TomlSchemaLoaderError(rawValue: "vectorInUniqueConstraint")
+    /// An `enforce_enum` that is not `true` or `false`: it never reads as
+    /// enforcement off. `details`: `model`, `field`.
+    public static let invalidEnforceEnum = TomlSchemaLoaderError(rawValue: "invalidEnforceEnum")
+    /// A `geo` field outside a db3 type file: documents carry no geo
+    /// values. `details`: `model`, `field`.
+    public static let geoFieldOutsideDb3Type = TomlSchemaLoaderError(rawValue: "geoFieldOutsideDb3Type")
+    /// A geo field carrying an option a point does not take (`indexed`,
+    /// `unique`, `default` and the like); the reason is js-bao's sentence.
+    /// `details`: `model`, `field`, `reason`.
+    public static let invalidGeoField = TomlSchemaLoaderError(rawValue: "invalidGeoField")
+    /// A unique constraint naming a geo field. `details`: `model`, `constraint`, `field`.
+    public static let geoInUniqueConstraint = TomlSchemaLoaderError(rawValue: "geoInUniqueConstraint")
+
+    // MARK: - The loader's errors, with their details and sentences
+
+    static func parse(message: String) -> TomlSchemaLoaderError {
+        .init("parse", ["message": .string(message)], "TOML parse error: \(message)")
+    }
+
+    /// `.missingModelsTable`, with its sentence.
+    static let noModelsTable = TomlSchemaLoaderError("missingModelsTable", [:], "TOML is missing required top-level [models] table")
+
+    static func fileRead(url: URL, underlying: any Error) -> TomlSchemaLoaderError {
+        .init("fileRead", ["url": .string(url.path)], "Failed to read \(url.path): \(underlying)", underlying: underlying)
+    }
+
+    static func missingFieldType(model: String, field: String) -> TomlSchemaLoaderError {
+        .init("missingFieldType", ["model": .string(model), "field": .string(field)],
+              "Model `\(model)` field `\(field)` is missing required `type`")
+    }
+
+    static func unknownFieldType(model: String, field: String, typeName: String) -> TomlSchemaLoaderError {
+        .init("unknownFieldType", ["model": .string(model), "field": .string(field), "typeName": .string(typeName)],
+              "Model `\(model)` field `\(field)` has unknown type `\(typeName)` — allowed: string, number, boolean, date, id, stringset, vector")
+    }
+
+    static func malformedUniqueConstraint(model: String, index: Int, reason: String) -> TomlSchemaLoaderError {
+        .init("malformedUniqueConstraint", ["model": .string(model), "index": .number(Double(index)), "reason": .string(reason)],
+              "Model `\(model)` unique_constraints[\(index)]: \(reason)")
+    }
+
+    static func uniqueConstraintUnknownField(model: String, constraint: String, field: String) -> TomlSchemaLoaderError {
+        .init("uniqueConstraintUnknownField", ["model": .string(model), "constraint": .string(constraint), "field": .string(field)],
+              "Model `\(model)` unique constraint `\(constraint)` references unknown field `\(field)`")
+    }
+
+    static func missingRelationshipType(model: String, relationship: String) -> TomlSchemaLoaderError {
+        .init("missingRelationshipType", ["model": .string(model), "relationship": .string(relationship)],
+              "Model `\(model)` relationship `\(relationship)` is missing required `type`")
+    }
+
+    static func unknownRelationshipType(model: String, relationship: String, typeName: String) -> TomlSchemaLoaderError {
+        .init("unknownRelationshipType", ["model": .string(model), "relationship": .string(relationship), "typeName": .string(typeName)],
+              "Model `\(model)` relationship `\(relationship)` has unknown type `\(typeName)` — allowed: refersTo, hasMany, hasManyThrough")
+    }
+
+    static func missingRelationshipModel(model: String, relationship: String) -> TomlSchemaLoaderError {
+        .init("missingRelationshipModel", ["model": .string(model), "relationship": .string(relationship)],
+              "Model `\(model)` relationship `\(relationship)` is missing required `model`")
+    }
+
+    static func unknownRelatedModel(model: String, relationship: String, target: String) -> TomlSchemaLoaderError {
+        .init("unknownRelatedModel", ["model": .string(model), "relationship": .string(relationship), "target": .string(target)],
+              "Model `\(model)` relationship `\(relationship)` targets undefined model `\(target)`")
+    }
+
+    static func missingJoinModel(model: String, relationship: String) -> TomlSchemaLoaderError {
+        .init("missingJoinModel", ["model": .string(model), "relationship": .string(relationship)],
+              "Model `\(model)` hasManyThrough relationship `\(relationship)` is missing required `join_model`")
+    }
+
+    static func unknownJoinModel(model: String, relationship: String, joinModel: String) -> TomlSchemaLoaderError {
+        .init("unknownJoinModel", ["model": .string(model), "relationship": .string(relationship), "joinModel": .string(joinModel)],
+              "Model `\(model)` hasManyThrough relationship `\(relationship)` references undefined join_model `\(joinModel)`")
+    }
+
+    static func missingRelationshipField(model: String, relationship: String, relType: String, field: String) -> TomlSchemaLoaderError {
+        .init("missingRelationshipField",
+              ["model": .string(model), "relationship": .string(relationship), "relType": .string(relType), "field": .string(field)],
+              "Model `\(model)` \(relType) relationship `\(relationship)` is missing required `\(field)`")
+    }
+
+    static func unknownKey(context: String, key: String, allowed: [String]) -> TomlSchemaLoaderError {
+        .init("unknownKey", ["context": .string(context), "key": .string(key), "allowed": .array(allowed.map { .string($0) })],
+              "\(context): unknown key `\(key)`. Allowed: \(allowed.joined(separator: ", "))")
+    }
+
+    static func invalidAutoStamp(model: String, field: String, value: String) -> TomlSchemaLoaderError {
+        .init("invalidAutoStamp", ["model": .string(model), "field": .string(field), "value": .string(value)],
+              "Model `\(model)` field `\(field)` has invalid auto_stamp value `\(value)` — must be one of: create, update, both")
+    }
+
+    static func uniqueOnStringset(message: String) -> TomlSchemaLoaderError {
+        .init("uniqueOnStringset", ["message": .string(message)], message)
+    }
+
+    static func vectorFieldOutsideDb3Type(model: String, field: String) -> TomlSchemaLoaderError {
+        .init("vectorFieldOutsideDb3Type", ["model": .string(model), "field": .string(field)],
+              "Model `\(model)` field `\(field)`: a vector field belongs to a db3 type (a schema with a [type] table); a document schema or a database type cannot declare one")
+    }
+
+    static func invalidVectorField(model: String, field: String, reason: String) -> TomlSchemaLoaderError {
+        .init("invalidVectorField", ["model": .string(model), "field": .string(field), "reason": .string(reason)],
+              "Model `\(model)` field `\(field)`: \(reason)")
+    }
+
+    static func vectorInUniqueConstraint(model: String, constraint: String, field: String) -> TomlSchemaLoaderError {
+        .init("vectorInUniqueConstraint", ["model": .string(model), "constraint": .string(constraint), "field": .string(field)],
+              "[[models.\(model).unique_constraints]]: unique constraint \"\(constraint)\" names the vector field \"\(field)\", which cannot be unique")
+    }
+
+    static func geoFieldOutsideDb3Type(model: String, field: String) -> TomlSchemaLoaderError {
+        .init("geoFieldOutsideDb3Type", ["model": .string(model), "field": .string(field)],
+              "Model `\(model)` field `\(field)`: a geo field belongs to a db3 type (a schema with a [type] table); a document schema or a database type cannot declare one")
+    }
+
+    static func invalidGeoField(model: String, field: String, reason: String) -> TomlSchemaLoaderError {
+        .init("invalidGeoField", ["model": .string(model), "field": .string(field), "reason": .string(reason)],
+              "Model `\(model)` field `\(field)`: \(reason)")
+    }
+
+    static func geoInUniqueConstraint(model: String, constraint: String, field: String) -> TomlSchemaLoaderError {
+        .init("geoInUniqueConstraint", ["model": .string(model), "constraint": .string(constraint), "field": .string(field)],
+              "[[models.\(model).unique_constraints]]: unique constraint \"\(constraint)\" names the geo field \"\(field)\", which cannot be unique")
+    }
+
+    static func invalidEnforceEnum(model: String, field: String) -> TomlSchemaLoaderError {
+        .init("invalidEnforceEnum", ["model": .string(model), "field": .string(field)],
+              "[models.\(model).fields.\(field)]: enforce_enum must be true or false")
     }
 }

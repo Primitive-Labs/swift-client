@@ -236,7 +236,8 @@ func recordLogLocalSchemas(_ models: [String: JSONValue]) -> [PrimitiveSchema] {
     models.keys.sorted().map { model in
         var fields: [String: FieldDescriptor] = [:]
         for (field, options) in recordLogLocalFields(models[model]) {
-            let type = options["type"]?.stringValue.flatMap(PrimitiveFieldType.init(rawValue:)) ?? .string
+            // A type this client does not name keeps its name; its values read as `.other` (#6583).
+            let type = options["type"]?.stringValue.map(PrimitiveFieldType.init(rawValue:)) ?? .string
             let encoding = recordLogLocalVectorEncoding(options)
             fields[field] = FieldDescriptor(
                 type: type, indexed: options["indexed"] == .bool(true), unique: options["unique"] == .bool(true),

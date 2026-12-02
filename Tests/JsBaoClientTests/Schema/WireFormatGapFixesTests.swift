@@ -184,11 +184,9 @@ final class WireFormatGapFixesTests: XCTestCase {
         bogus_option = "should-not-be-accepted"
         """
         XCTAssertThrowsError(try TomlSchemaLoader.load(tomlString: toml)) { error in
-            guard case .unknownKey(_, let key, _) = error as? TomlSchemaLoaderError else {
-                XCTFail("expected .unknownKey error, got \(error)")
-                return
-            }
-            XCTAssertEqual(key, "bogus_option")
+            let loaderError = error as? TomlSchemaLoaderError
+            XCTAssertEqual(loaderError, .unknownKey, "expected .unknownKey error, got \(error)")
+            XCTAssertEqual(loaderError?.details["key"], "bogus_option")
         }
     }
 
@@ -226,13 +224,10 @@ final class WireFormatGapFixesTests: XCTestCase {
         # related_id_field intentionally omitted
         """
         XCTAssertThrowsError(try TomlSchemaLoader.load(tomlString: toml)) { error in
-            guard case .missingRelationshipField(_, _, let relType, let field) =
-                    error as? TomlSchemaLoaderError else {
-                XCTFail("expected .missingRelationshipField, got \(error)")
-                return
-            }
-            XCTAssertEqual(relType, "hasMany")
-            XCTAssertEqual(field, "related_id_field")
+            let loaderError = error as? TomlSchemaLoaderError
+            XCTAssertEqual(loaderError, .missingRelationshipField, "expected .missingRelationshipField, got \(error)")
+            XCTAssertEqual(loaderError?.details["relType"], "hasMany")
+            XCTAssertEqual(loaderError?.details["field"], "related_id_field")
         }
     }
 
@@ -260,12 +255,9 @@ final class WireFormatGapFixesTests: XCTestCase {
         join_model_related_field = "barId"
         """
         XCTAssertThrowsError(try TomlSchemaLoader.load(tomlString: toml)) { error in
-            guard case .missingRelationshipField(_, _, _, let field) =
-                    error as? TomlSchemaLoaderError else {
-                XCTFail("expected .missingRelationshipField, got \(error)")
-                return
-            }
-            XCTAssertEqual(field, "join_model_local_field")
+            let loaderError = error as? TomlSchemaLoaderError
+            XCTAssertEqual(loaderError, .missingRelationshipField, "expected .missingRelationshipField, got \(error)")
+            XCTAssertEqual(loaderError?.details["field"], "join_model_local_field")
         }
     }
 
@@ -291,12 +283,9 @@ final class WireFormatGapFixesTests: XCTestCase {
         # join_model_related_field intentionally omitted
         """
         XCTAssertThrowsError(try TomlSchemaLoader.load(tomlString: toml)) { error in
-            guard case .missingRelationshipField(_, _, _, let field) =
-                    error as? TomlSchemaLoaderError else {
-                XCTFail("expected .missingRelationshipField, got \(error)")
-                return
-            }
-            XCTAssertEqual(field, "join_model_related_field")
+            let loaderError = error as? TomlSchemaLoaderError
+            XCTAssertEqual(loaderError, .missingRelationshipField, "expected .missingRelationshipField, got \(error)")
+            XCTAssertEqual(loaderError?.details["field"], "join_model_related_field")
         }
     }
 

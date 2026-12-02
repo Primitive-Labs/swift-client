@@ -701,6 +701,7 @@ struct SwiftEmitter {
         case .id:        return "\(model)._IdFieldToken"
         case .stringset: return "\(model)._StringSetFieldToken"
         case .vector:    return "\(model)._VectorFieldToken"
+        case .geo:       return "\(model)._GeoFieldToken"
         }
     }
 
@@ -1243,6 +1244,7 @@ struct SwiftEmitter {
         case .id:        return ".id"
         case .stringset: return ".stringset"
         case .vector:    return ".vector"
+        case .geo:       return ".geo"
         }
     }
 
@@ -1443,6 +1445,7 @@ struct SwiftEmitter {
         case .boolean:             base = "Bool"
         case .stringset:           base = "Set<String>"
         case .vector:              base = "[Float]"
+        case .geo:                 base = "GeoPoint"
         }
         // A field with a literal default reads it whenever the record lacks
         // a value of the field's kind, so every read has one (#6304).
@@ -1679,6 +1682,7 @@ struct SwiftEmitter {
         case .date:      return "asDateString"
         case .stringset: return "asStringSet"
         case .vector:    return "asVector"
+        case .geo:       return "geoPoint"
         }
     }
 
@@ -1772,6 +1776,7 @@ struct SwiftEmitter {
         case .boolean:             return "rowBoolValue"
         case .stringset:           return "stringArrayValue"  // unused; see rowReadExpression
         case .vector:              return "floatArrayValue"
+        case .geo:                 return "geoPoint"
         }
     }
 
@@ -1844,6 +1849,7 @@ struct SwiftEmitter {
         case .date:      return ".date(\(propRef))"
         case .stringset: return ".stringset(\(propRef))"
         case .vector:    return ".vector(\(propRef))"
+        case .geo:       return ".geoPoint(\(propRef))"
         }
     }
 

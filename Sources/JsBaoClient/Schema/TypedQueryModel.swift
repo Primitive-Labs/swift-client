@@ -43,6 +43,7 @@ public extension TypedQueryModel {
     typealias _StringSetFieldToken = ModelStringSetField<Self>
     typealias _JSONFieldToken = ModelJSONField<Self>
     typealias _VectorFieldToken = ModelVectorField<Self>
+    typealias _GeoFieldToken = ModelGeoField<Self>
     typealias _EnumFieldToken<Value: RawRepresentable & Sendable> = ModelEnumField<Self, Value>
         where Value.RawValue == String
 }

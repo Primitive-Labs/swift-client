@@ -294,6 +294,14 @@ enum RecordLogLocalOnly {
                 details: ["on": .string(on.rawValue)]
             )
         }
+        // `geo` until the device builds geo indexes, and any kind this client does not know.
+        if ![Db3IndexKind.scalar, .members, .text, .vector].contains(kind) {
+            throw JsBaoError(
+                code: .db3IndexPlacementUnsupported,
+                message: "A \(kind.rawValue) index cannot be built on this device: \(RecordLogIndexes.skipKind(kind))",
+                details: ["kind": .string(kind.rawValue), "on": "device"]
+            )
+        }
         return Registration(
             model: body.model, fields: fields, unique: unique, name: body.name, members: kind == .members, kind: kind, text: text,
             vector: kind == .vector ? (body.vector ?? Db3VectorIndexOptions()) : nil

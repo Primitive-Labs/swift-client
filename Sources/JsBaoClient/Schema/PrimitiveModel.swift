@@ -210,6 +210,7 @@ public struct PrimitiveDecodeError: Error, Sendable, Equatable {
         case .boolean:                   return value.rowBoolValue != nil
         case .stringset:                 return value.stringArrayValue != nil
         case .vector:                    return value.floatArrayValue != nil
+        default:                         return !value.isNull
         }
     }
 }

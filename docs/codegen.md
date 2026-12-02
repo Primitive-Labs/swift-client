@@ -1129,6 +1129,8 @@ cost of asking for one.
 | `date`    | `String?`  | `String` (ISO-8601, mirrors `record["x"]?.asDateString`) |
 | `id`      | `String`   | always non-optional |
 | `stringset` | `Set<String>?` | `Set<String>` with `required = true`; a `default` leaves it optional |
+| `vector` (db3 type file only) | `[Float]?` | `[Float]` with `required = true` |
+| `geo` (db3 type file only) | `GeoPoint?` | `GeoPoint` with `required = true`; read through `geoPoint`, written as `.geoPoint(_:)` |
 
 ### Fields with a default
 

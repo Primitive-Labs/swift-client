@@ -20,6 +20,87 @@ true: the mirror has no tags. Corrected in #2367.)
 
 ## Unreleased
 
+### Breaking: kinds, field types, error codes and value types become extensible, and geo fields
+
+This is a one-time source change. From this release on, a new index kind, field
+type, error code or value type is additive in Swift: code that compiles now
+keeps compiling when the next one arrives.
+
+Four enums are now `RawRepresentable` structs with a static constant for every
+former case, under the same name and with the same raw value:
+`Db3IndexKind`, `PrimitiveFieldType`, `JsBaoErrorCode` and
+`TomlSchemaLoaderError`. A raw value this client does not name is kept as
+itself: an index listing holding a kind this client does not know decodes, a
+device builds nothing for such an index and lists it in
+`client.db3.indexes.skipped(_:)`, and a room refusal with a code this client
+does not name reaches your app with that code.
+
+`PrimitiveValue` and `DocumentRecordValue` gain one case,
+`.other(type: String, json: JSONValue)`: the value of a field type the other
+cases do not name, as its type name and its JSON. A field of a type this
+client does not know reads as `.other` holding the stored JSON. `JSONValue` is
+now `Hashable`.
+
+What to change in your code:
+
+- A `switch` over one of these six types needs a `default`:
+
+  ```swift
+  switch error.code {
+  case .db3GeoInvalid: showLocationHint()
+  case .offline: retryLater()
+  default: report(error.code.rawValue)
+  }
+  ```
+
+- `init(rawValue:)` of the four structs no longer returns an optional, so
+  `if let code = JsBaoErrorCode(rawValue: text)` no longer compiles: write
+  `let code = JsBaoErrorCode(rawValue: text)` and compare it with the constants.
+- `TomlSchemaLoaderError` has no payload cases. Its raw value is the former
+  case's name and its payload is in `details`, keyed by the former labels
+  (`error.details["typeName"]`), with a file read failure's cause in
+  `underlying`. Replace `if case .unknownFieldType(let model, _, _) = error`
+  with `if error == .unknownFieldType { error.details["model"] }`. Its
+  `description` is the sentence it printed before.
+
+Comparing with `==`, matching a constant with `case` or `if case`, and reading
+`rawValue` and `allCases` compile unchanged. `allCases` lists the constants
+this client knows. A value prints as its raw value, so `"\(error.code)"` is
+now `DOCUMENT_ENTRY_INVALID` where it was `documentEntryInvalid`.
+
+Geo fields: a db3 type file declares `type = "geo"`; the field holds `null` or
+one point, `{ lat, lng }` in degrees. Write and read it as `GeoPoint`:
+`DocumentRecordValue.geoPoint(_:)` and `PrimitiveValue.geoPoint(_:)` build the
+value, and `geoPoint` on a value or a row's `JSONValue` reads it.
+`swift-bao-codegen` declares a geo field as `GeoPoint` with a
+`_GeoFieldToken` that takes `exists`. A value that is not a point, an
+increment and a string-set change of the field are refused before anything is
+sent with `.db3GeoInvalid`; also new are `.queryGeoBudgetExceeded` and
+`.geoFieldDb3Only`, and `Db3IndexKind.geo` and `PrimitiveFieldType.geo`.
+`TomlSchemaLoader` refuses a geo field outside a db3 type file
+(`.geoFieldOutsideDb3Type`), an option a point does not take
+(`.invalidGeoField`) and a unique constraint naming one
+(`.geoInUniqueConstraint`). If a file also imports Firebase, which declares
+its own `GeoPoint`, write `JsBaoClient.GeoPoint`.
+
+The bundled SQLite (`JsBaoSQLite`) is built with `SQLITE_ENABLE_RTREE`; the
+SQLite release and every other option are unchanged.
+
+Adopt geo fields in an app only once every client it ships runs this release:
+the Swift client on the mirror branch at or after this entry, and
+js-bao-wss-client 3.5.0 or later. An earlier Swift client fails to decode an
+index listing that holds a geo index and refuses a point as an object.
+
+### Added: `client.collections.listDb3(collectionId:options:)`
+
+Lists a collection's db3s a page at a time, as
+`GET /collections/{collectionId}/db3` answers them: live db3s only, each a
+`CollectionDb3Info` (the db3's row, decoded as `Db3Info` decodes it, plus the
+caller's `permission`, `collectionId`, `addedAt` and `addedBy`). Page with
+`PaginationOptions(limit:cursor:)` and follow `nextCursor` until `hasMore` is
+false. A caller who may not see the collection gets `HttpError` 404. Mirrors
+the JS client's `client.collections.listDb3`. `Db3Info` is unchanged.
+
 ### Added: a bucket's blobs as an object, `client.blobBuckets.blobs(_:)` (beta)
 
 `client.blobBuckets.blobs(bucketIdOrKey)` returns a `BucketBlobContext` with

@@ -224,6 +224,22 @@ final class RecordLogModelDelegate: LocalRecordDelegate {
         var vectors: [String: [Float]] = [:]
         let existing = isUpdate ? try storedRow(id: id) : nil
         let clearedFields = isUpdate ? cleared.filter { $0 != "id" && values[$0] == nil }.sorted() : []
+        // A catch-all of a type this client writes no value for is refused
+        // naming its type before its JSON is read (#6583), reported once.
+        for name in values.keys.sorted() where name != "id" {
+            guard case .other(let type, _) = values[name],
+                  let problem = recordLogUnwrittenTypeProblem(model: modelName, id: id, field: name, type: type)
+            else { continue }
+            let error = JsBaoError(
+                code: .documentEntryInvalid, message: problem,
+                details: ["documentId": .string(binding.documentId), "scope": "local", "field": .string(name)]
+            )
+            binding.reportRefused(recordLogLocalRefusal(
+                error, documentId: binding.documentId,
+                mutations: [RecordLogMutation(model: modelName, id: id, kind: isUpdate ? .patch : .create)]
+            ))
+            throw error
+        }
         for name in clearedFields where stringSetFields.contains(name) {
             stringSetChanges[name] = (additions: [], removals: recordLogCanonicalStringSet(Set(try self.members(id: id, field: name))))
         }
@@ -273,7 +289,7 @@ final class RecordLogModelDelegate: LocalRecordDelegate {
             return error
         }
         return try binding.withOperation {
-            try assertRecordLogEntry(documentId: binding.documentId, mutations: [mutation], report: report)
+            try assertRecordLogEntry(documentId: binding.documentId, mutations: [mutation], geoFields: binding.geoFields, report: report)
             guard let existing = try storedRow(id: id) else {
                 throw refuse(
                     .db3RecordNotFound,
@@ -381,7 +397,7 @@ final class RecordLogModelDelegate: LocalRecordDelegate {
         let base: RecordLogRow?
         if let existing { base = existing } else { base = try storedRow(id: mutations[0].id) }
         if binding.stage(mutations[0], upsertOn: upsertOn, existing: base) { return nil }
-        try assertRecordLogEntry(documentId: binding.documentId, mutations: mutations, upsertOn: upsertOn) { [binding] event in
+        try assertRecordLogEntry(documentId: binding.documentId, mutations: mutations, upsertOn: upsertOn, geoFields: binding.geoFields) { [binding] event in
             binding.reportRefused(event)
         }
         // A typed db3's declarations, as the room judges the entry (#5020); a
@@ -410,6 +426,10 @@ final class RecordLogModelDelegate: LocalRecordDelegate {
             return .number(number)
         case .stringset(let members):
             return .array(recordLogCanonicalStringSet(members).map { .string($0) })
+        case .other(_, let json):
+            // A geo value, judged by the geo rule: `write` has already refused a
+            // catch-all of any other type, naming it.
+            return json
         default:
             guard let json = jsonValue(value) else {
                 throw JsBaoError(

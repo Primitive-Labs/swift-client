@@ -188,7 +188,8 @@ private func recordLogReceivedKind(_ value: JSONValue) -> String {
 /// and a field the type does not declare are not judged. `m` is the first
 /// mutation, `also[i]` the others. A vector field is judged first, by
 /// the room's vector rule (``recordLogVectorMutationsProblem``),
-/// `.db3VectorInvalid`. Once a mutation's values are of their declared kinds,
+/// `.db3VectorInvalid`. A geo field is judged next, by the room's geo rule
+/// (``GeoRule/mutationsProblem(_:_:)``), `.db3GeoInvalid`. Once a mutation's values are of their declared kinds,
 /// a string of a field whose enum the type enforces that is not one of its
 /// values is `.db3ValueNotInEnum` (#5897; an increment and a delete are not
 /// judged by it), fields in code-unit order as the room judges them.
@@ -197,6 +198,10 @@ func recordLogDeclaredTypeProblem(
 ) -> (code: JsBaoErrorCode, message: String)? {
     if !type.vectors.isEmpty, let vector = recordLogVectorMutationsProblem(mutations, { type.vectors[$0]?[$1] }) {
         return (.db3VectorInvalid, vector)
+    }
+    // A geo field next (#6582), by the room's rule too.
+    if let geo = GeoRule.mutationsProblem(mutations, { type.models[$0]?[$1] == PrimitiveFieldType.geo.rawValue }) {
+        return (.db3GeoInvalid, geo)
     }
     let declaredModels = type.models.keys.sorted { Array($0.utf16).lexicographicallyPrecedes(Array($1.utf16)) }
     for (at, m) in mutations.enumerated() {

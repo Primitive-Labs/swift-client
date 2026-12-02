@@ -132,8 +132,10 @@ final class AgentSessionAttachmentsLiveTests: XCTestCase {
             }
         }
         try await h.settled(s)
+        // `settled` reads the object, which clears its turn only after the
+        // `Session` row's write; the view sees that row once it syncs.
+        try await h.poll(timeout: 30, "the view's row names no active turn") { view.activeTurnId == nil }
         XCTAssertGreaterThan(changes.value, 0)
-        XCTAssertNil(view.activeTurnId)
         XCTAssertFalse(paused.isEmpty)
 
         // Events, read markers, paging.

@@ -109,6 +109,8 @@ internal enum TestPrimitiveValueBridge {
             if let d = value as? Data   { return .json(d) }
         case .vector:
             if let v = value as? [Float] { return .vector(v) }
+        default:
+            break
         }
         return nil
     }

@@ -1599,13 +1599,45 @@ public struct Db3IndexOrigin: Sendable, Equatable, Decodable {
 
 /// What a db3 index is: `.scalar` for a field index (or a unique constraint
 /// over several fields), `.members` for a string-set field's member index,
-/// `.text` for a full-text index that answers `$search`. A kind no side of the
-/// db3 builds is refused with `DB3_INDEX_PLACEMENT_UNSUPPORTED`.
-public enum Db3IndexKind: String, Sendable, Equatable, Codable, CaseIterable {
-    case scalar
-    case members
-    case text
-    case vector
+/// `.text` for a full-text index that answers `$search`, `.vector` for a
+/// vector index that answers `$near`, `.geo` for a geo field's index. A kind
+/// no side of the db3 builds is refused with `DB3_INDEX_PLACEMENT_UNSUPPORTED`.
+///
+/// A kind is a name, not a closed set: a listing entry of a kind this client
+/// does not know decodes as a value whose `rawValue` is the server's string,
+/// and a device builds nothing for it. A `switch` over a kind needs a
+/// `default`:
+///
+/// ```swift
+/// switch index.kind {
+/// case .text: print("full text")
+/// case .vector: print("nearest neighbours")
+/// default: print(index.kind.rawValue)
+/// }
+/// ```
+public struct Db3IndexKind: RawRepresentable, Sendable, Hashable, Codable, CaseIterable, CustomStringConvertible {
+    /// The kind's name as the server spells it.
+    public let rawValue: String
+
+    /// The kind named `rawValue`, known to this client or not.
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    /// A field index, or a unique constraint over several fields.
+    public static let scalar = Db3IndexKind(rawValue: "scalar")
+    /// A string-set field's member index.
+    public static let members = Db3IndexKind(rawValue: "members")
+    /// A full-text index that answers `$search`.
+    public static let text = Db3IndexKind(rawValue: "text")
+    /// A vector index that answers `$near`.
+    public static let vector = Db3IndexKind(rawValue: "vector")
+    /// A geo field's index.
+    public static let geo = Db3IndexKind(rawValue: "geo")
+
+    /// The kinds this client knows; a kind decoded from the server may be another.
+    public static let allCases: [Db3IndexKind] = [.scalar, .members, .text, .vector, .geo]
+
+    /// The raw value.
+    public var description: String { rawValue }
 }
 
 /// Where a db3 index lives: `server` (the db3's server-side reads use it),

@@ -330,4 +330,39 @@ final class BundledSQLiteHermeticTests: XCTestCase {
             XCTAssertEqual(try connection.query("SELECT rowid AS id FROM t WHERE t MATCH 'x'").count, 0)
         }
     }
+
+    // MARK: - #6583 behaviour 27: R*Tree is compiled in
+
+    /// A db3 geo index is an R*Tree on each side (the room's SQLite and
+    /// js-bao's sqlite-wasm answer `rtree`), so the bundled SQLite carries it:
+    /// a store connection and a raw connection each create one, fill it and
+    /// answer a box query.
+    func testTheBundledSQLiteIsBuiltWithRTree() async throws {
+        let provider = try await provider()
+        let options = Set(try provider.withConnection { try $0.query("PRAGMA compile_options") }
+            .compactMap { $0["compile_options"].stringValue })
+        XCTAssertTrue(options.contains("ENABLE_RTREE"), "compile options: \(options.sorted())")
+        let script = """
+            CREATE VIRTUAL TABLE r USING rtree(id, minLat, maxLat, minLng, maxLng);
+            INSERT INTO r VALUES (1, 38.0, 39.0, -10.0, -9.0), (2, 51.0, 52.0, -1.0, 0.0), (3, -34.0, -33.0, 151.0, 152.0);
+            """
+        let box = "SELECT id FROM r WHERE minLat >= 37 AND maxLat <= 40 AND minLng >= -11 AND maxLng <= -8 ORDER BY id"
+        try provider.withConnection { connection in
+            try connection.executeScript(script)
+            XCTAssertEqual(try connection.query(box).compactMap { $0["id"].intValue }, [1])
+        }
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
+        defer { sqlite3_close_v2(db) }
+        XCTAssertEqual(sqlite3_exec(db, script, nil, nil, nil), SQLITE_OK, String(cString: sqlite3_errmsg(db)))
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, box, -1, &statement, nil) == SQLITE_OK else {
+            return XCTFail(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(statement) }
+        var ids: [Int64] = []
+        while sqlite3_step(statement) == SQLITE_ROW { ids.append(sqlite3_column_int64(statement, 0)) }
+        XCTAssertEqual(ids, [1])
+    }
 }

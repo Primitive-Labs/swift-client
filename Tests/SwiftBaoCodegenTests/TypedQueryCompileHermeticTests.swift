@@ -64,6 +64,9 @@ final class TypedQueryCompileHermeticTests: XCTestCase {
         dims = 3
         element = "f32"
 
+        [models.entries6270.fields.location]
+        type = "geo"
+
         [models.entries6270.fields.status]
         ref = "Status6270"
 
@@ -110,6 +113,7 @@ final class TypedQueryCompileHermeticTests: XCTestCase {
             #"        public let tags: Entry6270._StringSetFieldToken = .init("tags")"#,
             #"        public let memo: Entry6270._StringFieldToken = .init("memo")"#,
             #"        public let embedding: Entry6270._VectorFieldToken = .init("embedding")"#,
+            #"        public let location: Entry6270._GeoFieldToken = .init("location")"#,
             #"        public let status: Entry6270._EnumFieldToken<Status6270> = .init("status")"#,
             #"        public let `default`: Entry6270._NumberFieldToken = .init("default")"#,
             #"        public let dueAt: Entry6270._NumberFieldToken = .init("dueAt")"#,
@@ -151,7 +155,7 @@ final class TypedQueryCompileHermeticTests: XCTestCase {
     /// not probed.
     private static let fieldOfKind: [String: String] = [
         "string": "accountId", "number": "amount", "boolean": "cleared", "date": "bookedOn",
-        "id": "id", "stringset": "tags", "vector": "embedding",
+        "id": "id", "stringset": "tags", "vector": "embedding", "geo": "location",
     ]
 
     /// Each manifest operator's token method.
@@ -165,7 +169,7 @@ final class TypedQueryCompileHermeticTests: XCTestCase {
     /// Each kind's value as a Swift literal; a kind that takes no value is probed with a string.
     private static let scalarOfKind: [String: String] = [
         "string": #""a""#, "number": "1", "boolean": "true", "date": #""2026-01-01""#,
-        "id": #""a""#, "stringset": #""a""#, "vector": #""a""#,
+        "id": #""a""#, "stringset": #""a""#, "vector": #""a""#, "geo": #""a""#,
     ]
 
     /// A well-shaped operand of each manifest value class for a field of `kind`.
@@ -195,13 +199,15 @@ final class TypedQueryCompileHermeticTests: XCTestCase {
     /// For every kind and operator row the manifest names, the token's method
     /// compiles exactly when the manifest lists the pair; `isNull()` exactly
     /// where the kind's shorthand takes `null`; a `Date` operand on the date
-    /// token never. No pair is excepted.
+    /// token never. No pair is excepted, and every kind the manifest names is
+    /// probed (`geo` too, since #6583).
     func testEachTokenTakesExactlyTheManifestsOperators() throws {
         let manifest = try Self.manifest()
         let kinds = try XCTUnwrap(manifest["kinds"] as? [String])
         let rows = try XCTUnwrap(manifest["operators"] as? [[String: Any]])
         let capabilities = try XCTUnwrap(manifest["capabilities"] as? [String: [String: Any]])
         XCTAssertEqual(Set(kinds), Set(Self.fieldOfKind.keys), "the ledger has a field of every kind the manifest names")
+        XCTAssertTrue(kinds.contains("geo"))
         var lines = ["import Foundation", "import JsBaoClient", "", "func parity() {", "    let f = Entry6270.fields"]
         for kind in kinds {
             let field = try XCTUnwrap(Self.fieldOfKind[kind])
@@ -500,6 +506,7 @@ final class TypedQueryCompileHermeticTests: XCTestCase {
             _ = f.tags.size(.gt(1)); _ = f.tags.size(.gte(1), .lt(3)); _ = f.tags.size(.eq(0)); _ = f.tags.size(.ne(1)); _ = f.tags.size(.lte(2))
             _ = f.tags.all([])
             _ = f.embedding.exists(); _ = f.embedding.exists(false)
+            _ = f.location.exists(); _ = f.location.exists(false)
             let _: [Entry6270] = try Entry6270.query(where: .and([f.embedding.exists(), f.amount.gt(1)]))
             _ = f.default.lt(3); _ = f.dueAt.gte(1); _ = f.createdAt.gt(0)
             _ = ModelFilter<Entry6270>(unchecked: ["$search": "rent"])
@@ -589,6 +596,10 @@ final class TypedQueryCompileHermeticTests: XCTestCase {
             _ = try Entry6270.query(where: f.embedding.isNull()) // REFUSE
             _ = try Entry6270.query(where: f.embedding.size(1)) // REFUSE
             _ = try Entry6270.query(where: nil, sort: [.asc(f.embedding)]) // REFUSE
+            _ = try Entry6270.query(where: f.location.eq("x")) // REFUSE
+            _ = try Entry6270.query(where: f.location.isNull()) // REFUSE
+            _ = try Entry6270.query(where: f.location.gt(1)) // REFUSE
+            _ = try Entry6270.query(where: nil, sort: [.asc(f.location)]) // REFUSE
             _ = try Entry6270.query(where: Account6270.fields.name.eq("x")) // REFUSE
             _ = try Account6270.query(where: Account6270.fields.createdAt.gt(0)) // REFUSE
             _ = try Entry6270.query(where: nil, sort: [.asc(Account6270.fields.name)]) // REFUSE

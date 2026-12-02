@@ -131,6 +131,7 @@ let package = Package(
                 .define("SQLITE_ENABLE_MATH_FUNCTIONS"),
                 .define("SQLITE_OMIT_DEPRECATED"),
                 .define("SQLITE_ENABLE_FTS5"),
+                .define("SQLITE_ENABLE_RTREE"),
                 // `dbstat` reads each table's and index's pages, so a measurement
                 // splits a store's bytes by what holds them (a device vector
                 // index's flat and ANN tables beside the records), as js-bao's

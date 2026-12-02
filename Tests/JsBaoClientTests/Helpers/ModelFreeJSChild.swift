@@ -79,7 +79,7 @@ final class ModelFreeJSChild: @unchecked Sendable {
         guard let reply = RecordLogJSON.parse(line) else { throw TestSetupError("the JS child answered \(line)") }
         guard reply["ok"] == .bool(true) else {
             throw JsBaoError(
-                code: JsBaoErrorCode(rawValue: reply["code"]?.stringValue ?? "") ?? .unavailable,
+                code: reply["code"]?.stringValue.map(JsBaoErrorCode.init(rawValue:)) ?? .unavailable,
                 message: reply["error"]?.stringValue ?? line
             )
         }

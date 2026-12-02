@@ -58,7 +58,7 @@ struct RecordLogIndexEntry: Equatable, Sendable {
         self.init(
             name: json["name"]?.stringValue ?? "", model: model, fields: fields.compactMap(\.stringValue),
             unique: json["unique"]?.boolValue ?? false, members: json["members"]?.boolValue ?? false,
-            kind: json["kind"]?.stringValue.flatMap(Db3IndexKind.init(rawValue:)),
+            kind: json["kind"]?.stringValue.map(Db3IndexKind.init(rawValue:)),
             on: json["on"]?.stringValue.flatMap(Db3IndexPlacement.init(rawValue:)),
             text: json["text"], vector: json["vector"]?.objectValue.map(JSONValue.object),
             generation: RecordLogVectorIndex.integer(json["generation"]), revision: RecordLogVectorIndex.integer(json["revision"]),
@@ -901,7 +901,7 @@ enum RecordLogIndexes {
         case "declined": return .decline
         case "accepted": return .build
         default:
-            let kind = row["kind"].stringValue.flatMap(Db3IndexKind.init(rawValue:)) ?? .scalar
+            let kind = row["kind"].stringValue.map(Db3IndexKind.init(rawValue:)) ?? .scalar
             return deviceIndexes.excludes(kind) ? .keep : .build
         }
     }
@@ -1015,8 +1015,14 @@ enum RecordLogIndexes {
             if entry.fields == ["id"] { return skipIdOnly }
             if entry.kind == .members && entry.fields.count != 1 { return "a member index covers one field" }
             return nil
+        default:
+            // `geo` until the device builds geo indexes, and any kind this client does not know.
+            return skipKind(entry.kind)
         }
     }
+
+    /// Why the store skips an entry of a kind it builds nothing for.
+    static func skipKind(_ kind: Db3IndexKind) -> String { "this client builds no index of kind \(kind.rawValue)" }
 
     /// Replace `documentId`'s cached index list with `entries` in the
     /// caller's transaction, building and dropping nothing (#6025): a
@@ -1111,6 +1117,9 @@ enum RecordLogIndexes {
                     [.text(documentId), .text(entry.model), fields, .integer(entry.unique ? 1 : 0), .text(entry.name),
                      entryOptions(on: entry.on == .both ? nil : entry.on, unbuilt: before?.unbuilt)]
                 )
+            default:
+                // A kind the store builds nothing for was skipped above.
+                continue
             }
         }
     }
@@ -1914,7 +1923,7 @@ extension RecordLogIndexes {
 
     /// How `row`'s index stands on this device, given what the store holds.
     private static func status(_ row: Format2SqlRow, _ deviceIndexes: Db3DeviceIndexes, held: Held) -> Db3LocalIndex {
-        let kind = row["kind"].stringValue.flatMap(Db3IndexKind.init(rawValue:)) ?? .scalar
+        let kind = row["kind"].stringValue.map(Db3IndexKind.init(rawValue:)) ?? .scalar
         let model = row["model"].stringValue ?? ""
         let fields = fieldsOf(row)
         let make = { (status: Db3LocalIndexStatus, reason: String?, mode: Db3LocalIndexMode?) in
@@ -1932,6 +1941,7 @@ extension RecordLogIndexes {
         case .members: built = row["members"].stringValue.map { memberTableHeld(held.memberTables, held.memberTriggers, $0) } ?? false
         case .text: built = unbuilt == nil && (row["text"].stringValue.map { held.texts.contains($0) } ?? false)
         case .vector: built = unbuilt == nil && (row["vector"].stringValue.map { held.vectors.contains($0) } ?? false)
+        default: built = false
         }
         if built, kind == .vector, let flat = row["vector"].stringValue {
             // How it answers `$near` now (#5230): from its ANN table once a model's fill finished.
@@ -1972,7 +1982,7 @@ extension RecordLogIndexes {
         ).map { row in
             Db3SkippedIndex(
                 name: row["room_name"].stringValue ?? "", model: row["model"].stringValue ?? "", fields: fieldsOf(row),
-                kind: row["kind"].stringValue.flatMap(Db3IndexKind.init(rawValue:)) ?? .scalar,
+                kind: row["kind"].stringValue.map(Db3IndexKind.init(rawValue:)) ?? .scalar,
                 on: row["placement"].stringValue.flatMap(Db3IndexPlacement.init(rawValue:)) ?? .both,
                 reason: row["reason"].stringValue ?? ""
             )
@@ -2015,7 +2025,7 @@ extension RecordLogIndexes {
         switch status.kind {
         case .scalar: return (status, held.definitions[definition("record_log_view", status.model, status.fields)])
         case .members: return (status, row["members"].stringValue)
-        case .text, .vector: return (status, nil)
+        default: return (status, nil)
         }
     }
 

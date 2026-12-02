@@ -100,42 +100,30 @@ The fork itself bundles a **pre-built xcframework** (`lib/yniffiFFI.xcframework`
 
 ## How to Rebuild the Rust Binary
 
-If you modify the Rust FFI code in `yswift-fork/lib/` (anything in `lib/src/*.rs` or `lib/src/yniffi.udl`), you need to rebuild the xcframework so the Swift bindings see the new symbols.
+The xcframework and Android's vendored yrs (`android-client/native/yrs/`) are built from the same crate, `yswift-fork/lib`, pinned by one lock: `android-client/native-build/yrs/Cargo.lock`. Each platform's `VERSION` file records the yrs commit, the lock's hash and the crate inputs' hash it was built from. Rebuild both platforms whenever the crate or the lock changes.
 
-### Full rebuild (recommended — required if you change `yniffi.udl`)
-
-The cleanest path is to run the bundled build script, which:
-
-1. Regenerates `lib/swift/scaffold/yniffi.swift` via `uniffi-bindgen` (this is the Swift-facing surface — any UDL change requires this)
-2. Builds `libuniffi_yniffi.a` for **all 5 Apple targets** (`x86_64-apple-ios`, `aarch64-apple-ios-sim`, `aarch64-apple-ios`, `aarch64-apple-darwin`, `x86_64-apple-darwin`)
-3. `lipo`s the macOS and iOS-simulator slices into fat binaries
-4. Repacks everything into `lib/yniffiFFI.xcframework/`
+If you modify the Rust FFI code (`lib/Cargo.toml`, `lib/build.rs`, `lib/uniffi-bindgen.rs` or anything in `lib/src/`), commit it, then run from the repository root:
 
 ```bash
-cd swift-client/yswift-fork
-bash scripts/build-xcframework.sh
+bash swift-client/yswift-fork/scripts/build-xcframework.sh   # iOS and macOS: needs macOS, Xcode and the five Apple Rust targets
+bash android-client/native-build/build-yrs.sh                 # Android: needs the android-native toolchain
 ```
 
-Cold builds can take 30-60 minutes (it builds yrs from source for every target). Subsequent rebuilds are much faster (~5 min) because cargo's dependency cache survives the script's `rm -rf target`.
+`build-xcframework.sh` copies the crate and the lock into a temporary directory and builds there with `--locked`:
 
-### Quick rebuild (Mac-only, single target — DANGEROUS)
+1. Regenerates the Swift scaffold (`lib/swift/scaffold/`) with `uniffi-bindgen`. Any UDL change needs this.
+2. Builds `libuniffi_yniffi.a` for `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`, `aarch64-apple-darwin` and `x86_64-apple-darwin`.
+3. `lipo`s the simulator pair and the macOS pair into fat libraries and checks each slice's architectures.
+4. Replaces `lib/yniffiFFI.xcframework/` and the scaffold, and writes `lib/yniffiFFI.xcframework.VERSION`.
 
-If you're only iterating on the Rust internals and just want to test on Mac arm64 quickly:
+A full build takes a few minutes. To move yrs to its branch head, run `bash android-client/native-build/build-yrs.sh --update-lock`, commit the lock, and rebuild both platforms.
 
-```bash
-cd swift-client/yswift-fork/lib
-cargo build --target aarch64-apple-darwin --release
-cp target/aarch64-apple-darwin/release/libuniffi_yniffi.a \
-   yniffiFFI.xcframework/macos-arm64_x86_64/
-```
+`node scripts/check-native-yrs-pin.mjs` checks, without a Rust toolchain, that both `VERSION` files match the committed lock and crate and that every xcframework and scaffold file matches its `VERSION` line. It runs with the unit tests on every change and names the platform to rebuild.
 
-**⚠️ Catch:** if you also modified `yniffi.udl` or anything that changes the FFI surface, the regenerated `lib/swift/scaffold/yniffi.swift` will reference symbols that exist *only* in the macOS slice you just rebuilt. **iOS builds will then fail to link** because the iOS slice of `yniffiFFI.xcframework` still has the old `.a` without the new symbols. You'll be in a "Mac works, iOS broken" state until you run the full rebuild.
+### Gotchas
 
-Use the quick path **only** when:
-- You're iterating purely on Rust *implementation* (not the FFI surface), AND
-- No iOS builds are happening in parallel.
-
-When in doubt, use the full rebuild.
+- The script refuses uncommitted changes to the crate's build inputs, a missing Rust target (it installs nothing; add one with `rustup target add <target>`), and a checkout without `android-client/`, such as the published `yswift-fork` mirror.
+- Never copy a single rebuilt slice into the xcframework by hand. The check refuses any file that is not the one `VERSION` records, and a slice built apart from the others leaves iOS linking against a different binary from macOS.
 
 ## Keeping Up with Upstream
 

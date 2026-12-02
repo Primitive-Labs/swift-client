@@ -1,21 +1,47 @@
 import Foundation
 
-/// The canonical set of field types in the js-bao / Primitive wire protocol.
+/// The field types of the js-bao / Primitive wire protocol.
 ///
 /// Named `PrimitiveFieldType` to disambiguate from the older, typed-struct
 /// `FieldType` used by `BaoModel<T>`. This is the runtime-schema type used
 /// by `PrimitiveValue`, `PrimitiveSchema`, and the `_meta_*` write/read paths.
-public enum PrimitiveFieldType: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    case string
-    case number
-    case boolean
-    case date
-    case id
-    case stringset
-    case json
+///
+/// A field type is a name, not a closed set: a declaration naming a type this
+/// client does not know decodes as a value whose `rawValue` is that name, and
+/// the field's values read as ``PrimitiveValue/other(type:json:)``. A `switch`
+/// over a field type needs a `default`.
+public struct PrimitiveFieldType: RawRepresentable, Codable, Sendable, Hashable, CaseIterable, CustomStringConvertible {
+    /// The type's name as a declaration spells it.
+    public let rawValue: String
+
+    /// The type named `rawValue`, known to this client or not.
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    public static let string = PrimitiveFieldType(rawValue: "string")
+    public static let number = PrimitiveFieldType(rawValue: "number")
+    public static let boolean = PrimitiveFieldType(rawValue: "boolean")
+    public static let date = PrimitiveFieldType(rawValue: "date")
+    public static let id = PrimitiveFieldType(rawValue: "id")
+    public static let stringset = PrimitiveFieldType(rawValue: "stringset")
+    public static let json = PrimitiveFieldType(rawValue: "json")
     /// A db3 vector field: `dims` numbers of an `element` type,
     /// stored as base64 text (`VectorCodec`) and read as `[Float]`.
-    case vector
+    public static let vector = PrimitiveFieldType(rawValue: "vector")
+    /// A db3 geo field: one point, `{ lat, lng }` in degrees, read and
+    /// written as ``GeoPoint`` through `geoPoint`.
+    public static let geo = PrimitiveFieldType(rawValue: "geo")
+
+    /// The types this client knows; a declaration may name another.
+    public static let allCases: [PrimitiveFieldType] = [.string, .number, .boolean, .date, .id, .stringset, .json, .vector, .geo]
+
+    /// The raw value.
+    public var description: String { rawValue }
+
+    /// The known type named `raw`, or `nil` for a type this client does not name.
+    init?(known raw: String) {
+        guard let type = Self.allCases.first(where: { $0.rawValue == raw }) else { return nil }
+        self = type
+    }
 }
 
 /// A single field value as understood by the runtime schema layer.
@@ -35,6 +61,16 @@ public enum PrimitiveValue: Equatable, Hashable, Sendable {
     /// A vector field's numbers. A save to a db3 encodes them with the
     /// field's encoding; a read answers them decoded.
     case vector([Float])
+    /// A value of a field type the cases above do not name: the declared
+    /// type's name and the value's JSON as stored. A geo point is one
+    /// (``geoPoint(_:)``, read back through ``geoPoint``), and so is a
+    /// value of a type this client does not know, read unchanged.
+    case other(type: String, json: JSONValue)
+
+    /// A geo field's value: `.other(type: "geo", json: { "lat", "lng" })`.
+    public static func geoPoint(_ point: GeoPoint) -> PrimitiveValue {
+        .other(type: PrimitiveFieldType.geo.rawValue, json: point.json)
+    }
 
     public var fieldType: PrimitiveFieldType {
         switch self {
@@ -46,6 +82,7 @@ public enum PrimitiveValue: Equatable, Hashable, Sendable {
         case .stringset: return .stringset
         case .json:      return .json
         case .vector:    return .vector
+        case .other(let type, _): return PrimitiveFieldType(rawValue: type)
         }
     }
 
@@ -101,6 +138,13 @@ public enum PrimitiveValue: Equatable, Hashable, Sendable {
         return nil
     }
 
+    /// The point a geo value holds: an `.other` whose JSON is a point
+    /// (``JSONValue/geoPoint``); `nil` for every other value.
+    public var geoPoint: GeoPoint? {
+        if case let .other(_, json) = self { return json.geoPoint }
+        return nil
+    }
+
     // MARK: - Yrs FFI encoding
 
     /// Encode into the JSON string expected by the Yniffi `YrsMap.insert`
@@ -134,7 +178,9 @@ public enum PrimitiveValue: Equatable, Hashable, Sendable {
             // nested-map path carries no vectors (a format-1 save is refused).
             guard numbers.allSatisfy(\.isFinite) else { return nil }
             return "[" + numbers.map { PrimitiveValue.jsNumberString(Double($0)) }.joined(separator: ",") + "]"
-        case .stringset:
+        case .stringset, .other:
+            // A catch-all value is written through a record-log write, which
+            // carries its JSON as it is; the nested-map path carries none.
             return nil
         }
     }
@@ -183,7 +229,14 @@ public enum PrimitiveValue: Equatable, Hashable, Sendable {
             guard let items = JSONValue(jsonText: yrsString)?.floatArrayValue else { return nil }
             return .vector(items)
         case .stringset:
+            // Read through the nested-map path.
             return nil
+        default:
+            // `geo`, and any type this client does not name: the value's JSON
+            // as stored, under its declared type, whatever its shape.
+            // `null` is no value, as for every other type.
+            guard let json = JSONValue(jsonText: yrsString), json != .null else { return nil }
+            return .other(type: type.rawValue, json: json)
         }
     }
 

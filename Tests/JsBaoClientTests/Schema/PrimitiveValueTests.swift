@@ -251,4 +251,56 @@ final class PrimitiveValueTests: XCTestCase {
             XCTAssertEqual(decoded, original, "round-trip mismatch for \(original)")
         }
     }
+
+    // MARK: - #6583 behavior 13: the catch-all case
+
+    func testTheCatchAllReportsItsTypeEncodesNothingAndIsEqualByTypeAndJSON() {
+        let value = PrimitiveValue.other(type: "hologram", json: ["beam": [1, 2]])
+        XCTAssertEqual(value.fieldType.rawValue, "hologram")
+        XCTAssertEqual(value.fieldType, PrimitiveFieldType(rawValue: "hologram"))
+        XCTAssertNil(value.encodedForYrs())
+        let same = PrimitiveValue.other(type: "hologram", json: ["beam": [1, 2]])
+        XCTAssertEqual(value, same)
+        XCTAssertEqual(value.hashValue, same.hashValue)
+        XCTAssertNotEqual(value, .other(type: "geo", json: ["beam": [1, 2]]))
+        XCTAssertNotEqual(value, .other(type: "hologram", json: ["beam": [2, 1]]))
+    }
+
+    func testGeoPointBuildsTheCatchAllAndReadsItBack() {
+        let p = GeoPoint(lat: -33.8688, lng: 151.2093)
+        XCTAssertEqual(PrimitiveValue.geoPoint(p), .other(type: "geo", json: ["lat": -33.8688, "lng": 151.2093]))
+        XCTAssertEqual(PrimitiveValue.geoPoint(p).geoPoint, p)
+        XCTAssertEqual(PrimitiveValue.geoPoint(p).fieldType, .geo)
+        let others: [PrimitiveValue] = [
+            .string("x"), .number(1), .boolean(true), .date("2026-01-01T00:00:00Z"), .id("i"), .stringset(["a"]),
+            .json(Data(#"{"lat":1,"lng":2}"#.utf8)), .vector([1, 2]),
+            .other(type: "geo", json: ["lat": 1]), .other(type: "geo", json: "x"), .other(type: "hologram", json: ["lat": 1, "lng": 200]),
+        ]
+        for value in others { XCTAssertNil(value.geoPoint, "\(value)") }
+    }
+
+    func testDecodingAnUnknownTypeAnswersTheCatchAllHoldingTheParsedJSON() {
+        let hologram = PrimitiveFieldType(rawValue: "hologram")
+        let cases: [(String, JSONValue)] = [
+            (#"{"beam":[1,2],"on":true}"#, ["beam": [1, 2], "on": true]),
+            ("[1,\"a\",null]", [1, "a", nil]),
+            (#""text""#, "text"),
+            ("42.5", 42.5),
+            ("false", false),
+        ]
+        for (text, json) in cases {
+            XCTAssertEqual(PrimitiveValue.decode(yrsString: text, as: hologram), .other(type: "hologram", json: json), text)
+        }
+        XCTAssertNil(PrimitiveValue.decode(yrsString: "{not json", as: hologram))
+        XCTAssertNil(PrimitiveValue.decode(yrsString: "", as: hologram))
+        let point = PrimitiveValue.decode(yrsString: #"{"lat":38.7223,"lng":-9.1393}"#, as: .geo)
+        XCTAssertEqual(point?.geoPoint, GeoPoint(lat: 38.7223, lng: -9.1393))
+        XCTAssertEqual(point, .other(type: "geo", json: ["lat": 38.7223, "lng": -9.1393]))
+    }
+
+    /// Edge: a `json` field still decodes as it did: from a JSON string, to `.json(Data)`.
+    func testTheJsonArmIsUnchanged() {
+        XCTAssertEqual(PrimitiveValue.decode(yrsString: #""{\"a\":1}""#, as: .json), .json(Data(#"{"a":1}"#.utf8)))
+        XCTAssertNil(PrimitiveValue.decode(yrsString: #"{"a":1}"#, as: .json))
+    }
 }

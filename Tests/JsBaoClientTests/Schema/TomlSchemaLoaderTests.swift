@@ -338,14 +338,9 @@ final class TomlSchemaLoaderTests: XCTestCase {
         auto_stamp = "whenever"
         """
         XCTAssertThrowsError(try TomlSchemaLoader.load(tomlString: toml)) { err in
-            guard case TomlSchemaLoaderError.invalidAutoStamp(
-                let model, let field, let value
-            ) = err else {
-                return XCTFail("Expected invalidAutoStamp, got \(err)")
-            }
-            XCTAssertEqual(model, "Note")
-            XCTAssertEqual(field, "ts")
-            XCTAssertEqual(value, "whenever")
+            let error = err as? TomlSchemaLoaderError
+            XCTAssertEqual(error, .invalidAutoStamp, "Expected invalidAutoStamp, got \(err)")
+            XCTAssertEqual(error?.details, ["model": "Note", "field": "ts", "value": "whenever"])
         }
     }
 
@@ -358,14 +353,9 @@ final class TomlSchemaLoaderTests: XCTestCase {
         type = "mystery"
         """
         XCTAssertThrowsError(try TomlSchemaLoader.load(tomlString: toml)) { err in
-            guard case TomlSchemaLoaderError.unknownFieldType(
-                let model, let field, let typeName
-            ) = err else {
-                return XCTFail("Expected unknownFieldType, got \(err)")
-            }
-            XCTAssertEqual(model, "Bad")
-            XCTAssertEqual(field, "thing")
-            XCTAssertEqual(typeName, "mystery")
+            let error = err as? TomlSchemaLoaderError
+            XCTAssertEqual(error, .unknownFieldType, "Expected unknownFieldType, got \(err)")
+            XCTAssertEqual(error?.details, ["model": "Bad", "field": "thing", "typeName": "mystery"])
         }
     }
 
@@ -380,14 +370,9 @@ final class TomlSchemaLoaderTests: XCTestCase {
         model = "User"
         """
         XCTAssertThrowsError(try TomlSchemaLoader.load(tomlString: toml)) { err in
-            guard case TomlSchemaLoaderError.unknownRelationshipType(
-                let model, let rel, let typeName
-            ) = err else {
-                return XCTFail("Expected unknownRelationshipType, got \(err)")
-            }
-            XCTAssertEqual(model, "User")
-            XCTAssertEqual(rel, "weird")
-            XCTAssertEqual(typeName, "uhm")
+            let error = err as? TomlSchemaLoaderError
+            XCTAssertEqual(error, .unknownRelationshipType, "Expected unknownRelationshipType, got \(err)")
+            XCTAssertEqual(error?.details, ["model": "User", "relationship": "weird", "typeName": "uhm"])
         }
     }
 
@@ -407,14 +392,9 @@ final class TomlSchemaLoaderTests: XCTestCase {
         related_id_field = "authorId"
         """
         XCTAssertThrowsError(try TomlSchemaLoader.load(tomlString: toml)) { err in
-            guard case TomlSchemaLoaderError.unknownRelatedModel(
-                let model, let rel, let target
-            ) = err else {
-                return XCTFail("Expected unknownRelatedModel, got \(err)")
-            }
-            XCTAssertEqual(model, "Post")
-            XCTAssertEqual(rel, "author")
-            XCTAssertEqual(target, "User")
+            let error = err as? TomlSchemaLoaderError
+            XCTAssertEqual(error, .unknownRelatedModel, "Expected unknownRelatedModel, got \(err)")
+            XCTAssertEqual(error?.details, ["model": "Post", "relationship": "author", "target": "User"])
         }
     }
 
@@ -437,14 +417,9 @@ final class TomlSchemaLoaderTests: XCTestCase {
         join_model_related_field = "tagId"
         """
         XCTAssertThrowsError(try TomlSchemaLoader.load(tomlString: toml)) { err in
-            guard case TomlSchemaLoaderError.unknownJoinModel(
-                let model, let rel, let join
-            ) = err else {
-                return XCTFail("Expected unknownJoinModel, got \(err)")
-            }
-            XCTAssertEqual(model, "User")
-            XCTAssertEqual(rel, "tags")
-            XCTAssertEqual(join, "Missing")
+            let error = err as? TomlSchemaLoaderError
+            XCTAssertEqual(error, .unknownJoinModel, "Expected unknownJoinModel, got \(err)")
+            XCTAssertEqual(error?.details, ["model": "User", "relationship": "tags", "joinModel": "Missing"])
         }
     }
 
@@ -461,14 +436,9 @@ final class TomlSchemaLoaderTests: XCTestCase {
         fields = ["email", "tenantId"]
         """
         XCTAssertThrowsError(try TomlSchemaLoader.load(tomlString: toml)) { err in
-            guard case TomlSchemaLoaderError.uniqueConstraintUnknownField(
-                let model, let constraint, let field
-            ) = err else {
-                return XCTFail("Expected uniqueConstraintUnknownField, got \(err)")
-            }
-            XCTAssertEqual(model, "User")
-            XCTAssertEqual(constraint, "bogus")
-            XCTAssertEqual(field, "tenantId")
+            let error = err as? TomlSchemaLoaderError
+            XCTAssertEqual(error, .uniqueConstraintUnknownField, "Expected uniqueConstraintUnknownField, got \(err)")
+            XCTAssertEqual(error?.details, ["model": "User", "constraint": "bogus", "field": "tenantId"])
         }
     }
 
@@ -528,6 +498,76 @@ final class TomlSchemaLoaderTests: XCTestCase {
         XCTAssertThrowsError(try TomlSchemaLoader.load(tomlString: toml)) { err in
             // Just make sure it's our error type, not a raw crash.
             XCTAssertTrue(err is TomlSchemaLoaderError)
+        }
+    }
+
+    // MARK: - #6583 behavior 7: the error is an extensible struct
+
+    /// Every kind the loader error had as an enum case, by name, plus the geo kinds.
+    static let formerKinds: [(TomlSchemaLoaderError, String)] = [
+        (.parse, "parse"), (.fileRead, "fileRead"), (.missingModelsTable, "missingModelsTable"),
+        (.missingFieldType, "missingFieldType"), (.unknownFieldType, "unknownFieldType"),
+        (.malformedUniqueConstraint, "malformedUniqueConstraint"), (.uniqueConstraintUnknownField, "uniqueConstraintUnknownField"),
+        (.missingRelationshipType, "missingRelationshipType"), (.unknownRelationshipType, "unknownRelationshipType"),
+        (.missingRelationshipModel, "missingRelationshipModel"), (.unknownRelatedModel, "unknownRelatedModel"),
+        (.missingJoinModel, "missingJoinModel"), (.unknownJoinModel, "unknownJoinModel"),
+        (.missingRelationshipField, "missingRelationshipField"), (.unknownKey, "unknownKey"),
+        (.invalidAutoStamp, "invalidAutoStamp"), (.uniqueOnStringset, "uniqueOnStringset"),
+        (.vectorFieldOutsideDb3Type, "vectorFieldOutsideDb3Type"), (.invalidVectorField, "invalidVectorField"),
+        (.vectorInUniqueConstraint, "vectorInUniqueConstraint"), (.invalidEnforceEnum, "invalidEnforceEnum"),
+    ]
+
+    func testEveryFormerKindIsAConstantNamedAsTheCaseWasAndTheGeoKindsAreAdded() {
+        XCTAssertEqual(Self.formerKinds.count, 21)
+        for (kind, name) in Self.formerKinds {
+            XCTAssertEqual(kind.rawValue, name)
+            XCTAssertEqual(TomlSchemaLoaderError(rawValue: name), kind)
+        }
+        XCTAssertEqual(Set(Self.formerKinds.map(\.0)).count, 21)
+        XCTAssertEqual(TomlSchemaLoaderError.geoFieldOutsideDb3Type.rawValue, "geoFieldOutsideDb3Type")
+        XCTAssertEqual(TomlSchemaLoaderError.invalidGeoField.rawValue, "invalidGeoField")
+        XCTAssertEqual(TomlSchemaLoaderError.geoInUniqueConstraint.rawValue, "geoInUniqueConstraint")
+    }
+
+    /// Each thrown kind prints the sentence it printed as an enum case and carries its payload in `details`.
+    func testAThrownErrorKeepsItsSentenceAndCarriesItsPayloadInDetails() throws {
+        let cases: [(String, TomlSchemaLoaderError, String, [String: JSONValue])] = [
+            ("", .missingModelsTable, "TOML is missing required top-level [models] table", [:]),
+            ("[models.A.fields.f]\nindexed = true\n", .missingFieldType, "Model `A` field `f` is missing required `type`", ["model": "A", "field": "f"]),
+            ("[models.A.fields.f]\ntype = \"mystery\"\n", .unknownFieldType,
+             "Model `A` field `f` has unknown type `mystery` — allowed: string, number, boolean, date, id, stringset, vector",
+             ["model": "A", "field": "f", "typeName": "mystery"]),
+            ("[models.A.fields.f]\ntype = \"string\"\nfrobnicate = 1\n", .unknownKey,
+             "", [:]),
+            ("[models.A.fields.f]\ntype = \"vector\"\ndims = 3\nelement = \"f32\"\n", .vectorFieldOutsideDb3Type,
+             "Model `A` field `f`: a vector field belongs to a db3 type (a schema with a [type] table); a document schema or a database type cannot declare one",
+             ["model": "A", "field": "f"]),
+            ("[models.A.fields.f]\ntype = \"string\"\nenforce_enum = \"yes\"\n", .invalidEnforceEnum,
+             "[models.A.fields.f]: enforce_enum must be true or false", ["model": "A", "field": "f"]),
+            ("[models.A.relationships.r]\nmodel = \"A\"\n", .missingRelationshipType,
+             "Model `A` relationship `r` is missing required `type`", ["model": "A", "relationship": "r"]),
+        ]
+        for (toml, kind, sentence, details) in cases {
+            XCTAssertThrowsError(try TomlSchemaLoader.load(tomlString: toml), kind.rawValue) { error in
+                let loaderError = error as? TomlSchemaLoaderError
+                XCTAssertEqual(loaderError, kind, "\(error)")
+                if kind == .unknownKey {
+                    XCTAssertEqual(loaderError?.details["key"], "frobnicate")
+                    XCTAssertNotNil(loaderError?.details["allowed"]?.arrayValue)
+                    XCTAssertTrue(String(describing: error).contains(": unknown key `frobnicate`. Allowed: "), "\(error)")
+                } else {
+                    XCTAssertEqual(String(describing: error), sentence)
+                    XCTAssertEqual(loaderError?.details, details)
+                }
+            }
+        }
+        let missing = URL(fileURLWithPath: NSTemporaryDirectory() + "absent-\(UUID().uuidString).toml")
+        XCTAssertThrowsError(try TomlSchemaLoader.load(from: missing)) { error in
+            let loaderError = error as? TomlSchemaLoaderError
+            XCTAssertEqual(loaderError, .fileRead)
+            XCTAssertNotNil(loaderError?.underlying)
+            XCTAssertEqual(loaderError?.details["url"], .string(missing.path))
+            XCTAssertTrue(String(describing: error).hasPrefix("Failed to read \(missing.path): "), "\(error)")
         }
     }
 }

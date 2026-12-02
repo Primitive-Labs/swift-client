@@ -1,0 +1,20 @@
+# The db3 type `Goldens/geo-6583/PlaceRecord.swift.golden` is generated from
+# (#6583): `GeoFieldCodegenHermeticTests` holds the two in step and
+# type-checks the output against the JsBaoClient module.
+[type]
+name = "places"
+
+[models.place]
+
+[models.place.fields.id]
+type = "id"
+
+[models.place.fields.title]
+type = "string"
+
+[models.place.fields.at]
+type = "geo"
+required = true
+
+[models.place.fields.pin]
+type = "geo"

@@ -1,5 +1,5 @@
 {
-  "originHash" : "c828840882ef5f90b3a980121a0c129193d68c72c454e5ff5b4470dbeee391bd",
+  "originHash" : "ac57c79f9757e9eb1fc1687e9f243ab3545a3db170ece500f83210ed2edba4f4",
   "pins" : [
     {
       "identity" : "queue",
@@ -25,7 +25,7 @@
       "location" : "https://github.com/Primitive-Labs/yswift-fork.git",
       "state" : {
         "branch" : "alpha",
-        "revision" : "7d14734fc25f117a4bbcca8bb1ff77737cf329c9"
+        "revision" : "3b51f2609315b90fb3fa052325fc5babf276e68f"
       }
     }
   ],

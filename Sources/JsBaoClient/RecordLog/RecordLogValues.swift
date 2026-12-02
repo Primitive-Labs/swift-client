@@ -104,7 +104,11 @@ enum RecordLogValues {
     /// model or field name that is not an identifier, or a value in `fields`
     /// that is not a string, a number, a boolean or null. A string set travels
     /// in `stringSetDeltas`, so any array left in `fields` is refused.
-    static func ruleProblem(_ m: RecordLogMutation) -> String? {
+    ///
+    /// - Parameter geoField: Whether a model's field is declared geo: its
+    ///   value is the geo rule's (``GeoRule/mutationsProblem(_:_:)``), judged
+    ///   before the entry is built, so it is not judged here.
+    static func ruleProblem(_ m: RecordLogMutation, geoField: ((String, String) -> Bool)? = nil) -> String? {
         if let model = identifierProblem(.model, m.model) { return model }
         if m.kind == .increment {
             // An increment adds a finite number to each field it names (#4797).
@@ -125,6 +129,7 @@ enum RecordLogValues {
             if let problem = identifierProblem(.field, name) { return "\(problem). Rename the field" }
         }
         for (name, value) in fields.sorted(by: { $0.key < $1.key }) where name != "id" {
+            if geoField?(m.model, name) == true { continue }
             switch valueKind(value) {
             case .invalid(let description):
                 return valueProblem(model: m.model, id: m.id, field: name, description: description)

@@ -34,6 +34,24 @@ public enum DocumentRecordValue: Sendable {
     /// this device does not know to be a vector are refused
     /// `.documentEntryInvalid`; its stored base64 can be written as a string.
     case vector([Float])
+    /// A value of a field type the cases above do not name: the type's name
+    /// and the value's JSON. A geo point is one (``geoPoint(_:)``); a value
+    /// of any other type this client writes none of is refused
+    /// `.documentEntryInvalid` naming the type.
+    case other(type: String, json: JSONValue)
+
+    /// A geo field's point: `.other(type: "geo", json: { "lat", "lng" })`.
+    /// A point for a field this device does not know to be geo is refused
+    /// `.documentEntryInvalid`, as any object is.
+    public static func geoPoint(_ point: GeoPoint) -> DocumentRecordValue {
+        .other(type: PrimitiveFieldType.geo.rawValue, json: point.json)
+    }
+
+    /// The point a geo value holds; `nil` for every other value.
+    public var geoPoint: GeoPoint? {
+        if case .other(_, let json) = self { return json.geoPoint }
+        return nil
+    }
 
     /// A string set's members, each once, in byte order; `[]` for any other value.
     var members: [String] {
@@ -55,6 +73,7 @@ public enum DocumentRecordValue: Sendable {
                 "$add": .array(add.map { .string($0) }), "$remove": .array(remove.map { .string($0) }), "$clear": .bool(clear),
             ])
         case .vector(let numbers): return .array(numbers.map { .number(Double($0)) })
+        case .other(_, let json): return json
         }
     }
 }
@@ -71,6 +90,7 @@ extension DocumentRecordValue: Equatable {
         case (.bool(let x), .bool(let y)): return x == y
         case (.null, .null): return true
         case (.vector(let x), .vector(let y)): return x == y
+        case (.other(let typeA, let jsonA), .other(let typeB, let jsonB)): return typeA == typeB && jsonA == jsonB
         case (.stringSet, .stringSet): return same(a.members, b.members)
         case (.setChange(let addA, let removeA, let clearA), .setChange(let addB, let removeB, let clearB)):
             return clearA == clearB && same(recordLogCanonicalStringSet(addA), recordLogCanonicalStringSet(addB))
