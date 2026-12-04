@@ -80,3 +80,37 @@ func withTimeout<R: Sendable>(
         return first
     }
 }
+
+/// Whether `work` finished within `nanoseconds`. Unlike `withTimeout(ms:_:)`
+/// it does not wait for `work` past the bound, and it does not cancel it:
+/// awaiting an unstructured task's `value` ignores cancellation, so a task
+/// group would hold its caller until `work` ended anyway. The logout's
+/// analytics hand-off uses it to bound a send that never settles (#6597).
+func taskFinishes(_ work: Task<Void, Never>, withinNanoseconds nanoseconds: UInt64) async -> Bool {
+    let once = ResumeOnce()
+    return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+        let timer = Task {
+            do { try await Task.sleep(nanoseconds: nanoseconds) } catch { return }
+            if once.claim() { continuation.resume(returning: false) }
+        }
+        Task {
+            await work.value
+            if once.claim() { continuation.resume(returning: true) }
+            timer.cancel()
+        }
+    }
+}
+
+/// One resumption among racing tasks: the first `claim()` wins.
+private final class ResumeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+
+    func claim() -> Bool {
+        lock.withLock {
+            if claimed { return false }
+            claimed = true
+            return true
+        }
+    }
+}

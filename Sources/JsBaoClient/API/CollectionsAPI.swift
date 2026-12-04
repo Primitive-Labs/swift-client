@@ -119,10 +119,37 @@ public final class CollectionsAPI: @unchecked Sendable {
         return PaginatedResult(items: page.items, nextCursor: page.nextCursor, hasMore: page.hasMore)
     }
 
+    /// List a collection's db3s, a page at a time: live db3s only (documents
+    /// in the collection are left out), each with the caller's `permission`,
+    /// the `collectionId`, and when and by whom it was added. A db3 the caller
+    /// cannot read is left out. A page can hold fewer than `limit` items while
+    /// `hasMore` is true; pass `nextCursor` back until `hasMore` is false.
+    /// Throws `HttpError` 404 when the caller may not see the collection, and
+    /// 400 for a `limit` out of range or a cursor this listing did not issue.
+    ///
+    /// ```swift
+    /// var db3s: [CollectionDb3Info] = []
+    /// var cursor: String?
+    /// repeat {
+    ///     let page = try await client.collections.listDb3(
+    ///         collectionId: collectionId, options: PaginationOptions(limit: 50, cursor: cursor))
+    ///     db3s += page.items
+    ///     cursor = page.hasMore ? page.nextCursor : nil
+    /// } while cursor != nil
+    /// ```
+    /// - Stability: production
+    public func listDb3(collectionId: String, options: PaginationOptions? = nil) async throws -> PaginatedResult<CollectionDb3Info> {
+        let page: CollectionDb3Page = try await transport.request(
+            method: .get,
+            path: "\(Self.path(collectionId))/db3\(Self.queryString(options))"
+        )
+        return PaginatedResult(items: page.items, nextCursor: page.nextCursor, hasMore: page.hasMore)
+    }
+
     /// List collections that contain a specific document. For non-admin
     /// callers this returns only collections the caller is a direct member of.
     /// - Stability: production
-    @available(*, deprecated, message: "GET documents/{documentId}/collections is deprecated with the documents family: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
+    @available(*, deprecated, message: "GET documents/{documentId}/collections is deprecated with the documents family: build on db3 (client.db3); for a db3, call client.db3.listCollections(_:options:). It keeps answering until a later removal project. (api-surface-stability)")
     public func listCollectionsForDocument(documentId: String, options: PaginationOptions? = nil) async throws -> PaginatedResult<DocumentCollectionInfo> {
         let page: DocumentCollectionPage = try await transport.request(
             method: .get,

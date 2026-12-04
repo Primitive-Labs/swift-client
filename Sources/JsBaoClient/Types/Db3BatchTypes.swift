@@ -15,14 +15,17 @@ import Foundation
 /// ```
 public enum Db3BatchReadOperation: Encodable, Sendable, Equatable {
     /// A page of `model`'s records: `filter`, `sort` (each field `1` or `-1`), `limit` (100 when
-    /// omitted, at most 10,000), a page's `cursor`, and related records to `include`.
+    /// omitted, at most 10,000), a page's `cursor`, related records to `include`, and the
+    /// fields each record answers: a `projection` of `1`s answers only those fields plus `id`
+    /// and `type`, one of `0`s every field but those.
     case query(
         model: String,
         filter: [String: JSONValue]? = nil,
         sort: [String: Int]? = nil,
         limit: Int? = nil,
         cursor: String? = nil,
-        include: [JSONValue]? = nil
+        include: [JSONValue]? = nil,
+        projection: [String: Int]? = nil
     )
     /// How many of `model`'s records match `filter` (all of them when omitted).
     case count(model: String, filter: [String: JSONValue]? = nil)
@@ -33,13 +36,14 @@ public enum Db3BatchReadOperation: Encodable, Sendable, Equatable {
     /// The op as the route takes it.
     var wire: [String: JSONValue] {
         switch self {
-        case let .query(model, filter, sort, limit, cursor, include):
+        case let .query(model, filter, sort, limit, cursor, include, projection):
             var op: [String: JSONValue] = ["model": .string(model), "action": "query"]
             if let filter { op["filter"] = .object(filter) }
             if let sort { op["sort"] = .object(sort.mapValues { .number(Double($0)) }) }
             if let limit { op["limit"] = .number(Double(limit)) }
             if let cursor { op["cursor"] = .string(cursor) }
             if let include { op["include"] = .array(include) }
+            if let projection { op["projection"] = .object(projection.mapValues { .number(Double($0)) }) }
             return op
         case let .count(model, filter):
             var op: [String: JSONValue] = ["model": .string(model), "action": "count"]
@@ -82,16 +86,18 @@ public enum Db3BatchOperation: Encodable, Sendable, Equatable {
     /// A read, answered in the result's `reads`.
     case read(Db3BatchReadOperation)
 
-    /// A page of `model`'s records, read against the writes before it.
+    /// A page of `model`'s records, read against the writes before it; `projection` names the
+    /// fields each record answers, as ``Db3BatchReadOperation/query(model:filter:sort:limit:cursor:include:projection:)`` does.
     public static func query(
         model: String,
         filter: [String: JSONValue]? = nil,
         sort: [String: Int]? = nil,
         limit: Int? = nil,
         cursor: String? = nil,
-        include: [JSONValue]? = nil
+        include: [JSONValue]? = nil,
+        projection: [String: Int]? = nil
     ) -> Db3BatchOperation {
-        .read(.query(model: model, filter: filter, sort: sort, limit: limit, cursor: cursor, include: include))
+        .read(.query(model: model, filter: filter, sort: sort, limit: limit, cursor: cursor, include: include, projection: projection))
     }
 
     /// How many of `model`'s records match `filter`, counted against the writes before it.

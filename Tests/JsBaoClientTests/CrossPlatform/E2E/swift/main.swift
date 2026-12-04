@@ -197,8 +197,8 @@ func recordToValuesForSchema(
             if let s = raw as? String { out[fname] = .date(s) }
         case .stringset:
             if let arr = raw as? [String] { out[fname] = .stringset(Set(arr)) }
-        case .json, .vector:
-            break  // unused in fixtures
+        default:
+            break  // json, vector and geo are unused in fixtures
         }
     }
     return out
@@ -265,8 +265,8 @@ func primitiveRecordToJson(
             if let v = rec[fname]?.asDateString { out[fname] = v }
         case .stringset:
             if let v = rec[fname]?.asStringSet { out[fname] = Array(v).sorted() }
-        case .json, .vector:
-            break  // unused in fixtures
+        default:
+            break  // json, vector and geo are unused in fixtures
         }
     }
     return out

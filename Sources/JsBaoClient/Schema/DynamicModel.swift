@@ -1300,6 +1300,7 @@ public final class DynamicModel: @unchecked Sendable {
         case .stringset:        return nil
         case let .json(d):      return .string(String(data: d, encoding: .utf8) ?? "")
         case let .vector(v):    return .array(v.map { .number(Double($0)) })
+        case let .other(_, json): return json
         }
     }
 
@@ -1928,6 +1929,7 @@ public final class DynamicModel: @unchecked Sendable {
     /// `VectorFieldFormatError`.
     private func refuseVectorFieldsOffDb3() throws {
         guard local == nil else { return }
+        try refuseGeoFieldsOffDb3()
         let vectors = schema.fields.filter { $0.value.type == .vector }.keys.sorted()
         guard !vectors.isEmpty else { return }
         throw JsBaoError(
@@ -1935,6 +1937,20 @@ public final class DynamicModel: @unchecked Sendable {
             message: "[\(schema.name)] Cannot save to document '\(docId)': the model declares the vector field "
                 + "\(vectors.joined(separator: ", ")), and a vector field belongs to a db3. Save it to a db3 instead.",
             details: ["fields": .array(vectors.map { .string($0) })]
+        )
+    }
+
+    /// Refuse a save of a model declaring a geo field to a document that is
+    /// not a db3, before anything is written: a geo field belongs to a db3.
+    /// js-bao's `GeoFieldFormatError`.
+    private func refuseGeoFieldsOffDb3() throws {
+        let geo = schema.fields.filter { $0.value.type == .geo }.keys.sorted()
+        guard !geo.isEmpty else { return }
+        throw JsBaoError(
+            code: .invalidArgument,
+            message: "[\(schema.name)] Cannot save to document '\(docId)': the model declares the geo field "
+                + "\(geo.joined(separator: ", ")), and a geo field belongs to a db3. Save it to a db3 instead.",
+            details: ["fields": .array(geo.map { .string($0) })]
         )
     }
 
@@ -2984,8 +3000,11 @@ internal extension PrimitiveFieldType {
         switch self {
         case .number:                     return .number
         case .boolean:                    return .boolean
-        case .json, .stringset, .vector:  return .json
         case .string, .date, .id:         return .string
+        default:
+            // `json`, `stringset`, `vector`, `geo` and any type this client
+            // does not name: a JSON column, never indexed or sorted as text.
+            return .json
         }
     }
 }

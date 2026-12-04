@@ -54,6 +54,7 @@ final class LocksRetiredHermeticTests: XCTestCase {
     }
 
     func testThereIsNoLockTimeoutCode() {
-        XCTAssertNil(JsBaoErrorCode(rawValue: "LOCK_TIMEOUT"))
+        // Any raw value is carried as itself (#6583); this client names no lock timeout code.
+        XCTAssertFalse(JsBaoErrorCode.named.contains(JsBaoErrorCode(rawValue: "LOCK_TIMEOUT")))
     }
 }

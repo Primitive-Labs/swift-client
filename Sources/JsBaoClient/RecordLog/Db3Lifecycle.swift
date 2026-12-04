@@ -1436,7 +1436,13 @@ final class Db3Lifecycle: @unchecked Sendable {
     /// subscription opens after the close. While the release runs, no db3 it
     /// releases reads resident. Returns once those closes ran, never waiting
     /// for a later open, which may itself wait for this release.
-    func releaseAll(unbind: Bool) async {
+    ///
+    /// `keepingFrom` keeps every subscription made under that identity or a
+    /// later one (`forgetStates()` answers it) whether or not another release
+    /// ran since the change: the client's rebind passes the identity at its
+    /// start, so a subscription made right after the token changed is the new
+    /// user's however the releases interleave.
+    func releaseAll(unbind: Bool, keepingFrom keptIdentity: Int? = nil) async {
         let bound = deps.boundIds()
         // Every outgoing open is retired and its close queued in the same hold
         // that moves the generation on: a reconcile queued before it does
@@ -1458,7 +1464,7 @@ final class Db3Lifecycle: @unchecked Sendable {
         }
         for db3Id in ids {
             // A subscription made since the user changed is the new user's.
-            for handle in handlesOf(db3Id) where !changed || handle.identity < now {
+            for handle in handlesOf(db3Id) where handle.identity < (keptIdentity ?? (changed ? now : Int.max)) {
                 handle.subscription.reject(db3DisposedError(
                     db3Id, .identityChanged, message: "the subscription to '\(db3Id)' ended: the signed-in user changed"
                 ))
@@ -1492,6 +1498,9 @@ final class Db3Lifecycle: @unchecked Sendable {
     private func isReleasing(_ db3Id: String) -> Bool {
         lock.withLock { releasing.values.contains { $0.contains(db3Id) } }
     }
+
+    /// The identity the latest `forgetStates()` moved to.
+    var currentIdentity: Int { lock.withLock { identity } }
 
     /// Forget every db3's last state, error and status (the user changed); a
     /// binding of the stored db3s under way is undone. Answers the new

@@ -116,6 +116,8 @@ enum ParsedFieldType: String {
     case stringset
     /// A db3 vector field (#5225), in a type file only: `[Float]` in Swift.
     case vector
+    /// A db3 geo field (#6583), in a type file only: `GeoPoint` in Swift.
+    case geo
 }
 
 /// When an `auto_stamp` field is auto-populated with a timestamp. Raw

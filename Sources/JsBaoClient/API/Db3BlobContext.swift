@@ -62,8 +62,16 @@ public final class Db3BlobContext: Sendable {
         if let error = await refusal() { throw error }
     }
 
-    private func path(_ rest: String = "") -> String {
-        "/db3/\(URLEncoding.encodeComponent(db3Id))/blobs\(rest)"
+    private func path(_ rest: String = "") throws -> String {
+        "/db3/\(try URLEncoding.pathSegment(db3Id, name: "db3Id"))/blobs\(rest)"
+    }
+
+    /// Throw `.invalidArgument` when the db3 id or one of `blobIds` is
+    /// exactly `.` or `..` (``URLEncoding/pathSegment(_:name:)``), before any
+    /// queue, cache or network step.
+    private func refuseDotSegments(_ blobIds: [String] = []) throws {
+        _ = try URLEncoding.pathSegment(db3Id, name: "db3Id")
+        for blobId in blobIds { _ = try URLEncoding.pathSegment(blobId, name: "blobId") }
     }
 
     /// Upload a blob to the db3. Online, it answers once the server has it
@@ -76,6 +84,7 @@ public final class Db3BlobContext: Sendable {
     ///   write the db3, 409 `NOT_A_DB3` for a document that is not a db3.
     /// - Stability: beta
     public func upload(data: Data, options: BlobUploadSourceOptions = BlobUploadSourceOptions()) async throws -> BlobUploadResult {
+        try refuseDotSegments()
         try await refuseIfLocalOnly()
         return try await blobManager.uploadFromSource(documentId: db3Id, source: data, options: options, family: .db3)
     }
@@ -97,6 +106,7 @@ public final class Db3BlobContext: Sendable {
     ///   - cursor: The `nextCursor` of the page before.
     /// - Stability: beta
     public func list(limit: Int? = nil, cursor: String? = nil) async throws -> DocumentBlobListResult {
+        try refuseDotSegments()
         try await refuseIfLocalOnly()
         var query = URLQuery()
         if let limit { query.append("limit", limit) }
@@ -109,8 +119,10 @@ public final class Db3BlobContext: Sendable {
     /// - Parameter blobId: The blob.
     /// - Stability: beta
     public func get(blobId: String) async throws -> BlobInfo {
+        try refuseDotSegments([blobId])
         try await refuseIfLocalOnly()
-        return try await transport.request(method: .get, path: path("/\(URLEncoding.encodeComponent(blobId))"))
+        let blob = try URLEncoding.pathSegment(blobId, name: "blobId")
+        return try await transport.request(method: .get, path: path("/\(blob)"))
     }
 
     /// A blob's download URL, built without a request. It carries no
@@ -121,9 +133,10 @@ public final class Db3BlobContext: Sendable {
     ///   - blobId: The blob.
     ///   - disposition: Serve it `inline` (display) or as an `attachment` (download).
     ///   - attachmentFilename: The download's filename (RFC 5987-encoded).
+    /// - Throws: `JsBaoError` `.invalidArgument` when the db3 id or `blobId` is exactly `.` or `..`.
     /// - Stability: beta
-    public func downloadUrl(blobId: String, disposition: BlobDisposition? = nil, attachmentFilename: String? = nil) -> String {
-        blobManager.downloadUrl(
+    public func downloadUrl(blobId: String, disposition: BlobDisposition? = nil, attachmentFilename: String? = nil) throws -> String {
+        try blobManager.downloadUrl(
             family: .db3, documentId: db3Id, blobId: blobId, disposition: disposition, attachmentFilename: attachmentFilename
         )
     }
@@ -142,7 +155,7 @@ public final class Db3BlobContext: Sendable {
     public func downloadRequest(
         blobId: String, disposition: BlobDisposition? = nil, attachmentFilename: String? = nil
     ) throws -> URLRequest {
-        guard let request = blobManager.downloadRequest(
+        guard let request = try blobManager.downloadRequest(
             family: .db3, documentId: db3Id, blobId: blobId, disposition: disposition, attachmentFilename: attachmentFilename
         ) else {
             throw JsBaoError(code: .invalidArgument, message: "Blob \(blobId) has no download URL: the client has no API URL or app id")
@@ -157,11 +170,13 @@ public final class Db3BlobContext: Sendable {
     /// - Parameter blobId: The blob.
     /// - Stability: beta
     public func delete(blobId: String) async throws -> BlobDeleteResult {
+        try refuseDotSegments([blobId])
         try await refuseIfLocalOnly()
         // The cleanup is the batch delete's, for this one id.
         let requester = blobManager.requestingUserId()
+        let blob = try URLEncoding.pathSegment(blobId, name: "blobId")
         let result: BlobDeleteResult = try await transport.request(
-            method: .delete, path: path("/\(URLEncoding.encodeComponent(blobId))")
+            method: .delete, path: path("/\(blob)")
         )
         await blobManager.cancelQueuedUploadsInDb3(db3Id: db3Id, blobIds: [blobId], requester: requester)
         return result
@@ -176,6 +191,7 @@ public final class Db3BlobContext: Sendable {
     ///   empty id, 403 for a caller who may not write the db3.
     /// - Stability: beta
     public func deleteBatch(blobIds: [String]) async throws -> Db3BlobBatchDeleteResult {
+        try refuseDotSegments(blobIds)
         try await refuseIfLocalOnly()
         // The cleanup is the requester's, even when another user signs in
         // while the request is out (CSO-6245-009).
@@ -187,6 +203,40 @@ public final class Db3BlobContext: Sendable {
         return result
     }
 
+    /// Mint a signed read URL for each of the db3's blobs named, in one
+    /// request. Each URL downloads its blob with no credential until
+    /// `expiresAt`, so it fits `AsyncImage` or a reader who holds no grant;
+    /// an id with no uploaded blob comes back in `missing`. Whoever may read
+    /// the db3 may mint.
+    ///
+    /// Nothing is kept on the device: a blob loaded through a URL is not
+    /// cached by the client, and the call is never queued (offline it throws
+    /// `.offline`). Mint again after a blob is re-uploaded: a URL opens only
+    /// the bytes it was minted for.
+    ///
+    /// ```swift
+    /// let signed = try await client.db3.blobs(db3Id).getSignedUrls(blobIds: ids)
+    /// ```
+    /// - Parameters:
+    ///   - blobIds: The blobs, 0 to 100 ids.
+    ///   - expiresInSeconds: How long every URL works, 30 to 86,400 seconds; the server's default is 300.
+    ///   - disposition: `.inline` is honoured only for non-SVG images, audio and video; anything else downloads.
+    /// - Throws: `HttpError` for a refusal: 400 `SIGNED_URL_OPTIONS_INVALID`
+    ///   (`details.field` names the field) for more than 100 ids or an expiry
+    ///   out of range, 403 for a caller who may not read the db3; `JsBaoError`
+    ///   `.db3LocalOnly` for a db3 that lives only on this device.
+    /// - Stability: beta
+    public func getSignedUrls(
+        blobIds: [String], expiresInSeconds: Int? = nil, disposition: BlobDisposition? = nil
+    ) async throws -> BlobSignedUrlsResult {
+        try refuseDotSegments()
+        try await refuseIfLocalOnly()
+        return try await transport.request(
+            method: .post, path: path("/signed-urls"),
+            body: BlobSignedUrlsBody(blobIds: blobIds, expiresInSeconds: expiresInSeconds, disposition: disposition)
+        )
+    }
+
     /// A blob's bytes: the local copy, else the server's (kept locally).
     /// - Parameters:
     ///   - blobId: The blob.
@@ -195,6 +245,7 @@ public final class Db3BlobContext: Sendable {
     /// - Throws: `JsBaoError` `.offline` with no local copy while the client is offline.
     /// - Stability: beta
     public func read(blobId: String, force: Bool = false, disposition: BlobDisposition? = nil) async throws -> Data {
+        try refuseDotSegments([blobId])
         try await refuseIfLocalOnly()
         return try await blobManager.read(family: .db3, documentId: db3Id, blobId: blobId, force: force, disposition: disposition)
     }
@@ -231,8 +282,11 @@ public final class Db3BlobContext: Sendable {
     /// - Parameters:
     ///   - blobIds: The blobs.
     ///   - concurrency: How many downloads run at once.
+    /// - Throws: `.invalidArgument` when the db3 id or a blob id is exactly
+    ///   `.` or `..`, before anything is fetched.
     /// - Stability: beta
-    public func prefetch(blobIds: [String], concurrency: Int = 2) async {
+    public func prefetch(blobIds: [String], concurrency: Int = 2) async throws {
+        try refuseDotSegments(blobIds)
         if await refusal() != nil { return }
         await blobManager.prefetch(family: .db3, documentId: db3Id, blobIds: blobIds, concurrency: concurrency)
     }

@@ -42,8 +42,8 @@ let package = Package(
         // The SQLite every connection in this package opens (#4700): the
         // release sqlite-wasm carries for the JS client, built from source, so
         // the store answers the same SQL on every OS it runs on. A product so
-        // a package that reads the client's database file (the debug
-        // inspector in PrimitiveApp) opens it with the same library: two
+        // a package that reads the client's database file (a debug
+        // inspector, say) opens it with the same library: two
         // SQLite builds on one file in one process do not see each other's
         // locks.
         .library(
@@ -131,6 +131,7 @@ let package = Package(
                 .define("SQLITE_ENABLE_MATH_FUNCTIONS"),
                 .define("SQLITE_OMIT_DEPRECATED"),
                 .define("SQLITE_ENABLE_FTS5"),
+                .define("SQLITE_ENABLE_RTREE"),
                 // `dbstat` reads each table's and index's pages, so a measurement
                 // splits a store's bytes by what holds them (a device vector
                 // index's flat and ANN tables beside the records), as js-bao's
@@ -227,6 +228,7 @@ let package = Package(
             // compilations. The session-row fixtures (#3802), the bulk-load
             // chunk fixtures (#4475) and the role-compatibility response
             // fixtures (#4727) and the vector codec and rule fixtures (#5225)
+            // and the db3 tag rule's vectors (#6371)
             // are JSON the JS and Swift suites both read by path, not bundle
             // resources; the vector codegen golden's TOML is read by path the
             // same way, and so are the shared-enum model fixture's TOMLs
@@ -244,6 +246,7 @@ let package = Package(
                 "Fixtures/BundledSQLite",
                 "Fixtures/Db3Enums",
                 "Fixtures/Db3Json",
+                "Fixtures/Db3TagRule",
                 "Fixtures/Db3Vectors",
                 "Fixtures/DocumentIngestChunks",
                 "Fixtures/RoleCompatResponses",
@@ -277,6 +280,16 @@ let package = Package(
             dependencies: ["JsBaoClient"],
             path: "Tests/JsBaoClientTests/CrossPlatform/E2E/swift",
             plugins: [.plugin(name: "JsBaoCodegenPlugin")]
+        ),
+        // The Swift participant of the three-way document E2E: the real
+        // client in a CLI speaking the document session protocol
+        // (`CrossPlatform/E2E/README.md`). Spawned by the Android client's
+        // `ThreeWayDocumentLiveTests`, beside the Kotlin mini-app and the JS
+        // client peer. No codegen plugin: it reads documents, not models.
+        .executableTarget(
+            name: "E2EDocumentMiniApp",
+            dependencies: ["JsBaoClient"],
+            path: "Tests/JsBaoClientTests/CrossPlatform/E2E/swift-documents"
         ),
         // The bundled SQLite's first use in a fresh process: `sqlite3_config`
         // before first use, then two threads open the process's first

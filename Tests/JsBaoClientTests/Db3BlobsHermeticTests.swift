@@ -87,11 +87,11 @@ final class Db3BlobsHermeticTests: XCTestCase {
     }
 
     @available(*, deprecated)
-    func testTheDownloadUrlIsTheDb3Route() {
+    func testTheDownloadUrlIsTheDb3Route() throws {
         let blobs = db3(transport())
         let twin = documents(transport())
-        XCTAssertEqual(blobs.downloadUrl(blobId: "B1"), "https://api.test/app/app1/api/db3/D1/blobs/B1/download")
-        let full = blobs.downloadUrl(blobId: "B1", disposition: .attachment, attachmentFilename: "résumé 1.pdf")
+        XCTAssertEqual(try blobs.downloadUrl(blobId: "B1"), "https://api.test/app/app1/api/db3/D1/blobs/B1/download")
+        let full = try blobs.downloadUrl(blobId: "B1", disposition: .attachment, attachmentFilename: "résumé 1.pdf")
         XCTAssertEqual(
             full,
             twin.downloadUrl(blobId: "B1", disposition: .attachment, attachmentFilename: "résumé 1.pdf")
@@ -110,7 +110,7 @@ final class Db3BlobsHermeticTests: XCTestCase {
         _ = try await blobs.list()
         let uploaded = try await blobs.upload(data: Data("x".utf8))
         XCTAssertEqual(ours.calls.map(\.path), ["/db3/D%2F1%3Fx/blobs/B%2F1", "/db3/D%2F1%3Fx/blobs", "/db3/D%2F1%3Fx/blobs/\(uploaded.blobId)"])
-        XCTAssertEqual(blobs.downloadUrl(blobId: "B/1"), "https://api.test/app/app1/api/db3/D%2F1%3Fx/blobs/B%2F1/download")
+        XCTAssertEqual(try blobs.downloadUrl(blobId: "B/1"), "https://api.test/app/app1/api/db3/D%2F1%3Fx/blobs/B%2F1/download")
     }
 
     // MARK: - E12

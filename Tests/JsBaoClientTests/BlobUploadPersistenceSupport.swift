@@ -192,8 +192,10 @@ final class OrderedBlobEvents: @unchecked Sendable {
 
 /// A provider over another one whose upload-record listing for one store
 /// waits until the test opens the gate (and, with `gatingPuts`, every
-/// upload write too), whose first `failPuts` writes throw, and whose first
-/// `failByteReads` reads of upload bytes throw.
+/// upload write too), whose first `failPuts` writes throw, whose first
+/// `failByteReads` reads of upload bytes throw, whose first `failRecordReads`
+/// reads of upload records throw, and whose first `failLists` listings of
+/// the `failingLists` store throw.
 final class GatedStorageProvider: StorageProvider, @unchecked Sendable {
     let base: StorageProvider
     private let gatedStore: String?
@@ -204,16 +206,22 @@ final class GatedStorageProvider: StorageProvider, @unchecked Sendable {
     let gatedPuts = LockedBox(0)
     let failPuts: LockedBox<Int>
     let failByteReads: LockedBox<Int>
+    let failRecordReads: LockedBox<Int>
+    private let failingListStore: String?
+    let failLists: LockedBox<Int>
 
     init(
         _ base: StorageProvider, gating store: String? = nil, gatingPuts: Bool = false, failPuts: Int = 0,
-        failByteReads: Int = 0
+        failByteReads: Int = 0, failRecordReads: Int = 0, failingLists listStore: String? = nil, failLists: Int = 0
     ) {
         self.base = base
         self.gatedStore = store
         self.gatingPuts = gatingPuts
         self.failPuts = LockedBox(failPuts)
         self.failByteReads = LockedBox(failByteReads)
+        self.failRecordReads = LockedBox(failRecordReads)
+        self.failingListStore = listStore
+        self.failLists = LockedBox(failLists)
     }
 
     private func waitForGate() async {
@@ -246,6 +254,12 @@ final class GatedStorageProvider: StorageProvider, @unchecked Sendable {
             return true
         }
         if fail { throw SQLiteStorageError.executionFailed(message: "scripted read failure") }
+        let failRecord = failRecordReads.withValue { (left: inout Int) -> Bool in
+            guard left > 0, store.hasPrefix("blobUploads:") else { return false }
+            left -= 1
+            return true
+        }
+        if failRecord { throw SQLiteStorageError.executionFailed(message: "scripted record read failure") }
         return try await base.get(store: store, key: key)
     }
     func put<T: Codable>(store: String, key: String, value: T, metadata: [String: String]?) async throws {
@@ -270,6 +284,12 @@ final class GatedStorageProvider: StorageProvider, @unchecked Sendable {
         try await base.iterate(store: store, callback: callback)
     }
     func keys(store: String) async throws -> [String] {
+        let fail = store == failingListStore && failLists.withValue { (left: inout Int) -> Bool in
+            guard left > 0 else { return false }
+            left -= 1
+            return true
+        }
+        if fail { throw SQLiteStorageError.executionFailed(message: "scripted listing failure") }
         if store == gatedStore {
             reads.withValue { $0 += 1 }
             await waitForGate()

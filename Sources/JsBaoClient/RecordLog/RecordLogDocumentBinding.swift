@@ -190,6 +190,28 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
         return RecordLogStore.isResident(fresh, createdLocally: createdLocally)
     }
 
+    // MARK: - Geo fields (#6583)
+
+    /// Whether `model`'s stored field `field` is a geo field this device
+    /// knows: one the db3's type declares `geo` (the kinds the room sent with
+    /// its open), or, where the type does not name the field, one the
+    /// registered model declares `.geo`. Only such a field takes a point;
+    /// anywhere else a point is an object, refused as one. js-bao's
+    /// `geoFieldResolver`.
+    func isGeoField(model: String, field: String) -> Bool {
+        let type = declaredType
+        if let kind = type?.models[model]?[field] { return kind == PrimitiveFieldType.geo.rawValue }
+        guard let schema = state.withLock({ schemas[model] }) else { return false }
+        let renamed = !schema.fieldNames.isEmpty && type.map { schema.fieldNameTypes.contains($0.name) } == true
+        let name = renamed ? PrimitiveFieldNames.current(field, in: schema.fieldNames) : field
+        return schema.fields[name]?.type == .geo
+    }
+
+    /// ``isGeoField(model:field:)`` as an entry check takes it.
+    var geoFields: RecordLogGeoFields {
+        RecordLogGeoFields { [weak self] model, field in self?.isGeoField(model: model, field: field) ?? false }
+    }
+
     // MARK: - Vector fields (#5225)
 
     /// Each vector field of `model` this device knows, with the encoding its
@@ -1163,7 +1185,7 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
             let mutations = finished.order.flatMap { finished.writes[$0]?.held.mutations ?? [] }
             let upsertOn = finished.order.first.flatMap { finished.writes[$0]?.upsertOn }
             do {
-                try assertRecordLogEntry(documentId: documentId, mutations: mutations, upsertOn: upsertOn) { [weak self] event in
+                try assertRecordLogEntry(documentId: documentId, mutations: mutations, upsertOn: upsertOn, geoFields: geoFields) { [weak self] event in
                     self?.reportRefused(event)
                 }
                 // A typed db3's declarations, as the room judges the entry (#5020); a

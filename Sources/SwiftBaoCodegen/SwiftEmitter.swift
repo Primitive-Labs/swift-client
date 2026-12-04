@@ -627,11 +627,11 @@ struct SwiftEmitter {
     // MARK: - Field tokens
 
     /// Emit `Fields`, one typed token per field (`id` first, then the rest
-    /// in declaration order; a vector field has none), and `static let
+    /// in declaration order), and `static let
     /// fields`, which conform the model to `TypedQueryModel`. The token's
     /// type fixes the operators its field takes and their operand: a
     /// shared-enum field takes the enum as well as a `String`, and a JSON
-    /// field `exists` only. Each token names the field by its key, which a
+    /// or vector field `exists` only. Each token names the field by its key, which a
     /// renamed field's reads translate to the stored name.
     ///
     /// A token is declared with its type and built with `.init`: inside the
@@ -689,8 +689,7 @@ struct SwiftEmitter {
         return name
     }
 
-    /// The token type for a field, `nil` for a vector field, which a filter
-    /// cannot name.
+    /// The token type for a field.
     private func tokenType(_ fname: String, _ f: ParsedField, model: String) -> String? {
         if jsonDef(fname, f) != nil { return "\(model)._JSONFieldToken" }
         if let shared = sharedEnumName(fname, f) { return "\(model)._EnumFieldToken<\(shared)>" }
@@ -701,7 +700,8 @@ struct SwiftEmitter {
         case .date:      return "\(model)._DateFieldToken"
         case .id:        return "\(model)._IdFieldToken"
         case .stringset: return "\(model)._StringSetFieldToken"
-        case .vector:    return nil
+        case .vector:    return "\(model)._VectorFieldToken"
+        case .geo:       return "\(model)._GeoFieldToken"
         }
     }
 
@@ -1244,6 +1244,7 @@ struct SwiftEmitter {
         case .id:        return ".id"
         case .stringset: return ".stringset"
         case .vector:    return ".vector"
+        case .geo:       return ".geo"
         }
     }
 
@@ -1444,6 +1445,7 @@ struct SwiftEmitter {
         case .boolean:             base = "Bool"
         case .stringset:           base = "Set<String>"
         case .vector:              base = "[Float]"
+        case .geo:                 base = "GeoPoint"
         }
         // A field with a literal default reads it whenever the record lacks
         // a value of the field's kind, so every read has one (#6304).
@@ -1680,6 +1682,7 @@ struct SwiftEmitter {
         case .date:      return "asDateString"
         case .stringset: return "asStringSet"
         case .vector:    return "asVector"
+        case .geo:       return "geoPoint"
         }
     }
 
@@ -1773,6 +1776,7 @@ struct SwiftEmitter {
         case .boolean:             return "rowBoolValue"
         case .stringset:           return "stringArrayValue"  // unused; see rowReadExpression
         case .vector:              return "floatArrayValue"
+        case .geo:                 return "geoPoint"
         }
     }
 
@@ -1845,6 +1849,7 @@ struct SwiftEmitter {
         case .date:      return ".date(\(propRef))"
         case .stringset: return ".stringset(\(propRef))"
         case .vector:    return ".vector(\(propRef))"
+        case .geo:       return ".geoPoint(\(propRef))"
         }
     }
 

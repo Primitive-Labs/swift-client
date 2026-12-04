@@ -45,6 +45,11 @@ enum AgentSessionProjection {
             "createdAt": value(s.createdAt),
             "modifiedAt": value(s.modifiedAt),
             "deletingAt": value(s.deletingAt),
+            "createTotalMs": value(s.createTotalMs),
+            "createResolveMs": value(s.createResolveMs),
+            "createDb3Ms": value(s.createDb3Ms),
+            "createBindMs": value(s.createBindMs),
+            "createRowsMs": value(s.createRowsMs),
         ]
     }
 
@@ -181,6 +186,9 @@ enum AgentSessionProjection {
             "errorCode": value(s.errorCode),
             "errorMessage": value(s.errorMessage),
             "resolvedByUserId": value(s.resolvedByUserId),
+            "dispatchMs": value(s.dispatchMs),
+            "authorizeMs": value(s.authorizeMs),
+            "handlerMs": value(s.handlerMs),
         ]
     }
 

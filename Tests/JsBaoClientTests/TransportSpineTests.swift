@@ -749,12 +749,11 @@ final class TransportSpineTests: XCTestCase {
 
     // MARK: - App-layer callers of the deprecated hatches (#2133)
 
-    /// The in-repo Swift app layer, relative to the repository root. These are
-    /// sibling packages of `swift-client` in the monorepo — they consume
+    /// The in-repo Swift app layer, relative to the repository root: the iOS
+    /// template, a sibling of `swift-client` in the monorepo. It consumes
     /// `JsBaoClient` as a local SPM dependency, so a deprecated call here is a
     /// caller we own and can fix, not a third-party app we can only warn.
     private static let appLayerSourceRoots = [
-        "packages/swift-primitive-app/Sources",
         "templates/primitive-swift-template/Sources",
     ]
 
@@ -775,11 +774,11 @@ final class TransportSpineTests: XCTestCase {
     /// zero-callers guard to the packages we ship alongside it, so the app
     /// layer can't quietly grow the surface back before then.
     ///
-    /// Skipped rather than failed when the sibling packages are absent:
+    /// Skipped rather than failed when the sibling trees are absent:
     /// `swift-client` is mirrored to its own SPM repository *with* its tests
     /// (`scripts/publish-swift-packages.sh` excludes only `.git` / build
     /// artifacts / `yswift-fork`), and in that standalone checkout there is no
-    /// `packages/` directory to scan.
+    /// `templates/` directory to scan.
     func testAppLayerPackagesDoNotCallTheDeprecatedHatches() throws {
         let repoRoot = packageDirectory.deletingLastPathComponent()
         let roots = Self.appLayerSourceRoots

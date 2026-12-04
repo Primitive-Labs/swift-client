@@ -83,7 +83,7 @@ final class Db3IndexPlacementHermeticTests: XCTestCase {
             """)
         XCTAssertEqual(member.kind, .members)
         XCTAssertEqual(member.on, .server)
-        XCTAssertEqual(Db3IndexKind.allCases.map(\.rawValue), ["scalar", "members", "text", "vector"])
+        XCTAssertEqual(Db3IndexKind.allCases.map(\.rawValue), ["scalar", "members", "text", "vector", "geo"]) // geo since #6583
         XCTAssertEqual(Db3IndexPlacement.allCases.map(\.rawValue), ["server", "device", "both"])
         XCTAssertEqual(JsBaoErrorCode(rawValue: "DB3_INDEX_PLACEMENT_UNSUPPORTED"), .db3IndexPlacementUnsupported)
     }

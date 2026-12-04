@@ -623,7 +623,7 @@ extension JsBaoClient {
                 self.db3IndexReadForTest?(documentId)
                 if let hold = self.db3IndexReadHoldForTest { await hold(documentId) }
                 let answer = try await self.requestJSON(
-                    method: .get, path: "/db3/\(URLEncoding.encodeComponent(documentId))/indexes",
+                    method: .get, path: "/db3/\(URLEncoding.pathSegment(documentId, name: "db3Id"))/indexes",
                     options: RequestOptions(timeout: Self.db3IndexListTimeout)
                 )
                 return (answer?["indexes"]?.arrayValue ?? []).compactMap(RecordLogIndexEntry.init(json:))

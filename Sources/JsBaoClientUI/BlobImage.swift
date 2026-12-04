@@ -30,13 +30,13 @@ public enum BlobImagePhase {
     }
 }
 
-/// A database (db3) blob shown as an image, as `AsyncImage` shows a URL.
+/// A db3 or bucket blob shown as an image, as `AsyncImage` shows a URL.
 ///
 /// It loads through `blobs.read(blobId:)`, so the request carries the
 /// signed-in user's auth, a local copy is shown without a request, and while
 /// the client is offline with no local copy the load fails with
-/// `JsBaoError` `.offline`. The load restarts when the client, the db3 or the
-/// blob changes.
+/// `JsBaoError` `.offline`. The load restarts when the client, the db3 or
+/// bucket, or the blob changes.
 ///
 /// ```swift
 /// BlobImage(client.db3.blobs(db3Id), blobId: blobId) { image in
@@ -44,9 +44,10 @@ public enum BlobImagePhase {
 /// } placeholder: {
 ///     ProgressView()
 /// }
+/// BlobImage(client.blobBuckets.blobs("avatars"), blobId: avatarId)
 /// ```
 public struct BlobImage<Content: View>: View {
-    private let blobs: Db3BlobContext
+    private let source: BlobImageSource
     private let blobId: String
     private let content: (BlobImagePhase) -> Content
     /// The plain form shows a placeholder of its own until the image loads.
@@ -58,7 +59,7 @@ public struct BlobImage<Content: View>: View {
     ///   - blobs: The db3's blobs, `client.db3.blobs(db3Id)`.
     ///   - blobId: The blob.
     public init(_ blobs: Db3BlobContext, blobId: String) where Content == Image {
-        self.blobs = blobs
+        self.source = .db3(blobs)
         self.blobId = blobId
         self.content = { phase in phase.image ?? Image(systemName: "photo") }
         self.showsPlaceholder = true
@@ -76,7 +77,7 @@ public struct BlobImage<Content: View>: View {
         @ViewBuilder content: @escaping (Image) -> I,
         @ViewBuilder placeholder: @escaping () -> P
     ) where Content == _ConditionalContent<I, P> {
-        self.blobs = blobs
+        self.source = .db3(blobs)
         self.blobId = blobId
         self.content = { phase in
             Self.conditional(phase.image, content: content, placeholder: placeholder)
@@ -94,7 +95,54 @@ public struct BlobImage<Content: View>: View {
         blobId: String,
         @ViewBuilder content: @escaping (BlobImagePhase) -> Content
     ) {
-        self.blobs = blobs
+        self.source = .db3(blobs)
+        self.blobId = blobId
+        self.content = content
+        self.showsPlaceholder = false
+    }
+
+    /// A bucket's image, or a plain placeholder while it loads or when it fails.
+    /// - Parameters:
+    ///   - blobs: The bucket's blobs, `client.blobBuckets.blobs(bucket)`.
+    ///   - blobId: The blob.
+    public init(_ blobs: BucketBlobContext, blobId: String) where Content == Image {
+        self.source = .bucket(blobs)
+        self.blobId = blobId
+        self.content = { phase in phase.image ?? Image(systemName: "photo") }
+        self.showsPlaceholder = true
+    }
+
+    /// A bucket's image through `content`, and `placeholder` while it loads or when it fails.
+    /// - Parameters:
+    ///   - blobs: The bucket's blobs, `client.blobBuckets.blobs(bucket)`.
+    ///   - blobId: The blob.
+    ///   - content: The view for the loaded image.
+    ///   - placeholder: The view until then, and on failure.
+    public init<I: View, P: View>(
+        _ blobs: BucketBlobContext,
+        blobId: String,
+        @ViewBuilder content: @escaping (Image) -> I,
+        @ViewBuilder placeholder: @escaping () -> P
+    ) where Content == _ConditionalContent<I, P> {
+        self.source = .bucket(blobs)
+        self.blobId = blobId
+        self.content = { phase in
+            Self.conditional(phase.image, content: content, placeholder: placeholder)
+        }
+        self.showsPlaceholder = false
+    }
+
+    /// A view for each phase of a bucket blob's load.
+    /// - Parameters:
+    ///   - blobs: The bucket's blobs, `client.blobBuckets.blobs(bucket)`.
+    ///   - blobId: The blob.
+    ///   - content: The view for a phase.
+    public init(
+        _ blobs: BucketBlobContext,
+        blobId: String,
+        @ViewBuilder content: @escaping (BlobImagePhase) -> Content
+    ) {
+        self.source = .bucket(blobs)
         self.blobId = blobId
         self.content = content
         self.showsPlaceholder = false
@@ -109,8 +157,8 @@ public struct BlobImage<Content: View>: View {
                 content(loader.phase)
             }
         }
-        .task(id: BlobImageLoadKey(blobs, blobId: blobId)) { [loader, blobs, blobId] in
-            await loader.load(blobs, blobId: blobId)
+        .task(id: BlobImageLoadKey(source, blobId: blobId)) { [loader, source, blobId] in
+            await loader.load(source, blobId: blobId)
         }
     }
 
@@ -126,16 +174,48 @@ public struct BlobImage<Content: View>: View {
     }
 }
 
-/// What a `BlobImage` load is of: the client behind the context, the db3 and
-/// the blob. A change of any of them restarts the load.
+/// Where a `BlobImage` reads from: a db3's blobs or a bucket's.
+enum BlobImageSource: Sendable {
+    case db3(Db3BlobContext)
+    case bucket(BucketBlobContext)
+
+    func read(blobId: String) async throws -> Data {
+        switch self {
+        case .db3(let blobs): return try await blobs.read(blobId: blobId)
+        case .bucket(let blobs): return try await blobs.read(blobId: blobId)
+        }
+    }
+}
+
+/// What a `BlobImage` load is of: the client behind the context, the kind
+/// and id of the container (a db3 or a bucket), and the blob. A change of
+/// any of them restarts the load.
 struct BlobImageLoadKey: Hashable, Sendable {
+    enum Kind: Hashable, Sendable {
+        case db3
+        case bucket
+    }
+
     let client: ObjectIdentifier
-    let db3Id: String
+    let kind: Kind
+    let containerId: String
     let blobId: String
 
     init(_ blobs: Db3BlobContext, blobId: String) {
-        client = blobs.backingClientIdentity
-        db3Id = blobs.db3Id
+        self.init(.db3(blobs), blobId: blobId)
+    }
+
+    init(_ blobs: BucketBlobContext, blobId: String) {
+        self.init(.bucket(blobs), blobId: blobId)
+    }
+
+    init(_ source: BlobImageSource, blobId: String) {
+        switch source {
+        case .db3(let blobs):
+            (client, kind, containerId) = (blobs.backingClientIdentity, .db3, blobs.db3Id)
+        case .bucket(let blobs):
+            (client, kind, containerId) = (blobs.backingClientIdentity, .bucket, blobs.bucket)
+        }
         self.blobId = blobId
     }
 }
@@ -147,18 +227,28 @@ final class BlobImageLoader: ObservableObject {
     /// The load the phase belongs to.
     private(set) var loadedKey: BlobImageLoadKey?
 
+    /// Read a db3's blob and publish the result.
+    func load(_ blobs: Db3BlobContext, blobId: String) async {
+        await load(.db3(blobs), blobId: blobId)
+    }
+
+    /// Read a bucket's blob and publish the result.
+    func load(_ blobs: BucketBlobContext, blobId: String) async {
+        await load(.bucket(blobs), blobId: blobId)
+    }
+
     /// Read the blob and publish the result. A load of a new key shows
     /// `.empty` until it ends; a cancelled load publishes nothing.
-    func load(_ blobs: Db3BlobContext, blobId: String) async {
+    func load(_ source: BlobImageSource, blobId: String) async {
         guard !Task.isCancelled else { return }
-        let key = BlobImageLoadKey(blobs, blobId: blobId)
+        let key = BlobImageLoadKey(source, blobId: blobId)
         if key != loadedKey {
             loadedKey = key
             phase = .empty
         }
         let result: BlobImagePhase
         do {
-            let data = try await blobs.read(blobId: blobId)
+            let data = try await source.read(blobId: blobId)
             if let image = Self.image(from: data) {
                 result = .success(image)
             } else {

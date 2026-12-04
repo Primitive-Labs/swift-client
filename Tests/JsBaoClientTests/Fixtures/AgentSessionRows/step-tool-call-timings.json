@@ -1,0 +1,27 @@
+{
+  "model": "Step",
+  "row": {
+    "id": "01K6STEP00000000000000000000",
+    "turnId": "turn_1",
+    "seq": 3,
+    "kind": "tool_call",
+    "status": "completed",
+    "startedAt": "2026-11-18T12:00:00.000Z",
+    "endedAt": "2026-11-18T12:00:00.400Z",
+    "durationMs": 400,
+    "callId": "call_01K6CALL0000000000000000000",
+    "toolName": "record_expense",
+    "functionName": "record-expense",
+    "dispatchMs": 90,
+    "authorizeMs": 30,
+    "handlerMs": 250
+  },
+  "expect": {
+    "kind": "tool_call",
+    "status": "completed",
+    "durationMs": 400,
+    "dispatchMs": 90,
+    "authorizeMs": 30,
+    "handlerMs": 250
+  }
+}

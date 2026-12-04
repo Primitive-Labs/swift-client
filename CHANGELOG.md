@@ -20,6 +20,354 @@ true: the mirror has no tags. Corrected in #2367.)
 
 ## Unreleased
 
+### Fixed: no analytics event goes out under the next user to sign in
+
+`logout()` now sends the signed-out user's pending analytics events while the
+socket is still up, waiting up to 2 seconds, and then empties the queue. Events
+it cannot send are stored for that user and go out at their next sign-in;
+`logout(wipeLocal: true)` deletes them instead. Remove any flush you run before
+`logout()`: it is no longer needed. When another user's token replaces the
+signed-in user's, or the token is cleared and someone else signs in, the
+previous user's buffered events are dropped and never sent or stored under the
+new user.
+
+Unsent events are now stored per user. Events an earlier build stored in the
+single shared row are not restored: they name no user the client can trust.
+
+`logout()` also no longer logs "close sweep did not drain" for db3s it is
+about to release; the warning names only documents that stay open after the
+logout.
+### Breaking: one `failure` object on an invoke result and a run result
+
+An invoked function and a settled run now report how they ended through the
+same value, `failure: FunctionFailure?` (`kind`, `code`, `message`), which the
+server answers. `kind` is `"failed"`, `"timeout"`, `"terminated"` or
+`"denied"`; `code` is a platform code or the code your handler passed to
+`fail(code)`; a completed call has no failure. This is an accepted breaking
+change: the old fields are removed with nothing kept beside them.
+
+```swift
+func describe(_ outcome: some FunctionOutcome) -> String {
+    if outcome.failure?.kind == "timeout" { return "timed out" }
+    if let failure = outcome.failure { return "\(failure.code ?? ""): \(failure.message ?? "")" }
+    return outcome.status
+}
+```
+
+- `FunctionInvokeResult`, `FunctionResult<Output>`, `FunctionRunStatus` and
+  `FunctionRunResult<Output>` gain `failure`, lose `error` / `errorCode`, and
+  conform to the new `FunctionOutcome` protocol.
+- All four decode a JSON `null` output and an absent one as `nil`, so an empty
+  completion reads `status == "completed"` with `output == nil`
+  (`FunctionInvokeResult.output` was `.null`).
+- `FunctionRunInfo` gains `failure` (present on a listed run) and loses
+  `errorMessage` / `errorCode`; `FunctionStartResult` loses `error` and gains
+  `failure`. `FunctionRunError` is removed.
+- A handler's `fail("ORDER_LOCKED", "x")` now reads code `ORDER_LOCKED` and
+  message `x` on a run too. A `fail` value that contains `:`, is over 128
+  bytes, or is a platform code reads `FUNCTION_THREW` with
+  `<value>: <message>` on both paths.
+- A failed call whose function answered no code now reads code
+  `FUNCTION_THREW` through invoke (it read no code).
+- A plain throw whose message leads with `FUNCTION_TIMEOUT:` or an `ENGINE_*`
+  code now reads `kind: "failed"`, code `FUNCTION_THREW` on a run, as it
+  already did through invoke.
+- A failed, timed-out or denied log record whose text was withheld reads
+  a `failure` with only `kind` (its `errorCode` and `errorMessage` were both `null`).
+
+| Old | New |
+| --- | --- |
+| invoke `result.error` / `result.errorCode` | `result.failure?.message` / `result.failure?.code` |
+| run `status.error?.message` / `.code` | `status.failure?.message` / `.code` |
+| run `status.error?.name`, `.details` | removed |
+| `run.errorMessage` / `run.errorCode` on a status read's run block | `status.failure?.message` / `status.failure?.code` |
+| `run.errorMessage` / `run.errorCode` on a listing | `run.failure?.message` / `run.failure?.code` |
+| `FunctionInvokeResult.output == .null` for an empty completion | `output == nil` |
+| `status == "timeout"` (invoke) or code `FUNCTION_TIMEOUT` (run) | `failure?.kind == "timeout"` on both |
+
+Update the server before taking this client: against an older server
+`failure` reads `nil`.
+
+### Added: signed read URLs from the bucket and db3 blob contexts (beta)
+
+`client.blobBuckets.blobs(_:).getSignedUrls(blobIds:expiresInSeconds:disposition:)`
+and `client.db3.blobs(_:).getSignedUrls(blobIds:expiresInSeconds:disposition:)`
+mint, in one request, a URL for each of up to 100 blobs that downloads it with
+no token until it expires. They answer `BlobSignedUrlsResult` (`items:
+[BlobSignedUrl]`, `missing`, `expiresAt`, `expiresInSeconds`), with `items` in
+the order asked and the ids with no blob in `missing`; `expiresInSeconds` is
+sent only when given (30 to 86,400; 300 by default), and so is `disposition`.
+The server checks every value, and a refusal throws `HttpError` with its
+status and `serverCode` (`SIGNED_URL_OPTIONS_INVALID`, `403`, `404`). The
+device guards stay: a bucket or db3 id of exactly `.` or `..` throws
+`.invalidArgument`, and a db3 that lives only on this device throws
+`.db3LocalOnly`, before any request. Offline the call throws `.offline` and
+queues nothing, and the client keeps neither the URLs nor a blob loaded
+through one.
+
+### Changed: collection and group responses decode without the deprecated compatibility fields
+
+The client now decodes a collection or group response that omits a deprecated
+compatibility field, or sends `null` for it, instead of throwing. Calls such as
+`client.collections.list()`, `listMembers(collectionId:)`,
+`addMember(collectionId:params:)` and `client.groups.get(groupId:)` keep
+working when the server stops sending these fields. Every field keeps its name
+and type, so an app compiles unchanged, and a field the server sends reads as
+sent. An absent field reads:
+
+- `collectionType`: `"default"`.
+- `groupType` and `addedBy`: `""`.
+- A collection `permission`: the level for the row's `role` (`.reader` for
+  viewer and contributor, `.readWrite` for editor, manager and owner; `.reader`
+  with no role). `CollectionInfo.permission` stays `nil` on a row with no
+  `role`.
+
+Read `role` in place of these fields: they go away with the compatibility
+layer.
+
+### Added: the collections a db3 is in, `client.db3.listCollections(_:options:)` (beta)
+
+`client.db3.listCollections(db3Id, options: PaginationOptions(limit:cursor:))`
+answers one page of the collections a db3 belongs to as a
+`PaginatedResult<Db3CollectionInfo>` (`collectionId`, `name`, `addedAt`,
+`addedBy`). An app owner or admin sees every collection; any other member sees
+the ones they are a direct member of. A member's page can be short or empty
+while `hasMore` is true, so follow `nextCursor` until `hasMore` is false. It
+waits for a pending create of the db3 first, as the other `client.db3` server
+calls do. Use it in place of the deprecated
+`client.collections.listCollectionsForDocument(documentId:options:)` for a db3.
+### Added: geo indexes
+
+`client.db3.indexes.register(db3Id, Db3IndexRegistration(model: "Place", field: "location", kind: .geo))`
+registers an index on a geo field, `idx_geo_<model>_<field>`, placed `.both`
+when `on` is `nil`. `Db3Index` gains `skipped: Int?`: on a geo index the
+server keeps (`.server` or `.both`), the records whose field holds no point,
+an empty field included; `nil` on a geo index placed `.device` and on every
+other kind. A geo index covers one field the model declares `geo` and takes no
+`unique` or `name` (`DB3_INDEX_INVALID`); placed on the server over more
+records than it builds one over in a request, it is refused
+`DB3_INDEX_TOO_LARGE`. This client builds nothing for a geo index on the
+device yet: `indexes.skipped(_:)` lists it with the reason
+`this client builds no index of kind geo`.
+
+### Breaking: kinds, field types, error codes and value types become extensible, and geo fields
+
+This is a one-time source change. From this release on, a new index kind, field
+type, error code or value type is additive in Swift: code that compiles now
+keeps compiling when the next one arrives.
+
+Four enums are now `RawRepresentable` structs with a static constant for every
+former case, under the same name and with the same raw value:
+`Db3IndexKind`, `PrimitiveFieldType`, `JsBaoErrorCode` and
+`TomlSchemaLoaderError`. A raw value this client does not name is kept as
+itself: an index listing holding a kind this client does not know decodes, a
+device builds nothing for such an index and lists it in
+`client.db3.indexes.skipped(_:)`, and a room refusal with a code this client
+does not name reaches your app with that code.
+
+`PrimitiveValue` and `DocumentRecordValue` gain one case,
+`.other(type: String, json: JSONValue)`: the value of a field type the other
+cases do not name, as its type name and its JSON. A field of a type this
+client does not know reads as `.other` holding the stored JSON. `JSONValue` is
+now `Hashable`.
+
+What to change in your code:
+
+- A `switch` over one of these six types needs a `default`:
+
+  ```swift
+  switch error.code {
+  case .db3GeoInvalid: showLocationHint()
+  case .offline: retryLater()
+  default: report(error.code.rawValue)
+  }
+  ```
+
+- `init(rawValue:)` of the four structs no longer returns an optional, so
+  `if let code = JsBaoErrorCode(rawValue: text)` no longer compiles: write
+  `let code = JsBaoErrorCode(rawValue: text)` and compare it with the constants.
+- `TomlSchemaLoaderError` has no payload cases. Its raw value is the former
+  case's name and its payload is in `details`, keyed by the former labels
+  (`error.details["typeName"]`), with a file read failure's cause in
+  `underlying`. Replace `if case .unknownFieldType(let model, _, _) = error`
+  with `if error == .unknownFieldType { error.details["model"] }`. Its
+  `description` is the sentence it printed before.
+
+Comparing with `==`, matching a constant with `case` or `if case`, and reading
+`rawValue` and `allCases` compile unchanged. `allCases` lists the constants
+this client knows. A value prints as its raw value, so `"\(error.code)"` is
+now `DOCUMENT_ENTRY_INVALID` where it was `documentEntryInvalid`.
+
+Geo fields: a db3 type file declares `type = "geo"`; the field holds `null` or
+one point, `{ lat, lng }` in degrees. Write and read it as `GeoPoint`:
+`DocumentRecordValue.geoPoint(_:)` and `PrimitiveValue.geoPoint(_:)` build the
+value, and `geoPoint` on a value or a row's `JSONValue` reads it.
+`swift-bao-codegen` declares a geo field as `GeoPoint` with a
+`_GeoFieldToken` that takes `exists`. A value that is not a point, an
+increment and a string-set change of the field are refused before anything is
+sent with `.db3GeoInvalid`; also new are `.queryGeoBudgetExceeded` and
+`.geoFieldDb3Only`, and `Db3IndexKind.geo` and `PrimitiveFieldType.geo`.
+`TomlSchemaLoader` refuses a geo field outside a db3 type file
+(`.geoFieldOutsideDb3Type`), an option a point does not take
+(`.invalidGeoField`) and a unique constraint naming one
+(`.geoInUniqueConstraint`). If a file also imports Firebase, which declares
+its own `GeoPoint`, write `JsBaoClient.GeoPoint`.
+
+The bundled SQLite (`JsBaoSQLite`) is built with `SQLITE_ENABLE_RTREE`; the
+SQLite release and every other option are unchanged.
+
+Adopt geo fields in an app only once every client it ships runs this release:
+the Swift client on the mirror branch at or after this entry, and
+js-bao-wss-client 3.5.0 or later. An earlier Swift client fails to decode an
+index listing that holds a geo index and refuses a point as an object.
+
+### Added: `client.collections.listDb3(collectionId:options:)`
+
+Lists a collection's db3s a page at a time, as
+`GET /collections/{collectionId}/db3` answers them: live db3s only, each a
+`CollectionDb3Info` (the db3's row, decoded as `Db3Info` decodes it, plus the
+caller's `permission`, `collectionId`, `addedAt` and `addedBy`). Page with
+`PaginationOptions(limit:cursor:)` and follow `nextCursor` until `hasMore` is
+false. A caller who may not see the collection gets `HttpError` 404. Mirrors
+the JS client's `client.collections.listDb3`. `Db3Info` is unchanged.
+
+### Added: a bucket's blobs as an object, `client.blobBuckets.blobs(_:)` (beta)
+
+`client.blobBuckets.blobs(bucketIdOrKey)` returns a `BucketBlobContext` with
+the methods of `client.db3.blobs(_:)`: `upload(data:options:)` and
+`uploadFile` (`BucketBlobUploadOptions`: `filename`, `contentType`, `tags`,
+`blobId`, `retainLocal`), `list(limit:cursor:)`, `get(blobId:)`, the three
+`read` forms, `prefetch(blobIds:)`, `delete(blobId:)`, `deleteBatch(blobIds:)`,
+`downloadUrl(blobId:disposition:)`, `downloadRequest(blobId:disposition:)` and
+the upload queue (`uploadsAsync`, `pauseUploadAsync`, `resumeUploadAsync`,
+`pauseAllAsync`, `resumeAllAsync`). Uploads join the client's queue: offline or
+unreachable, an upload is stored, queued and answered with
+`bytesTransferred == 0`, and the queue survives a restart. A `blobId` the
+caller names is checked as a ULID on the device, waits for this user's stored
+uploads to be restored (`.unavailable` when they cannot be read), and is
+refused with `.invalidArgument` when it is already held here for another
+target, other bytes or another user. As for db3 paths, a bucket or blob id
+of exactly `.` or `..` throws `.invalidArgument` before any request
+(`downloadUrl` answers an empty string for one): URL parsing would turn
+`blob-buckets/<bucket>/blobs/..` into the route that deletes the bucket. The
+flat calls on `client.blobBuckets` are unchanged.
+
+### Added: `BlobImage` shows a bucket blob
+
+`BlobImage(client.blobBuckets.blobs(bucket), blobId:)`, in the same three
+forms as for a db3's blobs.
+
+### Changed: db3 blob copies follow the cache rules
+
+A db3 or bucket blob's local copy is now served only to the user it was kept
+under (a second user in the same process downloads it again). A copy
+confirmed less than 30 minutes ago is served with no request; an older one is
+checked by the read that finds it while online: `304` keeps it, `403` or
+`404` removes every copy of the blob and the read throws, `200` replaces it,
+and a check that cannot decide (network error, `401`, `429`, `5xx`) serves the
+copy as it is. While no session token is held an older copy is also served
+as it is, with no request, because a bucket answers a request with no token
+`403`. A blob over 10 MB is returned and not kept, and `prefetch` skips it. A
+db3's copies are removed when the db3 is gone or evicted.
+
+### Changed: a db3 blob upload answered 409 is not retried
+
+A db3 blob upload answered `409` (other bytes are already stored under the
+id) is now terminal, as a bucket upload's is: the first attempt throws the
+`HttpError` and queues nothing, and a queued attempt is dropped with one
+`blobs:upload-failed` event, `willRetry: false`. It used to be retried for
+ever. Upload the bytes under a new id. Document blob uploads are unchanged.
+
+### Changed: a db3 or bucket blob read belongs to the user who called it
+
+A db3 or bucket `read` or `prefetch` belongs to the user signed in when it is
+called. Once another user is signed in, `read` sends nothing and throws
+`JsBaoError` `.blobReadIdentityChanged` (`BLOB_READ_IDENTITY_CHANGED`, the JS
+client's code), and `prefetch` requests none of its remaining blobs. A
+download already sent returns its bytes to its caller and keeps no copy. Before,
+the read was sent with the new user's token. Read again as the new user.
+### Added: a typed token for a `vector` field
+
+A generated model's `fields` now carries a token for each `vector` field,
+which takes `exists` and nothing else, as a JSON field's does:
+
+```swift
+let withEmbedding = try NoteRecord.query(where: NoteRecord.fields.embedding.exists())
+```
+
+It builds `["embedding": ["$exists": true]]`. Nearest-neighbour search is
+still a `$near` filter, written with `ModelFilter(unchecked:)`. Regenerate your
+models with `swift-bao-codegen` to get the token; models generated before keep
+compiling.
+
+### Added: agent session timings
+
+`AgentSessionStepRecord` carries `dispatchMs`, `authorizeMs` and `handlerMs`,
+which split a `tool_call` step's `durationMs` (a task tool's step carries
+`dispatchMs` for its start), and `AgentSessionRecord` carries the create's
+`createTotalMs`, `createResolveMs`, `createDb3Ms`, `createBindMs` and
+`createRowsMs`. All are optional and `nil` on rows written before.
+### Breaking: a batch read `query` takes a `projection`
+
+`Db3BatchReadOperation.query` and `Db3BatchOperation.query` take
+`projection: [String: Int]? = nil`, the fields each record answers: `1`s
+answer only those fields plus `id` and `type`, `0`s every field but those.
+
+```swift
+let answer = try await client.db3.batchRead(db3Id, [
+    .query(model: "Task", filter: ["done": false], projection: ["title": 1, "done": 1]),
+])
+```
+
+A call that builds the op compiles unchanged. A `switch` that binds the
+associated values of `Db3BatchReadOperation.query` now binds seven, the last
+the projection: add a binding (`case let .query(model, filter, sort, limit,
+cursor, include, _)`).
+### Changed (breaking): db3 tags follow one rule, and db3 paths refuse `.` and `..` (beta)
+
+A db3 tag is 1 to 48 characters, each one of `A-Z`, `a-z`, `0-9`, `_` and
+`-`, taken exactly as given, and is not `__ROOT_TAG__`. `client.db3.create`
+(both overloads, `localOnly: true` included) and `getOrCreateWithAlias` throw
+`.invalidArgument` (`details["tag"]`) for any other tag before any request;
+the server answers a db3 add or create carrying one `400 INVALID_TAG`. Tags a
+db3 already carries still read, list and filter.
+
+Every `client.db3` call, the db3 blob context and the index-model calls throw
+`.invalidArgument` (`details["parameter"]`) when an id, name or key is exactly
+`.` or `..`, before any request, queued upload or cache change: as a path
+segment it would reach another route. `Db3BlobContext.downloadUrl(blobId:…)`
+now `throws`, and `Db3BlobContext.prefetch(blobIds:concurrency:)` is now
+`async throws`, so a call to either needs `try`.
+
+Migration: add `try` before `downloadUrl` and before `prefetch` on a db3 blob
+context; rename a tag that breaks the rule (remove it, then add the new one).
+Document tags are unchanged.
+### Fixed: every change of user rebinds the local storage
+
+A process launched with one user's session, signed out and signed in as
+another user, used to keep its storage bound to the first user, so every
+`client.db3.subscribe(...).available()` of the new user waited until a
+relaunch. The client now rebinds its user-scoped storage itself on every
+token change that switches the user, as the JS client does: an interactive
+sign-in (`otpVerify`, `magicLinkVerify`, passkey, OAuth and Apple sign-in,
+`handleSignInCallback`), `updateToken(_:cause:)` and a sign-out alike.
+
+- The interactive sign-ins return once the rebind ran, so a subscription made
+  right after one is the new user's, also when the sign-in lands while the
+  client is still starting.
+- After `updateToken` of another user, a db3 subscription made right away is
+  the new user's: it opens once the rebind ran. This holds also on a client
+  started signed out, and while that client is still starting. The
+  subscriptions made before the change end with `DB3_DISPOSED`
+  (`identity-changed`), as before.
+- A token cleared other than by `logout()` (`updateToken(nil)` whatever cause
+  it names, a rejected refresh) releases the previous user's db3s, as
+  `logout()` does.
+- Users changing in quick succession (A, then B, then C) leave the storage
+  bound to the latest user: the rebinds run in order, and an older one never
+  binds its user over a newer one's.
+- `rebindUserScopedStorage()` is no longer needed. Calling it is harmless: it
+  waits for the rebind in progress and does nothing more.
 ### Added: delete or patch the db3 records matching a filter
 
 `client.db3.deleteWhere(_:model:filter:limit:cursor:requestId:)` deletes the

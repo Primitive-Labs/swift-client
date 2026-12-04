@@ -288,14 +288,15 @@ final class DocumentFormatTwoRefusedHermeticTests: XCTestCase {
             "CLIENT_UPGRADE_REQUIRED", "FORMAT2_RELOAD_REQUIRED",
             "FORMAT2_FOLD_BROKEN", "FORMAT2_SNAPSHOT_LOAD_INCOMPLETE",
         ] {
-            XCTAssertNil(JsBaoErrorCode(rawValue: retired), retired)
+            // Any raw value is carried as itself (#6583); none of these is a code this client names.
+            XCTAssertFalse(JsBaoErrorCode.named.contains(JsBaoErrorCode(rawValue: retired)), retired)
         }
         // Kept: a record-log store raises these, and the refusal itself.
         for kept in [
             "FORMAT2_STORAGE_UNAVAILABLE", "FORMAT2_QUERY_SCOPE", "FORMAT2_MODEL_NOT_HYDRATED",
             "DOCUMENT_FORMAT_UNSUPPORTED", "DOCUMENT_FORMAT_MISMATCH",
         ] {
-            XCTAssertNotNil(JsBaoErrorCode(rawValue: kept), kept)
+            XCTAssertTrue(JsBaoErrorCode.named.contains(JsBaoErrorCode(rawValue: kept)), kept)
         }
         let options = JsBaoClientOptions(apiUrl: "http://127.0.0.1:1", wsUrl: "ws://127.0.0.1:1", appId: "a")
         let labels = Mirror(reflecting: options).children.compactMap(\.label)

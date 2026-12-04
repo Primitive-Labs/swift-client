@@ -40,7 +40,7 @@ import Foundation
 /// `String` (the same advice the JS client gives) or model that field with a
 /// typed `Codable` struct using `Int64`, which decodes straight from the
 /// wire bytes and never passes through `JSONValue`.
-public enum JSONValue: Codable, Sendable, Equatable {
+public enum JSONValue: Codable, Sendable, Hashable {
     case string(String)
     /// All JSON numbers, integral or not — see the type's "Numeric
     /// precision" note: exact only to 2^53, like JavaScript's `number`.
@@ -135,6 +135,11 @@ public enum JSONValue: Codable, Sendable, Equatable {
         }
         return numbers
     }
+
+    /// A db3 geo field's point: an `.object` of exactly `lat` and `lng`,
+    /// finite numbers within -90...90 and -180...180. `nil` for anything else,
+    /// so a stored value that is not a point reads as none.
+    public var geoPoint: GeoPoint? { GeoRule.point(self) }
 }
 
 public extension JSONValue {

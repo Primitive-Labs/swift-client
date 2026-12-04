@@ -224,6 +224,26 @@ final class Db3ApiHermeticTests: XCTestCase {
         XCTAssertEqual(Db3AppAccessLevel.readWrite.rawValue, "read-write")
     }
 
+    /// #6567 — the collections a db3 is in: `GET db3/:id/collections` with its page, decoded.
+    func testListCollectionsSendsItsPageAndDecodesTheRows() async throws {
+        let (db3, transport) = api("""
+        {"items": [{"collectionId": "c-1", "documentId": "d", "name": "Phoenix", "addedAt": "2026-12-01T00:00:00.000Z", "addedBy": "u-1"}],
+         "hasMore": true, "nextCursor": "next"}
+        """)
+        let page = try await db3.listCollections("d", options: PaginationOptions(limit: 2, cursor: "c"))
+        XCTAssertEqual(transport.lastCall?.method, .get)
+        XCTAssertEqual(transport.lastCall?.path, "/db3/d/collections?limit=2&cursor=c")
+        XCTAssertEqual(page.items, [Db3CollectionInfo(collectionId: "c-1", name: "Phoenix", addedAt: "2026-12-01T00:00:00.000Z", addedBy: "u-1")])
+        XCTAssertTrue(page.hasMore)
+        XCTAssertEqual(page.nextCursor, "next")
+
+        let (bare, bareTransport) = api(#"{"items": [], "hasMore": false}"#)
+        let empty = try await bare.listCollections("d")
+        XCTAssertEqual(bareTransport.lastCall?.path, "/db3/d/collections")
+        XCTAssertEqual(empty.items, [])
+        XCTAssertFalse(empty.hasMore)
+    }
+
     /// The bare row `db3.transfer` answers: no `tags`, no `permission`.
     func testTransferPostsToAndDecodesTheBareRow() async throws {
         let (db3, transport) = api(#"{"id": "d", "title": "T", "createdAt": "c", "modifiedAt": "m", "createdBy": "u-1", "custodian": "app", "sync": true, "type": null}"#)

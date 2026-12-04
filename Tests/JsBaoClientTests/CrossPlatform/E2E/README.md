@@ -333,3 +333,88 @@ PATH="/usr/local/bin:$PATH" pnpm rebuild better-sqlite3
 
 The `node-sqlite` engine is what js-bao uses for its in-memory query
 mirror; it's required for `Tasks.query()` and `Tasks.find()` calls.
+
+## The three-way document E2E
+
+A second harness lives beside the query-parity one: three clients — Kotlin,
+JS and Swift — edit one live document on the local dev server, and the
+driver checks that they end up with the same document and can read each
+other's updates. The driver is the Android client's
+`ThreeWayDocumentLiveTests` (`android-client/jsbao-client/src/test/`), run by
+`android-client-tests`; nothing in the XCTest suite drives it.
+
+| Participant | What runs | Started by |
+|---|---|---|
+| Kotlin | `dev.primitive.jsbao.e2e.DocumentMiniApp`, a `main` in the Android client's test sources, in a JVM of its own; its argument is the storage directory, so a second process over it is a restart | `KotlinMiniApp` |
+| JS | `android-client/jsbao-client/src/test/js/js-client-peer.ts`, the JS client from `src/client` under `tsx` | `JsClientPeer` |
+| Swift | the `E2EDocumentMiniApp` target (`swift-documents/`), the Swift client in a CLI, built with `swift build --product E2EDocumentMiniApp` into a scratch directory outside the checkout | `SwiftMiniApp` |
+
+Every participant keeps its client's data in memory or in a temporary
+directory; none writes inside the checkout. A missing toolchain or a failed
+build fails the test, naming the command; nothing skips. Every call waits at
+most 30 seconds (the Swift build 30 minutes), and a participant that exits
+mid-call fails the test naming the op.
+
+### The document session protocol
+
+One JSON object per line on stdin, `{"op": …, …}`; one line back on stdout,
+`{"ok": {…}}` or `{"error": "…"}`. The first line a participant prints is
+`{"ready":true}`. Updates and state vectors are base64.
+
+| Op | Request | Answer |
+|---|---|---|
+| `start` | `apiUrl`, `wsUrl`, `appId`, `token`, `globalAdminAppId` (Kotlin also `offline`) | `{}` once connected |
+| `open`, `close` | `documentId` (`open` also `waitForLoad`: `local` or `network`) | `{}` |
+| `create`, `waitForCommit` | Kotlin only: `title`; `documentId` | `{documentId}`; `{}` once the server has it |
+| `goOffline`, `goOnline` | — | `{}`; the client's own network mode |
+| `edit` | `documentId`, `transactions`: lists of text, map and array edits | `{}` |
+| `apply` | `documentId`, `update` | `{}` |
+| `content` | `documentId`, `text`, `map`, `array`: root names | `{text, map, array}`, values as JSON |
+| `encodeState`, `stateVector` | `documentId` | `{update}`, `{stateVector}` |
+| `diff` | `documentId`, `stateVector` | `{update}`: what that state vector lacks |
+| `applyToFresh` | `update`, root names | the content, `stateVector` and full `update` of a fresh document given only `update` |
+| `destroy` | — | `{}` |
+
+The JS peer also decodes for the driver: `decodeStateVector`, `deleteSet`
+and `structCount`.
+
+### The db3 ops
+
+The JS peer and the Swift mini-app also write and read a db3 (a format-3
+document) for the Android client's `Db3CrossClientReadLiveTests` and
+`Db3CrossClientWriteLiveTests`: the rows of one fixture
+(`android-client/jsbao-client/src/test/resources/record-log/db3-value-fixture.json`)
+are written into a db3 by one client, and the tests check that the others
+read them back as the writer does, and that all three read the same rows
+when all of them write, patch and delete in one db3. Start the JS peer with `"recordLog": true` (the JS client keeps its
+db3 stores in an in-memory node-sqlite database) and the Swift mini-app with
+`"db3": true` (the Swift client keeps them in SQLite under a temporary
+directory, removed on `destroy`: a db3 does not sync on `.memory` storage).
+
+| Op | Participant | Request | Answer |
+|---|---|---|---|
+| `db3Open` | JS | `documentId` | `{}` once the copy caught up with the room |
+| `db3Subscribe` | Swift | `documentId` | `{}` once the subscription is ready |
+| `db3Put` | JS, Swift | `documentId`, `model`, `rows` (each with its `id`; an array is a string set) | `{}`; the Swift mini-app waits for the room to acknowledge each row |
+| `db3Patch` | JS, Swift | `documentId`, `model`, `id`, `data` (an array replaces the string set) | `{}`; the Swift mini-app waits for the room to acknowledge it |
+| `db3Delete` | JS, Swift | `documentId`, `model`, `id` | `{}`; the Swift mini-app waits for the room to acknowledge it |
+| `db3Settled` | JS | `documentId`, `timeoutMs` | `{}` once the room judged every entry the JS client wrote |
+| `db3Rows` | JS, Swift | `documentId`, `model` | `{rows}`: every row of the model in the local copy |
+| `db3TimedOpen` | JS | `documentId` | `{openMs}`: a cold open (the local copy dropped first), timed by the JS client |
+
+### What the driver compares
+
+After each scenario (all connected; Kotlin offline; Kotlin offline across a
+process restart; a document Kotlin created offline; all three offline and
+reconnecting one at a time):
+
+- the named text, map and array roots, as normalized JSON, are equal;
+- the state vectors, decoded by Yjs, are equal, and so are the delete sets
+  of the three full states;
+- for each of the six ordered (source, receiver) pairs, the receiver gives a
+  fresh document of its own engine that source's full state and nothing
+  else, and reads back the same content, state vector and delete set; with
+  one source's update replaced by an empty one, exactly that source's two
+  pairs fail;
+- the diff each client encodes against each other's state vector carries no
+  structs.

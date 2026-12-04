@@ -67,7 +67,7 @@ final class Db3BlobsLiveTests: XCTestCase {
         let decoded = try await blobs.read(blobId: json.blobId, as: Payload.self, force: true)
         XCTAssertEqual(decoded, payload)
 
-        let url = blobs.downloadUrl(blobId: uploaded.blobId, disposition: .attachment)
+        let url = try blobs.downloadUrl(blobId: uploaded.blobId, disposition: .attachment)
         XCTAssertTrue(url.contains("/api/db3/\(db3Id)/blobs/\(uploaded.blobId)/download"), url)
         let fetched = try await live.authenticatedGet(url, jwt: live.app.ownerJWT)
         XCTAssertEqual(fetched.0, 200)
@@ -95,7 +95,7 @@ final class Db3BlobsLiveTests: XCTestCase {
         XCTAssertEqual(afterDelete.0, 404)
 
         // Deleting the db3 takes its blobs.
-        let kept = blobs.downloadUrl(blobId: json.blobId)
+        let kept = try blobs.downloadUrl(blobId: json.blobId)
         _ = try await owner.db3.delete(db3Id)
         let gone = try await live.authenticatedGet(kept, jwt: live.app.ownerJWT)
         XCTAssertEqual(gone.0, 404)

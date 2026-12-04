@@ -31,6 +31,38 @@ public struct Db3ListMineOptions: Sendable {
     }
 }
 
+/// The eight fields every db3 row answer carries, decoded by one set of
+/// rules that `Db3Info`, `CollectionDb3Info` and `Db3AliasResolution` read: `id` is required;
+/// a null or absent `title`, `createdBy`, `createdAt` or `modifiedAt` is
+/// `""`; an absent `sync` is `true`; a null or absent `custodian` or `type`
+/// is `nil`.
+struct Db3RowFields: Decodable, Equatable {
+    let id: String
+    let title: String
+    let createdBy: String
+    let createdAt: String
+    let modifiedAt: String
+    let custodian: String?
+    let sync: Bool
+    let type: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, createdBy, createdAt, modifiedAt, custodian, sync, type
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        createdBy = try c.decodeIfPresent(String.self, forKey: .createdBy) ?? ""
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        modifiedAt = try c.decodeIfPresent(String.self, forKey: .modifiedAt) ?? ""
+        custodian = try c.decodeIfPresent(String.self, forKey: .custodian)
+        sync = try c.decodeIfPresent(Bool.self, forKey: .sync) ?? true
+        type = try c.decodeIfPresent(String.self, forKey: .type)
+    }
+}
+
 /// A db3, as `client.db3.create`, `get`, `transfer` and `listMine` answer it.
 ///
 /// One type for every route that answers a db3: a field a route does not send
@@ -122,21 +154,22 @@ public struct Db3Info: Decodable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, createdBy, createdAt, modifiedAt, custodian, sync, type, tags, metadata, permission, accessSource, grantedAt
+        case tags, metadata, permission, accessSource, grantedAt
         case grantedBy
         case publicAccess, publicAccessUpdatedBy, publicAccessUpdatedAt
     }
 
     public init(from decoder: Decoder) throws {
+        let row = try Db3RowFields(from: decoder)
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
-        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
-        createdBy = try c.decodeIfPresent(String.self, forKey: .createdBy) ?? ""
-        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
-        modifiedAt = try c.decodeIfPresent(String.self, forKey: .modifiedAt) ?? ""
-        custodian = try c.decodeIfPresent(String.self, forKey: .custodian)
-        sync = try c.decodeIfPresent(Bool.self, forKey: .sync) ?? true
-        type = try c.decodeIfPresent(String.self, forKey: .type)
+        id = row.id
+        title = row.title
+        createdBy = row.createdBy
+        createdAt = row.createdAt
+        modifiedAt = row.modifiedAt
+        custodian = row.custodian
+        sync = row.sync
+        type = row.type
         tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
         metadata = try c.decodeIfPresent(JSONValue.self, forKey: .metadata)
         permission = try c.decodeIfPresent(DocumentAccessLevel.self, forKey: .permission)
@@ -283,19 +316,20 @@ public struct Db3AliasResolution: Decodable, Sendable, Equatable {
     public let alias: DocumentAliasInfo
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, createdBy, createdAt, modifiedAt, custodian, sync, type, alias
+        case alias
     }
 
     public init(from decoder: Decoder) throws {
+        let row = try Db3RowFields(from: decoder)
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
-        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
-        createdBy = try c.decodeIfPresent(String.self, forKey: .createdBy) ?? ""
-        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
-        modifiedAt = try c.decodeIfPresent(String.self, forKey: .modifiedAt) ?? ""
-        custodian = try c.decodeIfPresent(String.self, forKey: .custodian)
-        sync = try c.decodeIfPresent(Bool.self, forKey: .sync) ?? true
-        type = try c.decodeIfPresent(String.self, forKey: .type)
+        id = row.id
+        title = row.title
+        createdBy = row.createdBy
+        createdAt = row.createdAt
+        modifiedAt = row.modifiedAt
+        custodian = row.custodian
+        sync = row.sync
+        type = row.type
         alias = try c.decode(DocumentAliasInfo.self, forKey: .alias)
     }
 }
@@ -391,6 +425,26 @@ public struct Db3TypeChange: Decodable, Sendable, Equatable {
 public enum Db3AppAccessLevel: String, Codable, Sendable {
     case reader
     case readWrite = "read-write"
+}
+
+/// One collection a db3 is in, as `client.db3.listCollections(_:options:)`
+/// answers it.
+public struct Db3CollectionInfo: Decodable, Sendable, Equatable {
+    /// The collection's id.
+    public let collectionId: String
+    /// The collection's name.
+    public let name: String
+    /// When the db3 was added to the collection (ISO 8601).
+    public let addedAt: String?
+    /// The user who added it.
+    public let addedBy: String?
+
+    public init(collectionId: String, name: String, addedAt: String? = nil, addedBy: String? = nil) {
+        self.collectionId = collectionId
+        self.name = name
+        self.addedAt = addedAt
+        self.addedBy = addedBy
+    }
 }
 
 /// A db3's app access, as `client.db3.getAppAccess(_:)` answers it: `level` is

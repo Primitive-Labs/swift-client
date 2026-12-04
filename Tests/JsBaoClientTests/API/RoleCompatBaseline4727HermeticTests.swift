@@ -249,6 +249,8 @@ final class RoleCompatBaseline4727HermeticTests: XCTestCase {
             as CollectionDocumentInfo
         _ = try await client.collections.listDocuments(collectionId: id, options: nil)
             as PaginatedResult<CollectionDocumentInfo>
+        _ = try await client.collections.listDb3(collectionId: id, options: nil)
+            as PaginatedResult<CollectionDb3Info>
         _ = try await client.collections.listCollectionsForDocument(documentId: "doc-1", options: nil)
             as PaginatedResult<DocumentCollectionInfo>
         let viewerAdded: CollectionAddMemberResult = try await client.collections.addMember(

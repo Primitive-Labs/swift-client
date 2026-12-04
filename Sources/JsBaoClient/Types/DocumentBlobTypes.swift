@@ -84,3 +84,52 @@ public struct BlobUploadFileResult: Sendable, Equatable {
         self.bytesTransferred = bytesTransferred
     }
 }
+
+// MARK: - Signed read URLs (bucket and db3 blob contexts)
+
+/// One minted read URL: it downloads `blobId` with no credential until it
+/// expires. Mirrors JS `BlobSignedUrl` (`{ blobId, url, token }`).
+/// - Stability: beta
+public struct BlobSignedUrl: Decodable, Sendable, Equatable {
+    /// The blob the URL opens.
+    public let blobId: String
+    /// The URL, for `AsyncImage`, a `URLSession` request or a reader who holds no grant.
+    public let url: String
+    /// The URL's token, its only credential.
+    public let token: String
+}
+
+/// What `getSignedUrls(blobIds:expiresInSeconds:disposition:)` answers: a
+/// URL for each id that has a blob, in the order asked (a repeated id once
+/// per occurrence), the other ids in `missing`, and the expiry they share.
+/// Mirrors JS `BlobSignedUrlsResult`.
+/// - Stability: beta
+public struct BlobSignedUrlsResult: Decodable, Sendable, Equatable {
+    /// One URL per id that has a blob, in the order asked.
+    public let items: [BlobSignedUrl]
+    /// The ids with no blob, in the order asked; they get no URL.
+    public let missing: [String]
+    /// When every URL stops working, in unix seconds.
+    public let expiresAt: Int
+    /// How long each URL works, in seconds.
+    public let expiresInSeconds: Int
+}
+
+/// The body of a signed-urls mint: `blobIds`, plus each option only when
+/// it was given (the db3 route refuses a key it does not know).
+struct BlobSignedUrlsBody: Encodable, Sendable {
+    let blobIds: [String]
+    let expiresInSeconds: Int?
+    let disposition: BlobDisposition?
+
+    private enum CodingKeys: String, CodingKey {
+        case blobIds, expiresInSeconds, disposition
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(blobIds, forKey: .blobIds)
+        try c.encodeIfPresent(expiresInSeconds, forKey: .expiresInSeconds)
+        try c.encodeIfPresent(disposition, forKey: .disposition)
+    }
+}

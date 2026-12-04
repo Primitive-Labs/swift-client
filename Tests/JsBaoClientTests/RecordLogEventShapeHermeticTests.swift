@@ -43,7 +43,7 @@ final class RecordLogEventShapeHermeticTests: XCTestCase {
         XCTAssertEqual(formatThree.conflictingRecord, RecordLogRecordKey(model: "Note", id: "winner"))
     }
 
-    func testTheErrorCodeEnumEndsWithTheNineRecordLogCodesInOrderWithTheJSStrings() throws {
+    func testTheNineRecordLogCodesCarryTheJSStrings() throws {
         let expected: [(JsBaoErrorCode, String)] = [
             (.documentFormatUnsupported, "DOCUMENT_FORMAT_UNSUPPORTED"),
             (.documentConstraintViolated, "DOCUMENT_CONSTRAINT_VIOLATED"),
@@ -59,26 +59,8 @@ final class RecordLogEventShapeHermeticTests: XCTestCase {
             XCTAssertEqual(code.rawValue, raw)
             XCTAssertEqual(JsBaoErrorCode(rawValue: raw), code)
         }
-        // Appended, not inserted: they follow every code that existed before,
-        // in this order (an inserted case shifts the ordinals of those after it).
-        let source = try ClientSourceText.code("Types/Errors.swift")
-        let enumBody = try ClientSourceText.slice(source, from: "public enum JsBaoErrorCode", to: "public struct JsBaoError")
-        let cases = enumBody.components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { $0.hasPrefix("case ") }
-            .compactMap { $0.dropFirst("case ".count).split(separator: " ").first.map(String.init) }
-        XCTAssertGreaterThan(cases.count, 40)
-        // Codes appended after them later are allowed; these nine stay
-        // together, in this order.
-        let first = try XCTUnwrap(cases.firstIndex(of: "documentFormatUnsupported"))
-        XCTAssertEqual(
-            Array(cases[first..<min(first + 9, cases.count)]),
-            ["documentFormatUnsupported", "documentConstraintViolated", "documentEpochFrozen", "documentStorePurged",
-             "documentEpochBudget", "documentEntryTooLarge", "documentEntryInvalid", "documentEpochNotOpen", "writeAccessDenied"]
-        )
-        XCTAssertLessThan(
-            try XCTUnwrap(cases.firstIndex(of: "agentSessionNoActiveTurn")), try XCTUnwrap(cases.firstIndex(of: "documentFormatUnsupported"))
-        )
+        // `JsBaoErrorCode` is a struct of constants (#6583): no ordinal can
+        // shift, so where a code is declared is not asserted.
     }
 
     func testThePayloadTableGainsNoTypeAndKeepsTheRefusalEventOnce() {

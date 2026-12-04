@@ -125,8 +125,7 @@ public final class FunctionsAPI: @unchecked Sendable {
         return FunctionResult(
             status: untyped.status,
             output: try Self.decodeTypedOutput(untyped.output),
-            error: untyped.error,
-            errorCode: untyped.errorCode,
+            failure: untyped.failure,
             limits: untyped.limits,
             invocationId: untyped.invocationId
         )
@@ -172,8 +171,8 @@ public final class FunctionsAPI: @unchecked Sendable {
 
     /// The current status of a function run, by run id.
     ///
-    /// GETs the run-status route itself and answers the FUNCTION shape: one
-    /// structured ``FunctionRunError`` with the platform's `code` on it, a run
+    /// GETs the run-status route itself and answers the FUNCTION shape: the
+    /// server's one ``FunctionFailure`` when the run did not complete, a run
     /// block carrying only fields a function row has, and none of the workflow
     /// DSL's vocabulary. Throws `.invalidArgument` for an empty `runId`.
     ///
@@ -529,8 +528,7 @@ public final class FunctionsAPI: @unchecked Sendable {
         return FunctionInvokeResult(
             status: envelope.status ?? "",
             output: envelope.output,
-            error: envelope.error,
-            errorCode: envelope.errorCode,
+            failure: envelope.failure,
             limits: envelope.limits,
             invocationId: envelope.invocationId
         )
@@ -571,7 +569,7 @@ public final class FunctionsAPI: @unchecked Sendable {
             status: envelope.status ?? "",
             existing: envelope.existing,
             output: envelope.output,
-            error: envelope.error
+            failure: envelope.failure
         )
     }
 
@@ -637,7 +635,7 @@ public final class FunctionsAPI: @unchecked Sendable {
             status: untyped.status,
             output: try Self.decodeTypedOutput(untyped.output),
             outputTruncated: untyped.outputTruncated,
-            error: untyped.error,
+            failure: untyped.failure,
             run: untyped.run,
             slice: untyped.slice
         )
@@ -677,7 +675,7 @@ public final class FunctionsAPI: @unchecked Sendable {
                     status: stored,
                     output: res.output,
                     outputTruncated: res.outputTruncated,
-                    error: res.error,
+                    failure: res.failure,
                     run: res.run,
                     slice: res.slice
                 )
@@ -706,7 +704,7 @@ public final class FunctionsAPI: @unchecked Sendable {
 // MARK: - Route envelope
 
 /// The union of what `POST /functions/{key}` can answer: the invoke envelope
-/// (`status` / `output` / `error` / `errorCode` / `limits`) or the workflow
+/// (`status` / `output` / `failure` / `limits`) or the workflow
 /// start envelope (`runId` / `runKey` / `instanceId` / `status` /
 /// `existing`). `runId` + `runKey` is the discriminator: the request path
 /// writes no run row precisely so that there is nothing to poll, so a run id
@@ -714,8 +712,7 @@ public final class FunctionsAPI: @unchecked Sendable {
 private struct FunctionRouteEnvelope: Decodable, Sendable {
     let status: String?
     let output: JSONValue?
-    let error: String?
-    let errorCode: String?
+    let failure: FunctionFailure?
     let limits: FunctionInvokeLimits?
     let runId: String?
     let runKey: String?
@@ -727,25 +724,20 @@ private struct FunctionRouteEnvelope: Decodable, Sendable {
     let invocationId: String?
 
     private enum CodingKeys: String, CodingKey {
-        case status, output, error, errorCode, limits, runId, runKey, instanceId, existing
+        case status, output, failure, limits, runId, runKey, instanceId, existing
         case invocationId
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         status = try c.decodeIfPresent(String.self, forKey: .status)
-        // A present-but-null `output` is `.null`, not absent: `decodeIfPresent`
-        // would fold the two together, and the untyped envelope keeps them
-        // apart (the typed overloads map both to `nil`).
-        // Spelled as a statement, not a `?:` with a `nil` arm: `JSONValue` is
-        // `ExpressibleByNilLiteral`, so that arm would have been `.null`.
-        if c.contains(.output) {
-            output = try c.decode(JSONValue.self, forKey: .output)
-        } else {
-            output = nil
-        }
-        error = try c.decodeIfPresent(String.self, forKey: .error)
-        errorCode = try c.decodeIfPresent(String.self, forKey: .errorCode)
+        // #6272 — a JSON `null` output and an absent one are both `nil`, as on
+        // every other result type, so an empty completion reads
+        // `output == nil` whichever path answered it.
+        output = try c.decodeIfPresent(JSONValue.self, forKey: .output)
+        // A `failure` the client cannot read is "no failure", never a thrown
+        // envelope.
+        failure = (try? c.decodeIfPresent(FunctionFailure.self, forKey: .failure)) ?? nil
         limits = try c.decodeIfPresent(FunctionInvokeLimits.self, forKey: .limits)
         runId = try c.decodeIfPresent(String.self, forKey: .runId)
         runKey = try c.decodeIfPresent(String.self, forKey: .runKey)

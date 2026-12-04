@@ -1814,8 +1814,12 @@ actor RecordLogSession {
 
     /// Writes the room or the client will not apply go back to the app, once per refusal.
     private func handBack(writer: String, _ handed: [RecordLogPendingEntry], _ refusal: RecordLogRefusal) {
-        let codeText = RecordLogHandBackCode.all.contains(refusal.code) ? refusal.code : codeOfScope(refusal)
-        let code = JsBaoErrorCode(rawValue: codeText) ?? .documentConstraintViolated
+        // A hand-back code, and a code this client does not name (a newer
+        // room's), reach the app as the room sent them; a code this client
+        // names that no hand-back carries is reported as the refusal's scope.
+        let named = JsBaoErrorCode.named.contains(JsBaoErrorCode(rawValue: refusal.code))
+        let codeText = RecordLogHandBackCode.all.contains(refusal.code) || !named ? refusal.code : codeOfScope(refusal)
+        let code = JsBaoErrorCode(rawValue: codeText)
         var details: [String: JSONValue] = [
             "documentId": .string(documentId), "scope": .string(refusal.scope.rawValue),
             "from": .number(Double(refusal.from)), "seq": .number(Double(refusal.seq)),

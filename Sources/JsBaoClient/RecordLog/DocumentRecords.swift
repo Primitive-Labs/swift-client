@@ -266,7 +266,10 @@ public final class DocumentRecords: Sendable {
             binding.reportRefused(event)
         }
         try assertRecordLogRecordInput(documentId: documentId, model: model, id: id, kind: kind, data: storedInput, report: report)
-        let data = try Self.encodedVectors(storedInput, binding: binding, model: model, id: id, kind: kind)
+        let data = try Self.judgedValues(
+            try Self.encodedVectors(storedInput, binding: binding, model: model, id: id, kind: kind),
+            binding: binding, model: model, id: id, kind: kind, report: report
+        )
         if binding.isReadOnly {
             // #5888 — the code the room's refusal of the same write carries.
             throw JsBaoError(
@@ -284,7 +287,7 @@ public final class DocumentRecords: Sendable {
                     model: model, id: id, kind: kind, existing: try binding.store.read(model: model, id: id), data: data
                 ))
             }
-            try assertRecordLogEntry(documentId: documentId, mutations: mutations, report: report)
+            try assertRecordLogEntry(documentId: documentId, mutations: mutations, geoFields: binding.geoFields, report: report)
             // A string outside an enforced enum of the db3's type is refused here, as the room would (#5897);
             // a typed local-only db3's store judges its whole type in the commit (#6025).
             try assertRecordLogDeclaredEnums(
@@ -301,6 +304,42 @@ public final class DocumentRecords: Sendable {
         // The commit told the change listeners; the model's listeners hear it here.
         binding.notify([RecordLogRecordKey(model: model, id: id)], origin: nil)
         return Written(row: row, seq: seq, binding: binding)
+    }
+
+    /// `data` with each known geo field's point as its numbers (`-0` as `0`),
+    /// refused `.db3GeoInvalid` when a geo field is given anything but `null`
+    /// or a point (js-bao's pre-check), and a catch-all value of a type this
+    /// client writes none of refused `.documentEntryInvalid` naming the type.
+    /// A point for a field this device does not know to be geo is left for
+    /// the entry rule, which refuses it as an object.
+    private static func judgedValues(
+        _ data: [String: DocumentRecordValue], binding: RecordLogDocumentBinding, model: String, id: String,
+        kind: RecordLogRecordWriteKind, report: (DocumentWriteRefusedEvent) -> Void
+    ) throws -> [String: DocumentRecordValue] {
+        var out = data
+        func refuse(_ code: JsBaoErrorCode, _ message: String) -> JsBaoError {
+            let error = JsBaoError(code: code, message: message, details: ["documentId": .string(binding.documentId), "scope": "local"])
+            report(recordLogLocalRefusal(
+                error, documentId: binding.documentId, mutations: [RecordLogMutation(model: model, id: id, kind: kind.mutationKind)]
+            ))
+            return error
+        }
+        for field in data.keys.sorted() where field != "id" {
+            guard let value = data[field] else { continue }
+            // Before the geo rule: a catch-all of another type is refused naming it, even when its JSON is a point.
+            if case .other(let type, _) = value,
+               let problem = recordLogUnwrittenTypeProblem(model: model, id: id, field: field, type: type) {
+                throw refuse(.documentEntryInvalid, problem)
+            }
+            if binding.isGeoField(model: model, field: field) {
+                let json = value.json
+                guard GeoRule.fits(json) else {
+                    throw refuse(.db3GeoInvalid, GeoRule.writeProblem(model: model, id: id, field: field, written: GeoRule.writtenLabel(json)))
+                }
+                if let point = GeoRule.point(json) { out[field] = .geoPoint(point) }
+            }
+        }
+        return out
     }
 
     /// `data` with each vector's numbers as the stored base64 of its field's

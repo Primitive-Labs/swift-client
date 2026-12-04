@@ -75,19 +75,16 @@ final class UniqueStringsetHermeticTests: XCTestCase {
 
     func testLoaderRefusesTheFieldFormWithTheJsSentence() {
         XCTAssertThrowsError(try TomlSchemaLoader.load(tomlString: Self.fieldToml)) { error in
-            guard case let TomlSchemaLoaderError.uniqueOnStringset(message) = error else {
-                return XCTFail("expected .uniqueOnStringset, got \(error)")
-            }
-            XCTAssertEqual(message, Self.fieldMessage)
+            let loaderError = error as? TomlSchemaLoaderError
+            XCTAssertEqual(loaderError, .uniqueOnStringset, "expected .uniqueOnStringset, got \(error)")
+            XCTAssertEqual(loaderError?.details["message"], .string(Self.fieldMessage))
             XCTAssertEqual(String(describing: error), Self.fieldMessage)
         }
     }
 
     func testLoaderRefusesTheCompoundFormWithTheJsSentence() {
         XCTAssertThrowsError(try TomlSchemaLoader.load(tomlString: Self.compoundToml)) { error in
-            guard case TomlSchemaLoaderError.uniqueOnStringset = error else {
-                return XCTFail("expected .uniqueOnStringset, got \(error)")
-            }
+            XCTAssertEqual(error as? TomlSchemaLoaderError, .uniqueOnStringset, "expected .uniqueOnStringset, got \(error)")
             XCTAssertEqual(String(describing: error), Self.compoundMessage)
         }
     }

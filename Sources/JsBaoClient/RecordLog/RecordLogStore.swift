@@ -435,7 +435,7 @@ struct RecordLogLocalIndex: Equatable, Sendable {
     init?(json: JSONValue?) {
         guard let name = json?["name"]?.stringValue, let model = json?["model"]?.stringValue else { return nil }
         let fields = json?["fields"]?.arrayValue?.compactMap(\.stringValue) ?? []
-        let kind = json?["kind"]?.stringValue.flatMap(Db3IndexKind.init(rawValue:))
+        let kind = json?["kind"]?.stringValue.map(Db3IndexKind.init(rawValue:))
         self.init(
             name: name, model: model, fields: fields,
             unique: json?["unique"]?.boolValue == true, named: json?["named"]?.stringValue,

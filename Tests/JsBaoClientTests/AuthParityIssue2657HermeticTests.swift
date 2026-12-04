@@ -175,7 +175,7 @@ final class AuthParityIssue2657HermeticTests: XCTestCase {
     // MARK: - A10: the cause vocabulary is the JS one
 
     /// The `cause` on `.authSuccess` is an event payload apps read (the
-    /// `PrimitiveApp` passkey-enrollment nudge switches on it), and Swift's
+    /// template's passkey-enrollment nudge switches on it), and Swift's
     /// vocabulary was its own: `google` / `magic_link` / `otp` / `passkey` /
     /// `refresh`. JS names the flow that produced the token — `oauthCallback`,
     /// `magicLinkVerify`, `otpVerify`, `passkeyAuth`, `httpRefresh` — and a

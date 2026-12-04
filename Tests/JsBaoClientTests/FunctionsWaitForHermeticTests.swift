@@ -51,7 +51,8 @@ final class FunctionsWaitForHermeticTests: XCTestCase {
             case let .status(status, output, error, runStatus, skipReason):
                 var statusObj: [String: Any] = ["status": status]
                 if let output { statusObj["output"] = output }
-                if let error { statusObj["error"] = error }
+                // #6272 — the server's one `failure` object.
+                if let error { statusObj["failure"] = ["kind": "failed", "message": error] }
                 if let skipReason { statusObj["skipReason"] = skipReason }
                 var run: [String: Any] = ["runId": "r1", "runKey": "rk-1"]
                 if let runStatus { run["status"] = runStatus }
@@ -119,7 +120,7 @@ final class FunctionsWaitForHermeticTests: XCTestCase {
         let failed = try await makeApi(failedTransport).0.waitFor(runId: "r1")
         XCTAssertEqual(failed.status, "failed")
         XCTAssertTrue(failed.isFailure)
-        XCTAssertEqual(failed.error?.message, "nope")
+        XCTAssertEqual(failed.failure?.message, "nope")
     }
 
     /// #3565, D3565-005 — `skipped` is a DSL-only state. A function run never

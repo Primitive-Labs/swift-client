@@ -78,6 +78,7 @@ internal enum UniqueIndex {
         case let .stringset(s): return "[" + s.sorted().joined(separator: ",") + "]"
         case .json:             return ""  // no js-bao precedent; avoid key collisions
         case .vector:           return ""  // a vector cannot be unique (#5225)
+        case .other:            return ""  // nor a geo field, nor a type this client does not name (#6583)
         }
     }
 
@@ -92,7 +93,7 @@ internal enum UniqueIndex {
         case let .stringset(s):
             let parts = s.sorted().map { PrimitiveValue.jsonEncodeString($0) }
             return "[" + parts.joined(separator: ",") + "]"
-        case .json, .vector:
+        case .json, .vector, .other:
             return "null"
         }
     }

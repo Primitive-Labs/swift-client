@@ -104,7 +104,7 @@ public enum SchemaDiscovery {
         tx: YrsTransaction
     ) -> FieldDescriptor {
         let typeRaw = decodeString(fieldMap.value(tx: tx, key: "type")) ?? "unknown"
-        let type = PrimitiveFieldType(rawValue: typeRaw) ?? .string
+        let type = PrimitiveFieldType(known: typeRaw) ?? .string
         let indexed    = decodeBool(fieldMap.value(tx: tx, key: "indexed"))    ?? false
         let unique     = decodeBool(fieldMap.value(tx: tx, key: "unique"))     ?? false
         let required   = decodeBool(fieldMap.value(tx: tx, key: "required"))   ?? false

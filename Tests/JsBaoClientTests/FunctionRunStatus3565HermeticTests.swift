@@ -22,147 +22,101 @@ final class FunctionRunStatus3565HermeticTests: XCTestCase {
         return (FunctionsAPI(transport: transport), transport)
     }
 
-    // MARK: - Behavior 12: FunctionRunError.read
-
-    func testReadsTheWireObjectIntoMessageCodeNameAndDetails() throws {
-        let read = try XCTUnwrap(
-            FunctionRunError.read(
-                .object([
-                    "name": .string("TypeError"),
-                    "message": .string("boom"),
-                    "code": .string("FUNCTION_THREW"),
-                    "x": .number(1),
-                ])
-            )
-        )
-        XCTAssertEqual(read.name, "TypeError")
-        XCTAssertEqual(read.message, "boom")
-        XCTAssertEqual(read.code, "FUNCTION_THREW")
-        XCTAssertEqual(read.details, .object(["x": .number(1)]))
+    /// Decode a status response from exactly the bytes the route sent, with no
+    /// server and no client. Moved here from the retired #3449 suite when the
+    /// structured `status.error` gave way to `status.failure` (#6272).
+    static func decodeFunctionRunStatusBytes(_ json: String) throws -> FunctionRunStatus {
+        try JSONDecoder().decode(FunctionRunStatus.self, from: Data(json.utf8))
     }
 
-    func testOmitsDetailsWhenCodeWasTheOnlyRemainingKey() throws {
-        let read = try XCTUnwrap(
-            FunctionRunError.read(
-                .object(["message": .string("boom"), "code": .string("FUNCTION_TIMEOUT")])
-            )
-        )
-        XCTAssertEqual(read.code, "FUNCTION_TIMEOUT")
-        XCTAssertNil(read.details)
+    // MARK: - Carried from the retired #3449 suite: waitFor's settling rules
+
+    /// The finalization window settles from the record after the bounded
+    /// re-check, and carries the failure its LAST read saw.
+    func testTheFinalizationWindowSettlesFromTheRecordAndForwardsTheFailure() async throws {
+        let inWindow = """
+        {"status":{"status":"running","failure":{"kind":"failed","code":"FUNCTION_THREW","message":"boom"}},
+         "run":{"runId":"run-1","runKey":"rk-1","status":"failed"}}
+        """
+        let transport = RecordingTransport(status: 200, json: inWindow)
+        let api = FunctionsAPI(transport: transport)
+        api.sleepForTest = { _ in }
+
+        let settled = try await api.waitFor(runId: "run-1")
+
+        XCTAssertEqual(settled.status, "failed", "settled from the record")
+        XCTAssertEqual(settled.failure, FunctionFailure(kind: "failed", code: "FUNCTION_THREW", message: "boom"))
     }
 
-    func testReadsTheOlderStringFormAsAMessageAlone() throws {
-        let read = try XCTUnwrap(FunctionRunError.read(.string("just words")))
-        XCTAssertEqual(read, FunctionRunError(name: nil, message: "just words"))
-    }
-
-    /// D3565-014 — the platform's placeholder is dropped, and NOT moved into
-    /// `details`: it carries no information about the function.
-    func testDropsThePlatformPlaceholderNameWithoutMovingIt() throws {
-        let read = try XCTUnwrap(
-            FunctionRunError.read(
-                .object([
-                    "name": .string("WorkflowError"),
-                    "message": .string("the row remembered only this"),
-                ])
-            )
-        )
-        XCTAssertNil(read.name)
-        XCTAssertNil(read.details)
-        XCTAssertEqual(read.message, "the row remembered only this")
-    }
-
-    func testPassesEveryOtherNameThrough() throws {
-        for name in ["Error", "TypeError", "OrderRejected"] {
-            let read = FunctionRunError.read(
-                .object(["name": .string(name), "message": .string("m")])
-            )
-            XCTAssertEqual(read?.name, name, name)
+    /// The 404 `{status:"missing", error:"…"}` bodies are thrown by the
+    /// transport before any status decoding runs, and that is unchanged.
+    func testAMissingRunStillThrowsNotFoundFromWaitFor() async throws {
+        let (api, _) = makeApi(status: 404, json: #"{"status":"missing","error":"Workflow run not found"}"#)
+        do {
+            _ = try await api.waitFor(runId: "run-missing")
+            XCTFail("a 404 must not resolve")
+        } catch let error as JsBaoError {
+            XCTAssertEqual(error.code, .notFound)
         }
     }
 
-    func testAnswersNilForEveryValueItCannotDescribe() {
-        XCTAssertNil(FunctionRunError.read(nil))
-        XCTAssertNil(FunctionRunError.read(.null))
-        XCTAssertNil(FunctionRunError.read(.number(42)))
-        XCTAssertNil(FunctionRunError.read(.array([.string("x")])))
-        XCTAssertNil(FunctionRunError.read(.object(["message": .number(7)])))
-    }
-
-    /// Edge 25 — a `code` of another JSON kind is not the platform's
-    /// classification, so it stays where it arrived.
-    func testLiftsOnlyAStringCode() throws {
-        let read = try XCTUnwrap(
-            FunctionRunError.read(.object(["message": .string("m"), "code": .number(7)]))
-        )
-        XCTAssertNil(read.code)
-        XCTAssertEqual(read.details, .object(["code": .number(7)]))
-    }
-
-    /// Edge 26 — a wire `details` is one remaining key like any other.
-    func testKeepsAWireDetailsArrayUnderDetailsWhileLiftingCode() throws {
-        let read = try XCTUnwrap(
-            FunctionRunError.read(
-                .object([
-                    "message": .string("m"),
-                    "code": .string("FUNCTION_THREW"),
-                    "details": .array([.string("x")]),
-                ])
-            )
-        )
-        XCTAssertEqual(read.code, "FUNCTION_THREW")
-        XCTAssertEqual(read.details, .object(["details": .array([.string("x")])]))
-    }
-
-    /// Edge 28 — the closed set is a declaration, not a filter; Swift's own
-    /// convention is that a spelling the server adds never fails a decode.
-    func testPassesACodeOutsideTheClosedSetThrough() throws {
-        let read = try XCTUnwrap(
-            FunctionRunError.read(
-                .object(["message": .string("m"), "code": .string("ENGINE_FROM_THE_FUTURE")])
-            )
-        )
-        XCTAssertEqual(read.code, "ENGINE_FROM_THE_FUTURE")
+    /// A 200 body REPORTING `missing` never reaches a terminal state, so the
+    /// wait throws rather than waiting it out.
+    func testAStatusOfMissingThrowsNotFoundRatherThanResolving() async throws {
+        let (api, _) = makeApi(json: """
+        {"status":{"status":"missing"},"run":{"runId":"run-x","runKey":"rk-x","status":"missing"}}
+        """)
+        do {
+            _ = try await api.waitFor(runId: "run-x")
+            XCTFail("a missing run must not resolve")
+        } catch let error as JsBaoError {
+            XCTAssertEqual(error.code, .notFound)
+        }
     }
 
     // MARK: - Behavior 13: the decode
 
     private static let rowSettledFailure = """
     {"status":{"status":"failed",
-      "error":{"name":"WorkflowError",
-               "message":"OUTPUT_SCHEMA_VIOLATION: output did not match",
-               "code":"OUTPUT_SCHEMA_VIOLATION"}},
+      "failure":{"kind":"failed",
+                 "code":"FUNCTION_OUTPUT_INVALID",
+                 "message":"FUNCTION_OUTPUT_INVALID: output did not match"}},
      "run":{"runId":"run-f","runKey":"rk-f","status":"failed",
             "functionId":"fn-1","functionKey":"ship-order",
             "executionPrincipal":"u-1","parentFunctionKey":null,
             "parentRunId":null,"nestDepth":0,
-            "errorCode":"OUTPUT_SCHEMA_VIOLATION",
             "workflowId":null,"workflowKey":"ship-order","revisionId":null,
             "skipReason":null,"failedStepId":null,"executionMode":"durable"},
      "slice":{"sliceId":"slice-1","startedAt":1,"ceilingAt":2,"settledAt":3,
               "settledStatus":"failed","lastRefreshAt":null,"refreshCount":0}}
     """
 
-    func testDecodesTheRowSettledFailureWithNoPlaceholderName() throws {
-        let status = try WorkflowStatusErrorHermeticTests.decodeFunctionRunStatusBytes(
+    /// #6272 — the server's one `failure` object, decoded as sent.
+    func testDecodesTheRowSettledFailure() throws {
+        let status = try Self.decodeFunctionRunStatusBytes(
             Self.rowSettledFailure
         )
         XCTAssertEqual(status.status, "failed")
-        XCTAssertNil(status.error?.name)
-        XCTAssertEqual(status.error?.message, "OUTPUT_SCHEMA_VIOLATION: output did not match")
-        XCTAssertEqual(status.error?.code, "OUTPUT_SCHEMA_VIOLATION")
+        XCTAssertEqual(
+            status.failure,
+            FunctionFailure(
+                kind: "failed",
+                code: "FUNCTION_OUTPUT_INVALID",
+                message: "FUNCTION_OUTPUT_INVALID: output did not match"
+            )
+        )
         XCTAssertEqual(status.run?.functionKey, "ship-order")
         XCTAssertEqual(status.run?.functionId, "fn-1")
         XCTAssertEqual(status.run?.executionPrincipal, "u-1")
         XCTAssertEqual(status.run?.nestDepth, 0)
-        XCTAssertEqual(status.run?.errorCode, "OUTPUT_SCHEMA_VIOLATION")
+        XCTAssertNil(status.run?.failure)
         XCTAssertEqual(status.slice?.settledStatus, "failed")
         XCTAssertTrue(status.isTerminal)
         XCTAssertTrue(status.isFailure)
     }
 
     func testTheOutputTruncatedFlagRidesTheStatusBlock() throws {
-        let truncated = try WorkflowStatusErrorHermeticTests.decodeFunctionRunStatusBytes("""
+        let truncated = try Self.decodeFunctionRunStatusBytes("""
         {"status":{"status":"completed","output":{"preview":true},"outputTruncated":true},
          "run":{"runId":"r","runKey":"k","status":"completed"}}
         """)
@@ -170,23 +124,23 @@ final class FunctionRunStatus3565HermeticTests: XCTestCase {
 
         // Edge 27 — absent reads nil, so a caller reading a whole value sees
         // no new key at all.
-        let whole = try WorkflowStatusErrorHermeticTests.decodeFunctionRunStatusBytes("""
-        {"status":{"status":"completed","output":{"ok":true},"error":null},
+        let whole = try Self.decodeFunctionRunStatusBytes("""
+        {"status":{"status":"completed","output":{"ok":true}},
          "run":{"runId":"r","runKey":"k","status":"completed"}}
         """)
         XCTAssertNil(whole.outputTruncated)
-        XCTAssertNil(whole.error)
+        XCTAssertNil(whole.failure)
     }
 
     /// Edge 29 — a body with no run block still answers its status.
     func testARunBlockWithNoFunctionIdentityAndNoRunBlockAtAll() throws {
-        let noIdentity = try WorkflowStatusErrorHermeticTests.decodeFunctionRunStatusBytes("""
+        let noIdentity = try Self.decodeFunctionRunStatusBytes("""
         {"status":{"status":"failed"},"run":{"runId":"r","runKey":"k","status":"failed"}}
         """)
         XCTAssertNil(noIdentity.run?.functionKey)
         XCTAssertNil(noIdentity.run?.nestDepth)
 
-        let noRun = try WorkflowStatusErrorHermeticTests.decodeFunctionRunStatusBytes("""
+        let noRun = try Self.decodeFunctionRunStatusBytes("""
         {"status":{"status":"running"}}
         """)
         XCTAssertEqual(noRun.status, "running")
@@ -195,30 +149,29 @@ final class FunctionRunStatus3565HermeticTests: XCTestCase {
 
     /// Edge 38 — observability is never the answer: a block the client cannot
     /// read drops, and the status still decodes.
-    func testAMalformedSliceOrErrorDropsAndKeepsTheStatus() throws {
-        let badSlice = try WorkflowStatusErrorHermeticTests.decodeFunctionRunStatusBytes("""
+    func testAMalformedSliceOrFailureDropsAndKeepsTheStatus() throws {
+        let badSlice = try Self.decodeFunctionRunStatusBytes("""
         {"status":{"status":"completed"},"run":{"runId":"r","runKey":"k","status":"completed"},
          "slice":{"startedAt":"three"}}
         """)
         XCTAssertEqual(badSlice.status, "completed")
         XCTAssertNil(badSlice.slice)
 
-        let badError = try WorkflowStatusErrorHermeticTests.decodeFunctionRunStatusBytes("""
-        {"status":{"status":"failed","error":42},
+        let badFailure = try Self.decodeFunctionRunStatusBytes("""
+        {"status":{"status":"failed","failure":42},
          "run":{"runId":"r","runKey":"k","status":"failed"}}
         """)
-        XCTAssertEqual(badError.status, "failed")
-        XCTAssertNil(badError.error)
+        XCTAssertEqual(badFailure.status, "failed")
+        XCTAssertNil(badFailure.failure)
     }
 
     func testAnAlreadyFlattenedPayloadDecodesByTheSameRule() throws {
-        let flat = try WorkflowStatusErrorHermeticTests.decodeFunctionRunStatusBytes("""
-        {"status":"failed","error":{"name":"WorkflowError","message":"flat"},
+        let flat = try Self.decodeFunctionRunStatusBytes("""
+        {"status":"failed","failure":{"kind":"failed","message":"flat"},
          "run":{"runId":"run-f","runKey":"rk-f","status":"failed"}}
         """)
         XCTAssertEqual(flat.status, "failed")
-        XCTAssertEqual(flat.error?.message, "flat")
-        XCTAssertNil(flat.error?.name)
+        XCTAssertEqual(flat.failure?.message, "flat")
     }
 
     func testIsTerminalIsExactlyTheFourSettledStatuses() {
@@ -276,12 +229,12 @@ final class FunctionRunStatus3565HermeticTests: XCTestCase {
         let status = try await api.getStatus(runId: "run f")
         XCTAssertEqual(transport.lastCall?.method, .get)
         XCTAssertEqual(transport.lastCall?.path, "/functions/runs/run%20f/status")
-        XCTAssertEqual(status.error?.code, "OUTPUT_SCHEMA_VIOLATION")
+        XCTAssertEqual(status.failure?.code, "FUNCTION_OUTPUT_INVALID")
 
         let typed: FunctionRunResult<[String: String]> = try await makeApi(
             json: Self.rowSettledFailure
         ).0.getStatus(runId: "run-f")
-        XCTAssertEqual(typed.error, status.error)
+        XCTAssertEqual(typed.failure, status.failure)
         XCTAssertEqual(typed.run, status.run)
         XCTAssertTrue(typed.isFailure)
     }

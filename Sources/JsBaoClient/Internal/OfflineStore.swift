@@ -33,7 +33,10 @@ public actor OfflineStore {
     static let storeAuth = "auth"
     static let storeKv = "kv"
 
-    private static let analyticsQueueKey = "queue"
+    /// The analytics queue's row for one user. The app's SQLite file is
+    /// shared by every user who signs in on the device, so the key is what
+    /// keeps one user's unsent events from being restored under another.
+    private static func analyticsQueueKey(userId: String) -> String { "queue:\(userId)" }
     private static let analyticsMetaKey = "metadata"
 
     public init() {}
@@ -265,20 +268,40 @@ public actor OfflineStore {
     public func persistAnalyticsQueue(appId: String, userId: String, events: [[String: JSONValue]]) async throws {
         try await ensureMetadataDb(appId: appId, userId: userId)
         guard let provider = storageProvider else { return }
+        try await putAnalyticsEvents(provider, key: Self.analyticsQueueKey(userId: userId), events)
+    }
+
+    /// The analytics events persisted for `userId`. The row every user of the
+    /// app shared before the queue was stored per user is not read: its
+    /// events name no owner the store can trust.
+    public func loadAnalyticsQueue(appId: String, userId: String) async throws -> [[String: JSONValue]] {
+        try await ensureMetadataDb(appId: appId, userId: userId)
+        guard let provider = storageProvider else { return [] }
+        return try await getAnalyticsEvents(provider, key: Self.analyticsQueueKey(userId: userId))
+    }
+
+    /// Delete the analytics events persisted for `userId`. A wiping logout
+    /// calls this so none of the signed-out user's unsent events stay on the
+    /// device.
+    public func clearAnalyticsQueue(appId: String, userId: String) async throws {
+        try await ensureMetadataDb(appId: appId, userId: userId)
+        guard let provider = storageProvider else { return }
+        try await provider.delete(store: Self.storeAnalytics, key: Self.analyticsQueueKey(userId: userId))
+    }
+
+    private func putAnalyticsEvents(_ provider: StorageProvider, key: String, _ events: [[String: JSONValue]]) async throws {
         let data = try JSONCoding.encodeData(events)
         let jsonString = String(data: data, encoding: .utf8) ?? "[]"
         try await provider.put(
             store: Self.storeAnalytics,
-            key: Self.analyticsQueueKey,
+            key: key,
             value: jsonString,
             metadata: ["updatedAt": ISO8601DateFormatter().string(from: Date())]
         )
     }
 
-    public func loadAnalyticsQueue(appId: String, userId: String) async throws -> [[String: JSONValue]] {
-        try await ensureMetadataDb(appId: appId, userId: userId)
-        guard let provider = storageProvider else { return [] }
-        let record: StorageRecord<String>? = try await provider.get(store: Self.storeAnalytics, key: Self.analyticsQueueKey)
+    private func getAnalyticsEvents(_ provider: StorageProvider, key: String) async throws -> [[String: JSONValue]] {
+        let record: StorageRecord<String>? = try await provider.get(store: Self.storeAnalytics, key: key)
         guard let jsonString = record?.value,
               let data = jsonString.data(using: .utf8),
               let arr = try? JSONCoding.decodeData([[String: JSONValue]].self, from: data) else {
@@ -365,15 +388,36 @@ public actor OfflineStore {
     /// Every upload record of one app and user. A row that does not decode
     /// as a record is skipped; the rest load.
     func loadBlobUploads(appId: String, userId: String) async throws -> [PersistedUploadRecord] {
+        try await loadBlobUploadsReportingUnread(appId: appId, userId: userId).records
+    }
+
+    /// The stored upload records of one app and user, and the keys of those
+    /// whose read failed. A row that is not a record (it does not decode) is
+    /// skipped, as `loadBlobUploads` does; a row whose read throws anything
+    /// else is left stored and its key reported, so a restore can count it
+    /// as not restored instead of as absent (CSO-6247-007). A record's key is
+    /// its `queueId`, which is its `blobId`.
+    func loadBlobUploadsReportingUnread(
+        appId: String, userId: String
+    ) async throws -> (records: [PersistedUploadRecord], unreadKeys: [String]) {
         try await ensureBlobUploadDb(appId: appId, userId: userId)
-        guard let provider = storageProvider else { return [] }
+        guard let provider = storageProvider else { return ([], []) }
         let store = Self.blobUploadsStore(appId: appId, userId: userId)
         var records: [PersistedUploadRecord] = []
+        var unreadKeys: [String] = []
         for key in try await provider.keys(store: store) {
-            let row: StorageRecord<PersistedUploadRecord>? = try? await provider.get(store: store, key: key)
-            if let record = row?.value { records.append(record) }
+            do {
+                let row: StorageRecord<PersistedUploadRecord>? = try await provider.get(store: store, key: key)
+                if let record = row?.value { records.append(record) }
+            } catch is DecodingError {
+                continue
+            } catch SQLiteStorageError.decodingFailed {
+                continue
+            } catch {
+                unreadKeys.append(key)
+            }
         }
-        return records
+        return (records, unreadKeys)
     }
 
     func loadBlobUploadBytes(appId: String, userId: String, documentId: String, blobId: String) async throws -> Data? {
@@ -690,12 +734,14 @@ struct PersistedUploadRecord: Codable, Sendable, Equatable {
     var lastError: String?
     var lastErrorCode: String?
     var destination: UploadDestination?
+    /// A bucket upload's tags; absent on every other upload.
+    var tags: [String]?
 
     init(
         queueId: String, documentId: String, blobId: String, filename: String, contentType: String,
         sha256Base64: String, disposition: String?, retainLocal: Bool?, numBytes: Int, status: String,
         attempts: Int, nextAttemptAt: Double, createdAt: Double, updatedAt: Double,
-        lastError: String?, lastErrorCode: String?, destination: UploadDestination?
+        lastError: String?, lastErrorCode: String?, destination: UploadDestination?, tags: [String]? = nil
     ) {
         self.queueId = queueId
         self.documentId = documentId
@@ -714,11 +760,12 @@ struct PersistedUploadRecord: Codable, Sendable, Equatable {
         self.lastError = lastError
         self.lastErrorCode = lastErrorCode
         self.destination = destination
+        self.tags = tags
     }
 
     private enum CodingKeys: String, CodingKey {
         case queueId, documentId, blobId, filename, contentType, sha256Base64, disposition, retainLocal
-        case numBytes, status, attempts, nextAttemptAt, createdAt, updatedAt, lastError, lastErrorCode, destination
+        case numBytes, status, attempts, nextAttemptAt, createdAt, updatedAt, lastError, lastErrorCode, destination, tags
     }
 
     /// Tolerant, as JS `hydrateUploadsForIdentity` is: unknown keys are
@@ -743,15 +790,17 @@ struct PersistedUploadRecord: Codable, Sendable, Equatable {
         lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
         lastErrorCode = try c.decodeIfPresent(String.self, forKey: .lastErrorCode)
         destination = try? c.decodeIfPresent(UploadDestination.self, forKey: .destination)
+        tags = try? c.decodeIfPresent([String].self, forKey: .tags)
     }
 }
 
 /// The JS record's `destination`: `{ kind: "agent-session", sessionId }` for
-/// a session upload, `{ kind: "db3", documentId }` for a db3 upload. A
-/// `document` destination is read but never written, and an unknown kind
-/// reads as one.
+/// a session upload, `{ kind: "db3", documentId }` for a db3 upload,
+/// `{ kind: "bucket", bucketId }` for a bucket upload (the bucket as the
+/// caller named it). A `document` destination is read but never written, and
+/// an unknown kind reads as one.
 extension UploadDestination: Codable {
-    private enum CodingKeys: String, CodingKey { case kind, sessionId, documentId }
+    private enum CodingKeys: String, CodingKey { case kind, sessionId, documentId, bucketId }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -761,6 +810,8 @@ extension UploadDestination: Codable {
             self = .agentSession(try c.decode(String.self, forKey: .sessionId))
         case "db3":
             self = .db3(try c.decode(String.self, forKey: .documentId))
+        case "bucket":
+            self = .bucket(try c.decode(String.self, forKey: .bucketId))
         default:
             self = .document
         }
@@ -777,6 +828,9 @@ extension UploadDestination: Codable {
         case .agentSession(let sessionId):
             try c.encode("agent-session", forKey: .kind)
             try c.encode(sessionId, forKey: .sessionId)
+        case .bucket(let bucketId):
+            try c.encode("bucket", forKey: .kind)
+            try c.encode(bucketId, forKey: .bucketId)
         }
     }
 }

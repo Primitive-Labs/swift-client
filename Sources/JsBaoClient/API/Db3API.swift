@@ -438,8 +438,8 @@ public final class Db3API: @unchecked Sendable {
 
     // MARK: - Lifecycle
 
-    private static func path(_ db3Id: String, _ rest: String = "") -> String {
-        "/db3/\(URLEncoding.encodeComponent(db3Id))\(rest)"
+    private static func path(_ db3Id: String, _ rest: String = "") throws -> String {
+        "/db3/\(try URLEncoding.pathSegment(db3Id, name: "db3Id"))\(rest)"
     }
 
     /// Create a db3 and answer it.
@@ -547,6 +547,7 @@ public final class Db3API: @unchecked Sendable {
         metadata: JSONValue? = nil,
         allowUnknownType: Bool
     ) async throws -> Db3Info {
+        if let refusal = Self.tagRefusal(method: "client.db3.create", tags: tags) { throw refusal }
         if let refusal = client?.db3KnownTypes.refusal(
             method: "client.db3.create", type: type, allowUnknownType: allowUnknownType, archivedRefuses: true
         ) {
@@ -648,6 +649,7 @@ public final class Db3API: @unchecked Sendable {
         metadata: JSONValue? = nil,
         localOnly: Bool
     ) async throws -> Db3Info {
+        if let refusal = Self.tagRefusal(method: "client.db3.create", tags: tags) { throw refusal }
         guard localOnly else {
             return try await create(title: title, type: type, sync: sync, custodian: custodian, tags: tags, metadata: metadata)
         }
@@ -685,6 +687,19 @@ public final class Db3API: @unchecked Sendable {
             throw JsBaoError(code: .invalidArgument, message: "client.db3.create: there is no signed-in user to hold the db3")
         }
         return try await client.createLocalOnlyDb3(ULID.generate(), title: title, tags: tags, metadata: metadata, type: type)
+    }
+
+    /// The refusal of a db3 create whose `tags` break the db3 tag rule
+    /// (``Db3TagRule``): `.invalidArgument`, `details["tag"]` the first such
+    /// tag, before anything is sent or kept. `nil` when every tag meets it.
+    static func tagRefusal(method: String, tags: [String]?) -> JsBaoError? {
+        guard let tags else { return nil }
+        for tag in tags {
+            if let violation = Db3TagRule.violation(tag) {
+                return JsBaoError(code: .invalidArgument, message: "\(method): \(violation)", details: ["tag": .string(tag)])
+            }
+        }
+        return nil
     }
 
     /// A refused create's `Db3CreateFailedEvent`; `id` names a client-minted id.
@@ -1021,6 +1036,7 @@ public final class Db3API: @unchecked Sendable {
     ///   `untypedDb3Create = "admins"` for an untyped db3).
     /// - Stability: beta
     public func getOrCreateWithAlias(_ options: Db3GetOrCreateWithAliasOptions) async throws -> Db3GetOrCreateWithAliasResult {
+        if let refusal = Self.tagRefusal(method: "client.db3.getOrCreateWithAlias", tags: options.tags) { throw refusal }
         if let refusal = client?.db3KnownTypes.refusal(
             method: "client.db3.getOrCreateWithAlias", type: options.type, allowUnknownType: options.allowUnknownType, archivedRefuses: false
         ) {
@@ -1145,6 +1161,46 @@ public final class Db3API: @unchecked Sendable {
     public func getAppAccess(_ db3Id: String) async throws -> Db3AppAccess {
         try await awaitCreate(db3Id)
         return try await transport.request(method: .get, path: Self.path(db3Id, "/app-access"))
+    }
+
+    /// One page of the collections a db3 is in. An app owner or admin sees
+    /// every one; any other member sees only the collections they are a
+    /// direct member of, the ones `client.collections.list` answers them. A
+    /// page can hold fewer items than `limit`, or none, while `hasMore` is
+    /// true: pass `nextCursor` back until `hasMore` is false.
+    ///
+    /// Waits first for a pending create of the db3 to commit: throws `.pendingCreate`
+    /// offline or after 30 seconds, or the create's refusal (see ``Db3API``).
+    ///
+    /// ```swift
+    /// var names: [String] = []
+    /// var page = try await client.db3.listCollections(db3Id, options: PaginationOptions(limit: 50))
+    /// while true {
+    ///     names.append(contentsOf: page.items.map(\.name))
+    ///     guard page.hasMore, let cursor = page.nextCursor else { break }
+    ///     page = try await client.db3.listCollections(db3Id, options: PaginationOptions(limit: 50, cursor: cursor))
+    /// }
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - db3Id: The db3.
+    ///   - options: The page size (default 50, at most 200) and the cursor of the page before.
+    /// - Stability: beta
+    public func listCollections(_ db3Id: String, options: PaginationOptions? = nil) async throws -> PaginatedResult<Db3CollectionInfo> {
+        try await awaitCreate(db3Id)
+        var query = URLQuery()
+        if let limit = options?.limit { query.append("limit", limit) }
+        query.appendIfPresent("cursor", options?.cursor)
+        let page: Db3CollectionPage = try await transport.request(
+            method: .get, path: try Self.path(db3Id, "/collections") + query.queryString
+        )
+        return PaginatedResult(items: page.items, nextCursor: page.nextCursor, hasMore: page.hasMore)
+    }
+
+    private struct Db3CollectionPage: Decodable, Sendable {
+        let items: [Db3CollectionInfo]
+        let hasMore: Bool?
+        let nextCursor: String?
     }
 
     /// Grant every current and future member of the app a level on a db3, or
@@ -1290,7 +1346,7 @@ public final class Db3API: @unchecked Sendable {
     /// ```swift
     /// let blobs = client.db3.blobs(db3Id)
     /// let uploaded = try await blobs.upload(data: data, options: BlobUploadSourceOptions(filename: "notes.txt"))
-    /// let url = blobs.downloadUrl(blobId: uploaded.blobId, disposition: .inline)
+    /// let url = try blobs.downloadUrl(blobId: uploaded.blobId, disposition: .inline)
     /// ```
     ///
     /// - Parameter db3Id: The db3.
@@ -1446,10 +1502,11 @@ public final class Db3API: @unchecked Sendable {
         _ db3Id: String, model: String, filter: [String: JSONValue],
         limit: Int? = nil, cursor: String? = nil, requestId: String? = nil
     ) async throws -> Db3WriteWhereResult {
+        let target = try Self.path(db3Id, "/records/\(URLEncoding.pathSegment(model, name: "model"))/delete-where")
         try await awaitCreate(db3Id)
         return try await transport.request(
             method: .post,
-            path: Self.path(db3Id, "/records/\(URLEncoding.encodeComponent(model))/delete-where"),
+            path: target,
             body: WriteWhereBody(filter: filter, data: nil, limit: limit, cursor: cursor, requestId: requestId)
         )
     }
@@ -1483,10 +1540,11 @@ public final class Db3API: @unchecked Sendable {
         _ db3Id: String, model: String, filter: [String: JSONValue], data: [String: JSONValue],
         limit: Int? = nil, cursor: String? = nil, requestId: String? = nil
     ) async throws -> Db3WriteWhereResult {
+        let target = try Self.path(db3Id, "/records/\(URLEncoding.pathSegment(model, name: "model"))/patch-where")
         try await awaitCreate(db3Id)
         return try await transport.request(
             method: .post,
-            path: Self.path(db3Id, "/records/\(URLEncoding.encodeComponent(model))/patch-where"),
+            path: target,
             body: WriteWhereBody(filter: filter, data: data, limit: limit, cursor: cursor, requestId: requestId)
         )
     }
@@ -1581,13 +1639,45 @@ public struct Db3IndexOrigin: Sendable, Equatable, Decodable {
 
 /// What a db3 index is: `.scalar` for a field index (or a unique constraint
 /// over several fields), `.members` for a string-set field's member index,
-/// `.text` for a full-text index that answers `$search`. A kind no side of the
-/// db3 builds is refused with `DB3_INDEX_PLACEMENT_UNSUPPORTED`.
-public enum Db3IndexKind: String, Sendable, Equatable, Codable, CaseIterable {
-    case scalar
-    case members
-    case text
-    case vector
+/// `.text` for a full-text index that answers `$search`, `.vector` for a
+/// vector index that answers `$near`, `.geo` for a geo field's index. A kind
+/// no side of the db3 builds is refused with `DB3_INDEX_PLACEMENT_UNSUPPORTED`.
+///
+/// A kind is a name, not a closed set: a listing entry of a kind this client
+/// does not know decodes as a value whose `rawValue` is the server's string,
+/// and a device builds nothing for it. A `switch` over a kind needs a
+/// `default`:
+///
+/// ```swift
+/// switch index.kind {
+/// case .text: print("full text")
+/// case .vector: print("nearest neighbours")
+/// default: print(index.kind.rawValue)
+/// }
+/// ```
+public struct Db3IndexKind: RawRepresentable, Sendable, Hashable, Codable, CaseIterable, CustomStringConvertible {
+    /// The kind's name as the server spells it.
+    public let rawValue: String
+
+    /// The kind named `rawValue`, known to this client or not.
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    /// A field index, or a unique constraint over several fields.
+    public static let scalar = Db3IndexKind(rawValue: "scalar")
+    /// A string-set field's member index.
+    public static let members = Db3IndexKind(rawValue: "members")
+    /// A full-text index that answers `$search`.
+    public static let text = Db3IndexKind(rawValue: "text")
+    /// A vector index that answers `$near`.
+    public static let vector = Db3IndexKind(rawValue: "vector")
+    /// A geo field's index.
+    public static let geo = Db3IndexKind(rawValue: "geo")
+
+    /// The kinds this client knows; a kind decoded from the server may be another.
+    public static let allCases: [Db3IndexKind] = [.scalar, .members, .text, .vector, .geo]
+
+    /// The raw value.
+    public var description: String { rawValue }
 }
 
 /// Where a db3 index lives: `server` (the db3's server-side reads use it),
@@ -1719,7 +1809,8 @@ public struct Db3Index: Sendable, Equatable, Decodable {
     /// `idx_records_<model>_<field>` for a field's shared index,
     /// `idx_uc_<model>_<constraint>` for a declared compound constraint,
     /// `idx_named_<model>_<name>` for one registered with a name,
-    /// `idx_members_<model>_<field>` for a string-set field's member index.
+    /// `idx_members_<model>_<field>` for a string-set field's member index,
+    /// `idx_geo_<model>_<field>` for a geo index.
     /// - Stability: beta
     public let name: String
     /// The model whose records the index covers.
@@ -1765,9 +1856,15 @@ public struct Db3Index: Sendable, Equatable, Decodable {
     /// uploaded one; `nil` before, and for any other index.
     /// - Stability: beta
     public let annModel: Db3IndexAnnModel?
+    /// A geo index the server keeps (`.server` or `.both`): how many live
+    /// records of the model it leaves out because the field holds no point,
+    /// a record whose field is empty included. `nil` on a geo index placed
+    /// `.device` and on every other kind.
+    /// - Stability: beta
+    public let skipped: Int?
 
     private enum CodingKeys: String, CodingKey {
-        case name, model, fields, unique, members, origins, kind, on, text, vector, generation, revision, annModel
+        case name, model, fields, unique, members, origins, kind, on, text, vector, generation, revision, annModel, skipped
     }
 
     public init(from decoder: Decoder) throws {
@@ -1788,6 +1885,7 @@ public struct Db3Index: Sendable, Equatable, Decodable {
         generation = try container.decodeIfPresent(Int.self, forKey: .generation)
         revision = try container.decodeIfPresent(Int.self, forKey: .revision)
         annModel = try container.decodeIfPresent(Db3IndexAnnModel.self, forKey: .annModel)
+        skipped = try container.decodeIfPresent(Int.self, forKey: .skipped)
     }
 }
 
@@ -1986,7 +2084,9 @@ public struct Db3TextIndex: Sendable, Equatable, Decodable {
 /// member index) or `.device`; a `unique` index needs `.server` or `.both`, a
 /// text index `.device`, and on a db3 that lives only on this device every
 /// index is on the device. A placement changes by dropping the index and
-/// registering it again.
+/// registering it again. `kind: .geo` on one field the model declares `geo`
+/// registers its geo index, placed `.both` when `on` is `nil`; it takes no
+/// `unique` or `name`, and one the server keeps lists `skipped`.
 ///
 /// ```swift
 /// try await client.db3.indexes.register(db3Id, Db3IndexRegistration(model: "Note", field: "email"))
@@ -2002,6 +2102,7 @@ public struct Db3TextIndex: Sendable, Equatable, Decodable {
 ///     db3Id, Db3IndexRegistration(model: "Note", fields: ["title", "body"], kind: .text, on: .device,
 ///                                 text: Db3TextIndexOptions(weights: ["title": 3]))
 /// )
+/// try await client.db3.indexes.register(db3Id, Db3IndexRegistration(model: "Place", field: "location", kind: .geo))
 /// ```
 public struct Db3IndexRegistration: Sendable, Encodable {
     /// - Stability: beta
@@ -2246,8 +2347,8 @@ public final class Db3IndexesAPI: Sendable {
     private struct Listed: Decodable, Sendable { let indexes: [Db3Index] }
     private struct Registered: Decodable, Sendable { let index: Db3Index }
 
-    private static func path(_ db3Id: String) -> String {
-        "/db3/\(URLEncoding.encodeComponent(db3Id))/indexes"
+    private static func path(_ db3Id: String) throws -> String {
+        "/db3/\(try URLEncoding.pathSegment(db3Id, name: "db3Id"))/indexes"
     }
 
     /// Every index on the db3's records, sorted by name. Needs read access.
@@ -2297,8 +2398,9 @@ public final class Db3IndexesAPI: Sendable {
     /// - Stability: beta
     public func drop(_ db3Id: String, name: String) async throws {
         if let local = await localDoor(db3Id) { return try await local.drop(db3Id, name) }
+        let target = "\(try Self.path(db3Id))/\(try URLEncoding.pathSegment(name, name: "name"))"
         try await awaitCreate(db3Id)
-        try await transport.send(method: .delete, path: "\(Self.path(db3Id))/\(URLEncoding.encodeComponent(name))")
+        try await transport.send(method: .delete, path: target)
         try await applyLocally(db3Id)
     }
 
@@ -2434,6 +2536,7 @@ public final class Db3IndexesAPI: Sendable {
     ///   - name: The vector index's name, as ``list(_:)`` answers it.
     public func fetchModel(_ db3Id: String, name: String) async throws -> Db3IndexModel {
         try await refuseLocalOnlyModel(db3Id, "client.db3.indexes.fetchModel")
+        try Self.checkModelSegments(db3Id, name)
         try await awaitCreate(db3Id)
         let fetched = try await models.fetch(db3Id, name)
         guard let trainedAt = RecordLogVectorModelCheck.date(fetched.trainedAt) else {
@@ -2467,6 +2570,7 @@ public final class Db3IndexesAPI: Sendable {
     /// - Returns: The index as it now is, listing its `annModel`.
     public func uploadModel(_ db3Id: String, name: String, bytes: Data, upload: Db3IndexModelUpload) async throws -> Db3Index {
         try await refuseLocalOnlyModel(db3Id, "client.db3.indexes.uploadModel")
+        try Self.checkModelSegments(db3Id, name)
         try await awaitCreate(db3Id)
         let index = try await models.upload(db3Id, name, bytes: bytes, Db3IndexModelHttp.Metadata(
             generation: upload.generation, revision: upload.revision, rows: upload.rows,
@@ -2497,10 +2601,19 @@ public final class Db3IndexesAPI: Sendable {
     @discardableResult
     public func deleteModel(_ db3Id: String, name: String) async throws -> Db3IndexModelDeletion {
         try await refuseLocalOnlyModel(db3Id, "client.db3.indexes.deleteModel")
+        try Self.checkModelSegments(db3Id, name)
         try await awaitCreate(db3Id)
         let deleted = try await models.delete(db3Id, name)
         try await applyLocally(db3Id)
         return Db3IndexModelDeletion(ok: deleted.ok, name: deleted.name, revision: deleted.revision)
+    }
+
+    /// Refuse a dot-only db3 id or index name (`.invalidArgument`) before the
+    /// wait for a pending create, which can commit it: the model routes build
+    /// both into their path.
+    private static func checkModelSegments(_ db3Id: String, _ name: String) throws {
+        _ = try URLEncoding.pathSegment(db3Id, name: "db3Id")
+        _ = try URLEncoding.pathSegment(name, name: "name")
     }
 
     /// `date` as the model routes carry it: ISO 8601 with milliseconds, in UTC, as JavaScript's `toISOString()` writes it.
@@ -2551,14 +2664,15 @@ public final class Db3AliasesAPI: @unchecked Sendable {
     ///   on this device; `HttpError` 409 `NOT_A_DB3`, 404 `DB3_NOT_FOUND`.
     /// - Stability: beta
     public func set(_ params: SetAliasParams) async throws -> DocumentAliasInfo {
+        let scope = try URLEncoding.pathSegment(params.scope.rawValue, name: "scope")
+        let encodedKey = try URLEncoding.pathSegment(params.aliasKey, name: "aliasKey")
         try await awaitCreate(params.documentId)
-        let encodedKey = URLEncoding.encodeComponent(params.aliasKey)
         var body: [String: JSONValue] = ["documentId": .string(params.documentId)]
         if let userId = params.userId { body["userId"] = .string(userId) }
         if params.mustNotExist == true { body["mustNotExist"] = .bool(true) }
         return try await transport.request(
             method: .put,
-            path: "/db3-aliases/\(params.scope.rawValue)/\(encodedKey)",
+            path: "/db3-aliases/\(scope)/\(encodedKey)",
             body: JSONValue.object(body)
         )
     }
@@ -2571,8 +2685,9 @@ public final class Db3AliasesAPI: @unchecked Sendable {
     ///   that is not a db3, 403 `DOC_ACCESS_DENIED` when the caller cannot read it.
     /// - Stability: beta
     public func resolve(_ params: AliasRef) async throws -> Db3AliasResolution? {
-        let encodedKey = URLEncoding.encodeComponent(params.aliasKey)
-        var path = "/db3-aliases/\(params.scope.rawValue)/\(encodedKey)"
+        let scope = try URLEncoding.pathSegment(params.scope.rawValue, name: "scope")
+        let encodedKey = try URLEncoding.pathSegment(params.aliasKey, name: "aliasKey")
+        var path = "/db3-aliases/\(scope)/\(encodedKey)"
         if params.scope == .user, let userId = params.userId {
             var query = URLQuery()
             query.append("userId", userId)
@@ -2593,8 +2708,9 @@ public final class Db3AliasesAPI: @unchecked Sendable {
     ///   that is not a db3, which is kept.
     /// - Stability: beta
     public func delete(_ params: AliasRef) async throws {
-        let encodedKey = URLEncoding.encodeComponent(params.aliasKey)
-        var path = "/db3-aliases/\(params.scope.rawValue)/\(encodedKey)"
+        let scope = try URLEncoding.pathSegment(params.scope.rawValue, name: "scope")
+        let encodedKey = try URLEncoding.pathSegment(params.aliasKey, name: "aliasKey")
+        var path = "/db3-aliases/\(scope)/\(encodedKey)"
         if params.scope == .user, let userId = params.userId {
             var query = URLQuery()
             query.append("userId", userId)
@@ -2720,10 +2836,11 @@ extension Db3API {
     ///   ``Db3ClearError/clearApplyPending(_:)`` as above.
     /// - Stability: experimental
     public func clearModel(_ db3Id: String, model: String, drop: Bool = false) async throws -> Db3ClearResult {
+        let target = try Self.path(db3Id, "/records/\(URLEncoding.pathSegment(model, name: "model"))/clear")
         try await awaitCreate(db3Id)
         let result: Db3ClearResult = try await transport.request(
             method: .post,
-            path: Self.path(db3Id, "/records/\(URLEncoding.encodeComponent(model))/clear"),
+            path: target,
             body: drop ? JSONValue.object(["drop": true]) : JSONValue.object([:])
         )
         try await db3AwaitClearApplied(result, db3Id: db3Id, cursor: client?.db3AppliedCursor(db3Id))

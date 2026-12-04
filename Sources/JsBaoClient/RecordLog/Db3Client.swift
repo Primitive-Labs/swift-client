@@ -10,7 +10,13 @@ extension JsBaoClient {
     /// The lifecycle's deps over this client. Every closure holds the client weakly.
     func makeDb3LifecycleDeps() -> Db3LifecycleDeps {
         Db3LifecycleDeps(
-            emit: { [weak self] payload in self?.eventEmitter.emitErased(payload) },
+            emit: { [weak self] payload in
+                guard let self else { return }
+                // A db3 that is gone or evicted loses its blobs' local copies,
+                // scheduled before the event reaches the app.
+                self.blobManager.dropLocalCopies(onDb3Loss: payload)
+                self.eventEmitter.emitErased(payload)
+            },
             socketUp: { [weak self] in
                 guard let self else { return false }
                 return self.wsManager.isSocketOpen && self.networkingAllowed()
@@ -564,7 +570,8 @@ extension JsBaoClient {
     /// A bound db3's marks, read from its store now; `nil` until its models
     /// are attached to the binding, when no query can read it yet, and while
     /// the binding is the previous user's (another user's token was applied
-    /// and `rebindUserScopedStorage()` has not released it yet).
+    /// and the client's rebind of its user-scoped storage has not released it
+    /// yet).
     func db3SyncMarks(_ documentId: String) -> Db3SyncMarks? {
         guard !db3IdentityOutgoing,
               let binding = recordLogBinding(documentId), !binding.isClosed, binding.attached else { return nil }
@@ -689,8 +696,8 @@ extension JsBaoClient {
     }
 
     /// Whether the db3s bound here are a previous user's: the signed-in user
-    /// is not the one the user-scoped storage was bound for, and
-    /// `rebindUserScopedStorage()` has not run since.
+    /// is not the one the user-scoped storage was bound for, and the client's
+    /// rebind of it has not run since.
     var db3IdentityOutgoing: Bool {
         let scoped = documentManager.userId
         guard !scoped.isEmpty, let signedIn = authController.getUserId(), !signedIn.isEmpty else { return false }

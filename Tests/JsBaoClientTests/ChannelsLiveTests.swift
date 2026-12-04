@@ -51,7 +51,7 @@ final class ChannelsLiveTests: XCTestCase {
         let result: FunctionResult<JSONValue> = try await client.functions.invoke(
             functionKey, input: input, timeout: generousTimeout
         )
-        XCTAssertEqual(result.status, "completed", "\(String(describing: result.error))")
+        XCTAssertEqual(result.status, "completed", "\(String(describing: result.failure))")
         return try XCTUnwrap(result.output)
     }
 

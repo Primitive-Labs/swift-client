@@ -376,8 +376,9 @@ func planRecordLogRecordWrites(_ input: RecordLogRecordWriteInput) -> [RecordLog
     for (key, value) in input.data where key != "id" {
         var change = RecordLogMemberChanges()
         switch value {
-        case .string, .number, .bool, .vector:
-            // A vector arrives here as its base64 (`DocumentRecords` encodes it).
+        case .string, .number, .bool, .vector, .other:
+            // A vector arrives here as its base64 (`DocumentRecords` encodes it);
+            // a catch-all value as its JSON, judged by the field's declared type.
             fields[key] = value.json
             continue
         case .null:
@@ -506,6 +507,16 @@ func recordLogLocalRefusal(
     )
 }
 
+/// Why a catch-all value of `type` cannot be written to `field`, or `nil`
+/// for `geo`, the one catch-all type this client writes. Every write path
+/// asks before it reads the value's JSON, so a value of another type is
+/// refused `.documentEntryInvalid` naming its type, never taken for a point
+/// or a scalar because its JSON looks like one (#6583).
+func recordLogUnwrittenTypeProblem(model: String, id: String, field: String, type: String) -> String? {
+    guard type != PrimitiveFieldType.geo.rawValue else { return nil }
+    return "Cannot save \(model) \(id): field \"\(field)\" holds a value of type \"\(type)\", which this client does not write."
+}
+
 /// Refuse an entry the room would not take, before anything commits: a field
 /// `recordLogReservedFieldProblem` reserves (`type`, a leading `_`, or a name
 /// that breaks a generated model on either client), a model or field name
@@ -514,10 +525,20 @@ func recordLogLocalRefusal(
 /// not finite or an integer outside ±2^53 (`.documentEntryInvalid`), or
 /// an entry whose JSON is over 1 MiB (`.documentEntryTooLarge`). The refusal
 /// is reported through `report` with the one write it refused, then thrown.
+/// Which fields of a db3 are geo, as a write's entry check is told
+/// (``RecordLogDocumentBinding/isGeoField(model:field:)``); a struct so a
+/// trailing closure still names the check's `report`.
+struct RecordLogGeoFields {
+    /// Whether a model's stored field is declared geo.
+    let isGeo: (String, String) -> Bool
+}
+
 func assertRecordLogEntry(
     documentId: String, mutations: [RecordLogMutation], upsertOn: String? = nil,
+    geoFields: RecordLogGeoFields? = nil,
     report: ((DocumentWriteRefusedEvent) -> Void)? = nil
 ) throws {
+    let geoField = geoFields?.isGeo
     guard let m = mutations.first else { return }
     var error: JsBaoError?
     func invalid(_ mutation: RecordLogMutation, _ problem: String) -> JsBaoError {
@@ -547,6 +568,10 @@ func assertRecordLogEntry(
         let place = { (i: Int) in i == 0 ? "m" : "also[\(i - 1)]" }
         error = invalid(mutation, "\(place(at)) increments \(field), which \(place(absolute.at)) of the same entry assigns")
     }
+    // A known geo field takes null or a point, never an increment or a string-set change (#6582).
+    if error == nil, let geoField, let problem = GeoRule.mutationsProblem(mutations, geoField) {
+        error = JsBaoError(code: .db3GeoInvalid, message: problem, details: ["documentId": .string(documentId), "scope": "local"])
+    }
     for (at, mutation) in mutations.enumerated() where error == nil {
         let names = Array((mutation.fields ?? [:]).keys).sorted() + Array((mutation.stringSetDeltas ?? [:]).keys).sorted()
         if let reserved = names.lazy.compactMap(recordLogReservedFieldProblem).first {
@@ -557,7 +582,7 @@ func assertRecordLogEntry(
             )
             break
         }
-        if let rule = RecordLogValues.ruleProblem(mutation) {
+        if let rule = RecordLogValues.ruleProblem(mutation, geoField: geoField) {
             error = JsBaoError(
                 code: .documentEntryInvalid,
                 message: "Cannot save \(mutation.model) \(mutation.id): \(rule).",

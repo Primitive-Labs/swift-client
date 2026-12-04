@@ -40,9 +40,13 @@ public struct ResourceSettings: Codable, Sendable, Equatable {
 /// Metadata for a single group. Mirrors JS `GroupInfo`.
 public struct GroupInfo: Decodable, Sendable, Equatable {
     public let appId: String
-    /// The group's stored type.
+    // DEPRECATED(#4718): the fallback goes when the server stops sending groupType.
+    let groupTypeSent: String?
+    /// The group's stored type; `""` when the server does not send it.
     @available(*, deprecated, message: "Groups are addressed by groupId alone. Removed by #4718.")
-    public let groupType: String
+    public var groupType: String {
+        groupTypeSent ?? ""
+    }
     public let groupId: String
     public let name: String
     public let description: String?
@@ -55,6 +59,12 @@ public struct GroupInfo: Decodable, Sendable, Equatable {
     public let createdAt: String
     public let createdBy: String
     public let modifiedAt: String
+
+    private enum CodingKeys: String, CodingKey {
+        case appId
+        case groupTypeSent = "groupType"
+        case groupId, name, description, memberCount, custodian, settings, createdAt, createdBy, modifiedAt
+    }
 }
 
 /// A member of a group. Mirrors JS `GroupMemberInfo`.
@@ -66,7 +76,12 @@ public struct GroupMemberInfo: Decodable, Sendable, Equatable {
     /// that predates roles.
     public let role: String?
     public let addedAt: String?
-    public let addedBy: String
+    // DEPRECATED(#4718): the fallback goes when the server stops sending addedBy.
+    let addedBySent: String?
+    /// Who added the member; `""` when the server does not send it.
+    public var addedBy: String {
+        addedBySent ?? ""
+    }
     public let userName: String?
     public let userEmail: String?
     /// The member's avatar URL. Only populated when the member was fetched
@@ -74,6 +89,12 @@ public struct GroupMemberInfo: Decodable, Sendable, Equatable {
     /// the user has no avatar, or the membership is orphaned (the user no
     /// longer exists). Absent from the default (no-`include`) response.
     public let avatarUrl: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case userId, role, addedAt
+        case addedBySent = "addedBy"
+        case userName, userEmail, avatarUrl
+    }
 }
 
 /// Optional joins for `GroupsAPI.listMembers`. Mirrors the JS client's
@@ -89,7 +110,12 @@ public enum GroupMemberInclude: String, Sendable {
 /// Mirrors JS `GroupMembershipInfo`. `name`/`description` are joined from
 /// the group record at call time.
 public struct GroupMembershipInfo: Decodable, Sendable, Equatable {
-    public let groupType: String
+    // DEPRECATED(#4718): the fallback goes when the server stops sending groupType.
+    let groupTypeSent: String?
+    /// The group's stored type; `""` when the server does not send it.
+    public var groupType: String {
+        groupTypeSent ?? ""
+    }
     public let groupId: String
     /// Display name of the group (joined from the group record at call time).
     public let name: String
@@ -99,7 +125,18 @@ public struct GroupMembershipInfo: Decodable, Sendable, Equatable {
     /// group's stored collection role, or `nil`.
     public let role: String?
     public let addedAt: String?
-    public let addedBy: String
+    // DEPRECATED(#4718): the fallback goes when the server stops sending addedBy.
+    let addedBySent: String?
+    /// Who added the user; `""` when the server does not send it.
+    public var addedBy: String {
+        addedBySent ?? ""
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case groupTypeSent = "groupType"
+        case groupId, name, description, role, addedAt
+        case addedBySent = "addedBy"
+    }
 }
 
 /// A document a group has access to. Mirrors JS `GroupDocumentInfo`.
@@ -306,7 +343,17 @@ public struct DirectGroupAdd: Decodable, Sendable, Equatable {
     /// holds). `nil` for a platform-managed system group (`_col-*`).
     public let role: GroupRole?
     public let addedAt: String?
-    public let addedBy: String
+    // DEPRECATED(#4718): the fallback goes when the server stops sending addedBy.
+    let addedBySent: String?
+    /// Who added the member; `""` when the server does not send it.
+    public var addedBy: String {
+        addedBySent ?? ""
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case status, userId, userName, userEmail, role, addedAt
+        case addedBySent = "addedBy"
+    }
 }
 
 /// Result of a deferred group add — the email does not yet map to an app
@@ -324,7 +371,12 @@ public struct DeferredGroupAdd: Decodable, Sendable, Equatable {
     public let appInvitationCreated: Bool
     public let deferredId: String
     public let expiresAt: String
-    public let groupType: String
+    // DEPRECATED(#4718): the fallback goes when the server stops sending groupType.
+    let groupTypeSent: String?
+    /// The group's stored type; `""` when the server does not send it.
+    public var groupType: String {
+        groupTypeSent ?? ""
+    }
     public let groupId: String
     /// The role the invitee receives when they sign up. `nil` for a
     /// platform-managed system group (`_col-*`).
@@ -334,6 +386,12 @@ public struct DeferredGroupAdd: Decodable, Sendable, Equatable {
     /// Tokenized accept token; combine with your app's accept-page URL.
     /// May be `null`.
     public let inviteToken: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case status, email, appInvitationCreated, deferredId, expiresAt
+        case groupTypeSent = "groupType"
+        case groupId, role, invitationId, inviteToken
+    }
 }
 
 /// Result of `addMember` — either a direct or a deferred add, distinguished

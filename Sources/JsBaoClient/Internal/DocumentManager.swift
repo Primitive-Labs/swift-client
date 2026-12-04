@@ -3854,7 +3854,7 @@ public final class DocumentManager: @unchecked Sendable {
             pendingCreates.removeAll()
             // The persisted records outlive this reset, so the in-memory set
             // is now behind what is on disk. Nothing else re-reads it for an
-            // unchanged user (`rebindUserScopedStorage` short-circuits on a
+            // unchanged user (the client's rebind short-circuits on a
             // matching id), which would strand those creates until the process
             // restarted — so say out loud that a reload is owed.
             localMetadataReloadPending = true

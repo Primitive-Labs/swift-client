@@ -22,7 +22,7 @@ public enum DefaultValue: Equatable, Hashable, Sendable {
             return s
         case let .scalar(.date(s)):
             return s
-        case .scalar(.stringset), .scalar(.json), .scalar(.vector):
+        case .scalar(.stringset), .scalar(.json), .scalar(.vector), .scalar(.other):
             // These field types don't serialize as primitive scalars on the
             // meta layer; js-bao has no precedent for them as defaults.
             return NSNull()

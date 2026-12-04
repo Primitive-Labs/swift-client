@@ -52,6 +52,7 @@ public struct ParityRecord: PrimitiveModel, PrimitiveRowDecodable, Equatable, Ha
         public let price: ParityRecord._StringFieldToken = .init("price")
         public let tags: ParityRecord._StringSetFieldToken = .init("tags")
         public let shipping: ParityRecord._JSONFieldToken = .init("shipping")
+        public let embedding: ParityRecord._VectorFieldToken = .init("embedding")
     }
 
     /// The model's field tokens.

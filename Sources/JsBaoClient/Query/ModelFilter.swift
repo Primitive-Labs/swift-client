@@ -247,3 +247,23 @@ public struct ModelJSONField<Model>: ModelFieldToken {
     /// The field is present (`true`) or absent (`false`): `["$exists": ...]`.
     public func exists(_ present: Bool = true) -> ModelFilter<Model> { .on(name, "$exists", .bool(present)) }
 }
+
+/// A `vector` field: only whether it is present. Its nearest neighbours are
+/// a `$near` search, which a filter wraps with ``ModelFilter/init(unchecked:)``.
+public struct ModelVectorField<Model>: ModelFieldToken {
+    public let name: String
+    public init(_ name: String) { self.name = name }
+
+    /// The field is present (`true`) or absent (`false`): `["$exists": ...]`.
+    public func exists(_ present: Bool = true) -> ModelFilter<Model> { .on(name, "$exists", .bool(present)) }
+}
+
+/// A `geo` field: only whether it is present, as the db3 query capability
+/// manifest lists it. A point is never compared or sorted.
+public struct ModelGeoField<Model>: ModelFieldToken {
+    public let name: String
+    public init(_ name: String) { self.name = name }
+
+    /// The field is present (`true`) or absent (`false`): `["$exists": ...]`.
+    public func exists(_ present: Bool = true) -> ModelFilter<Model> { .on(name, "$exists", .bool(present)) }
+}

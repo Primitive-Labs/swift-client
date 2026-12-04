@@ -21,6 +21,8 @@ public struct VectorNoteRecord: PrimitiveModel, PrimitiveRowDecodable, Equatable
     public struct Fields: Sendable {
         public let id: VectorNoteRecord._IdFieldToken = .init("id")
         public let title: VectorNoteRecord._StringFieldToken = .init("title")
+        public let embedding: VectorNoteRecord._VectorFieldToken = .init("embedding")
+        public let thumb: VectorNoteRecord._VectorFieldToken = .init("thumb")
     }
 
     /// The model's field tokens.

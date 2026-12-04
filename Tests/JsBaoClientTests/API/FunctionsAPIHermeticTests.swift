@@ -115,8 +115,7 @@ final class FunctionsAPIHermeticTests: XCTestCase {
         let result: Dynamic = try await api.invoke("greet", input: Self.noInput)
         XCTAssertEqual(result.status, "completed")
         XCTAssertEqual(result.output?["message"]?.stringValue, "hello Ada")
-        XCTAssertNil(result.error)
-        XCTAssertNil(result.errorCode)
+        XCTAssertNil(result.failure)
         XCTAssertEqual(
             result.limits,
             FunctionInvokeLimits(cpuMs: 5000, subRequests: 64, ratePerMinute: 1200)
@@ -125,15 +124,16 @@ final class FunctionsAPIHermeticTests: XCTestCase {
 
     /// A handler that threw is a settled invocation, not a thrown error. The
     /// sandbox ran, so `limits` is present on it too (edge case).
-    func testFailedEnvelopeDecodesErrorAndErrorCodeAndKeepsLimits() async throws {
+    func testFailedEnvelopeDecodesFailureAndKeepsLimits() async throws {
+        // #6272 — the server's one `failure` object in place of `error` /
+        // `errorCode`.
         let (api, _) = makeApi(json: """
-        {"status":"failed","error":"nope","errorCode":"FUNCTION_HANDLER_THREW",
+        {"status":"failed","failure":{"kind":"failed","code":"FUNCTION_THREW","message":"nope"},
          "limits":{"cpuMs":5000,"subRequests":64,"ratePerMinute":1200}}
         """)
         let result: Dynamic = try await api.invoke("boom", input: Self.noInput)
         XCTAssertEqual(result.status, "failed")
-        XCTAssertEqual(result.error, "nope")
-        XCTAssertEqual(result.errorCode, "FUNCTION_HANDLER_THREW")
+        XCTAssertEqual(result.failure, FunctionFailure(kind: "failed", code: "FUNCTION_THREW", message: "nope"))
         XCTAssertNil(result.output)
         XCTAssertEqual(result.limits?.cpuMs, 5000)
     }
@@ -145,7 +145,7 @@ final class FunctionsAPIHermeticTests: XCTestCase {
         XCTAssertEqual(result.status, "timeout")
         XCTAssertNil(result.output)
         XCTAssertNil(result.limits)
-        XCTAssertNil(result.error)
+        XCTAssertNil(result.failure)
     }
 
     /// Edge case: an `output` of JSON `null` is an ABSENT output on the typed

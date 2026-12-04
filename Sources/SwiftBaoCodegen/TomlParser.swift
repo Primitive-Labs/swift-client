@@ -43,6 +43,13 @@ enum CodegenError: Error, CustomStringConvertible {
     case invalidVectorField(model: String, field: String, reason: String)
     /// A unique constraint naming a vector field (#5225).
     case vectorInUniqueConstraint(model: String, constraint: String, field: String)
+    /// A `geo` field outside a db3 type file (#6583).
+    case geoFieldOutsideDb3Type(model: String, field: String)
+    /// A geo field carrying an option a point does not take (#6583);
+    /// `reason` is js-bao's sentence.
+    case invalidGeoField(model: String, field: String, reason: String)
+    /// A unique constraint naming a geo field (#6583).
+    case geoInUniqueConstraint(model: String, constraint: String, field: String)
     /// An `enforce_enum` that is not `true` or `false` (#5897): it never
     /// reads as enforcement off.
     case invalidEnforceEnum(model: String, field: String)
@@ -126,6 +133,12 @@ enum CodegenError: Error, CustomStringConvertible {
             return message
         case let .vectorInUniqueConstraint(model, constraint, field):
             return "[[models.\(model).unique_constraints]]: unique constraint \"\(constraint)\" names the vector field \"\(field)\", which cannot be unique"
+        case let .geoFieldOutsideDb3Type(model, field):
+            return "Model `\(model)` field `\(field)`: a geo field belongs to a db3 type (a schema with a [type] table); a document schema or a database type cannot declare one"
+        case let .invalidGeoField(model, field, reason):
+            return "Model `\(model)` field `\(field)`: \(reason)"
+        case let .geoInUniqueConstraint(model, constraint, field):
+            return "[[models.\(model).unique_constraints]]: unique constraint \"\(constraint)\" names the geo field \"\(field)\", which cannot be unique"
         }
     }
 }
@@ -479,10 +492,15 @@ enum TomlParser {
         ) {
             throw CodegenError.uniqueOnStringset(message: message)
         }
-        // A vector cannot be part of a unique key (#5225).
+        // A vector cannot be part of a unique key (#5225), nor a point (#6583).
         for c in constraints.sorted(by: { $0.name < $1.name }) {
             if let field = c.fields.first(where: { fields[$0]?.type == .vector }) {
                 throw CodegenError.vectorInUniqueConstraint(model: name, constraint: c.name, field: field)
+            }
+        }
+        for c in constraints.sorted(by: { $0.name < $1.name }) {
+            if let field = c.fields.first(where: { fields[$0]?.type == .geo }) {
+                throw CodegenError.geoInUniqueConstraint(model: name, constraint: c.name, field: field)
             }
         }
         let swiftName = try resolveSwiftName(
@@ -704,8 +722,14 @@ enum TomlParser {
         if type == .vector && !vectors {
             throw CodegenError.vectorFieldOutsideDb3Type(model: modelName, field: fieldName)
         }
+        if type == .geo && !vectors {
+            throw CodegenError.geoFieldOutsideDb3Type(model: modelName, field: fieldName)
+        }
         if let reason = vectorFieldProblem(table, type: typeLiteral) {
             throw CodegenError.invalidVectorField(model: modelName, field: fieldName, reason: reason)
+        }
+        if let reason = geoFieldProblem(table, type: type) {
+            throw CodegenError.invalidGeoField(model: modelName, field: fieldName, reason: reason)
         }
         // `storedAs`, strict or not, as js-bao's loader judges it.
         let storedAs = try storedAsOf(table, modelName: modelName, fieldName: fieldName)
@@ -812,6 +836,25 @@ enum TomlParser {
             // A flag set `false` is no option; `default = false` would write `false` into the vector.
             if ["indexed", "unique", "auto_assign"].contains(key), value.bool == false { continue }
             return "`\(key)` does not apply to a vector field"
+        }
+        return nil
+    }
+
+    /// What is wrong with a geo field's options, or `nil` (#6583): the rule
+    /// `JsBaoClient.TomlSchemaLoader` and js-bao's `geoFieldProblem` apply. A
+    /// geo field takes `required`, `deprecated`, `cleared` and `storedAs`; a
+    /// flag set `false` is no option.
+    private static func geoFieldProblem(_ table: TOMLTable, type: ParsedFieldType) -> String? {
+        guard type == .geo else { return nil }
+        let notOnAPoint: [(key: String, flag: Bool)] = [
+            ("indexed", true), ("unique", true), ("default", false), ("enum", false), ("enforce_enum", true),
+            ("auto_assign", true), ("auto_stamp", false), ("max_length", false), ("max_count", false),
+            ("dims", false), ("element", false),
+        ]
+        for (key, flag) in notOnAPoint {
+            guard let value = table[key] else { continue }
+            if flag, value.bool == false { continue }
+            return "`\(key)` does not apply to a geo field"
         }
         return nil
     }

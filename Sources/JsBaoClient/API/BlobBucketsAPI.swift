@@ -13,10 +13,37 @@ import Foundation
 /// detours.
 public final class BlobBucketsAPI: @unchecked Sendable {
     private let transport: any Transport
+    private let blobManager: BlobManager
 
-    /// Designated initializer — the typed transport spine.
+    /// Designated initializer — the typed transport spine. The blob objects
+    /// it hands out (`blobs(_:)`) use an upload queue and local copies of
+    /// their own; the client's `blobBuckets` shares the client's.
     public init(transport: any Transport) {
         self.transport = transport
+        self.blobManager = BlobManager(logger: createLogger(level: .error, scope: "blob-buckets"), transport: transport)
+    }
+
+    /// Over the client's blob manager, so a bucket's uploads join the
+    /// client's one queue and its copies the client's local copies.
+    init(transport: any Transport, blobManager: BlobManager) {
+        self.transport = transport
+        self.blobManager = blobManager
+    }
+
+    // MARK: - Bucket blob object
+
+    /// A bucket's blobs: upload (queued while offline), list, get, read
+    /// (local copy first), prefetch, delete and the upload queue, with the
+    /// methods of `client.db3.blobs(_:)`.
+    ///
+    /// ```swift
+    /// let blobs = client.blobBuckets.blobs("avatars")
+    /// let uploaded = try await blobs.upload(data: png, options: BucketBlobUploadOptions(contentType: "image/png"))
+    /// ```
+    /// - Parameter bucketIdOrKey: The bucket's id or key.
+    /// - Stability: beta
+    public func blobs(_ bucketIdOrKey: String) -> BucketBlobContext {
+        BucketBlobContext(bucket: bucketIdOrKey, transport: transport, blobManager: blobManager)
     }
 
     // MARK: - Bucket CRUD
