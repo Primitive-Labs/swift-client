@@ -60,7 +60,7 @@ final class FunctionCodegenLiveTests: XCTestCase {
         let result = try await greet(client).invoke(
             input: GreetInput(name: "Ada"), timeout: generousTimeout
         )
-        XCTAssertEqual(result.status, "completed", "\(String(describing: result.error))")
+        XCTAssertEqual(result.status, "completed", "\(String(describing: result.failure))")
         XCTAssertEqual(result.output?.greeting, "hello Ada")
     }
 
@@ -93,7 +93,7 @@ final class FunctionCodegenLiveTests: XCTestCase {
         let settled = try await sweep.waitFor(
             runId: started.runId, options: FunctionWaitOptions(timeout: 60)
         )
-        XCTAssertEqual(settled.status, "completed", "\(String(describing: settled.error))")
+        XCTAssertEqual(settled.status, "completed", "\(String(describing: settled.failure))")
         XCTAssertEqual(settled.output?.swept, 3)
 
         let status = try await sweep.getStatus(runId: started.runId)
@@ -121,11 +121,11 @@ final class FunctionCodegenLiveTests: XCTestCase {
 
         let note = nullableNote(client)
         let nulled = try await note.invoke(input: nil, timeout: generousTimeout)
-        XCTAssertEqual(nulled.status, "completed", "\(String(describing: nulled.error))")
+        XCTAssertEqual(nulled.status, "completed", "\(String(describing: nulled.failure))")
         XCTAssertEqual(nulled.output?.seen, "null")
 
         let stringed = try await note.invoke(input: "hi", timeout: generousTimeout)
-        XCTAssertEqual(stringed.status, "completed", "\(String(describing: stringed.error))")
+        XCTAssertEqual(stringed.status, "completed", "\(String(describing: stringed.failure))")
         XCTAssertEqual(stringed.output?.seen, "string")
     }
 }

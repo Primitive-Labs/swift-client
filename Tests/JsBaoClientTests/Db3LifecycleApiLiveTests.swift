@@ -265,4 +265,61 @@ final class Db3LifecycleApiLiveTests: XCTestCase {
         XCTAssertEqual(moved.custodian, "app")
         XCTAssertEqual(moved.id, db3.id)
     }
+
+    // MARK: - #6567 the collections a db3 is in
+
+    func testListCollectionsAnswersTheOwnerEveryCollectionAndAMemberTheirsOverSeveralPages() async throws {
+        let appId = live.app.appId
+        let ownerJWT = live.app.ownerJWT
+        let created = try await ctx.appRequest(method: "POST", appId: appId, path: "/db3", body: ["title": "Collected"], jwt: ownerJWT)
+        let db3Id = try XCTUnwrap(created["id"] as? String)
+        let stamp = UUID().uuidString.prefix(6).lowercased()
+        var names: [String: String] = [:]
+        for i in 0..<3 {
+            let name = "swift \(stamp) \(i)"
+            let collection = try await ctx.appRequest(method: "POST", appId: appId, path: "/collections", body: ["name": name], jwt: ownerJWT)
+            let collectionId = try XCTUnwrap(collection["collectionId"] as? String)
+            _ = try await ctx.appRequest(
+                method: "POST", appId: appId, path: "/collections/\(collectionId)/documents", body: ["documentId": db3Id], jwt: ownerJWT
+            )
+            names[collectionId] = name
+        }
+
+        let owner = try await live.client("owner", models: [Self.note])
+        let all = try await owner.db3.listCollections(db3Id)
+        XCTAssertFalse(all.hasMore)
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: all.items.map { ($0.collectionId, $0.name) }), names)
+        for item in all.items { XCTAssertNotNil(item.addedAt) }
+
+        var walked: [String] = []
+        var pages = 0
+        var page = try await owner.db3.listCollections(db3Id, options: PaginationOptions(limit: 2))
+        while true {
+            pages += 1
+            XCTAssertLessThanOrEqual(page.items.count, 2)
+            walked.append(contentsOf: page.items.map(\.collectionId))
+            guard page.hasMore else { break }
+            let cursor = try XCTUnwrap(page.nextCursor)
+            page = try await owner.db3.listCollections(db3Id, options: PaginationOptions(limit: 2, cursor: cursor))
+        }
+        XCTAssertGreaterThanOrEqual(pages, 2)
+        XCTAssertEqual(walked.sorted(), names.keys.sorted())
+
+        let member = try await ctx.createTestUser(appId: appId)
+        let joined = try XCTUnwrap(names.keys.sorted().first)
+        _ = try await ctx.appRequest(
+            method: "POST", appId: appId, path: "/collections/\(joined)/members",
+            body: ["userId": member.userId, "permission": "reader"], jwt: ownerJWT
+        )
+        let memberClient = try await live.client("member", models: [Self.note], token: member.jwt)
+        var seen: [Db3CollectionInfo] = []
+        var mine = try await memberClient.db3.listCollections(db3Id, options: PaginationOptions(limit: 2))
+        for _ in 0..<20 {
+            seen.append(contentsOf: mine.items)
+            guard mine.hasMore, let cursor = mine.nextCursor else { break }
+            mine = try await memberClient.db3.listCollections(db3Id, options: PaginationOptions(limit: 2, cursor: cursor))
+        }
+        XCTAssertEqual(seen.map(\.collectionId), [joined])
+        XCTAssertEqual(seen.first?.name, names[joined])
+    }
 }

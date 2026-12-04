@@ -1163,6 +1163,46 @@ public final class Db3API: @unchecked Sendable {
         return try await transport.request(method: .get, path: Self.path(db3Id, "/app-access"))
     }
 
+    /// One page of the collections a db3 is in. An app owner or admin sees
+    /// every one; any other member sees only the collections they are a
+    /// direct member of, the ones `client.collections.list` answers them. A
+    /// page can hold fewer items than `limit`, or none, while `hasMore` is
+    /// true: pass `nextCursor` back until `hasMore` is false.
+    ///
+    /// Waits first for a pending create of the db3 to commit: throws `.pendingCreate`
+    /// offline or after 30 seconds, or the create's refusal (see ``Db3API``).
+    ///
+    /// ```swift
+    /// var names: [String] = []
+    /// var page = try await client.db3.listCollections(db3Id, options: PaginationOptions(limit: 50))
+    /// while true {
+    ///     names.append(contentsOf: page.items.map(\.name))
+    ///     guard page.hasMore, let cursor = page.nextCursor else { break }
+    ///     page = try await client.db3.listCollections(db3Id, options: PaginationOptions(limit: 50, cursor: cursor))
+    /// }
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - db3Id: The db3.
+    ///   - options: The page size (default 50, at most 200) and the cursor of the page before.
+    /// - Stability: beta
+    public func listCollections(_ db3Id: String, options: PaginationOptions? = nil) async throws -> PaginatedResult<Db3CollectionInfo> {
+        try await awaitCreate(db3Id)
+        var query = URLQuery()
+        if let limit = options?.limit { query.append("limit", limit) }
+        query.appendIfPresent("cursor", options?.cursor)
+        let page: Db3CollectionPage = try await transport.request(
+            method: .get, path: try Self.path(db3Id, "/collections") + query.queryString
+        )
+        return PaginatedResult(items: page.items, nextCursor: page.nextCursor, hasMore: page.hasMore)
+    }
+
+    private struct Db3CollectionPage: Decodable, Sendable {
+        let items: [Db3CollectionInfo]
+        let hasMore: Bool?
+        let nextCursor: String?
+    }
+
     /// Grant every current and future member of the app a level on a db3, or
     /// remove that grant with `nil`. An app owner or admin only; refused on a
     /// sync-off db3 (`DB3_SYNC_OFF_NO_SHARING`).
@@ -1769,7 +1809,8 @@ public struct Db3Index: Sendable, Equatable, Decodable {
     /// `idx_records_<model>_<field>` for a field's shared index,
     /// `idx_uc_<model>_<constraint>` for a declared compound constraint,
     /// `idx_named_<model>_<name>` for one registered with a name,
-    /// `idx_members_<model>_<field>` for a string-set field's member index.
+    /// `idx_members_<model>_<field>` for a string-set field's member index,
+    /// `idx_geo_<model>_<field>` for a geo index.
     /// - Stability: beta
     public let name: String
     /// The model whose records the index covers.
@@ -1815,9 +1856,15 @@ public struct Db3Index: Sendable, Equatable, Decodable {
     /// uploaded one; `nil` before, and for any other index.
     /// - Stability: beta
     public let annModel: Db3IndexAnnModel?
+    /// A geo index the server keeps (`.server` or `.both`): how many live
+    /// records of the model it leaves out because the field holds no point,
+    /// a record whose field is empty included. `nil` on a geo index placed
+    /// `.device` and on every other kind.
+    /// - Stability: beta
+    public let skipped: Int?
 
     private enum CodingKeys: String, CodingKey {
-        case name, model, fields, unique, members, origins, kind, on, text, vector, generation, revision, annModel
+        case name, model, fields, unique, members, origins, kind, on, text, vector, generation, revision, annModel, skipped
     }
 
     public init(from decoder: Decoder) throws {
@@ -1838,6 +1885,7 @@ public struct Db3Index: Sendable, Equatable, Decodable {
         generation = try container.decodeIfPresent(Int.self, forKey: .generation)
         revision = try container.decodeIfPresent(Int.self, forKey: .revision)
         annModel = try container.decodeIfPresent(Db3IndexAnnModel.self, forKey: .annModel)
+        skipped = try container.decodeIfPresent(Int.self, forKey: .skipped)
     }
 }
 
@@ -2036,7 +2084,9 @@ public struct Db3TextIndex: Sendable, Equatable, Decodable {
 /// member index) or `.device`; a `unique` index needs `.server` or `.both`, a
 /// text index `.device`, and on a db3 that lives only on this device every
 /// index is on the device. A placement changes by dropping the index and
-/// registering it again.
+/// registering it again. `kind: .geo` on one field the model declares `geo`
+/// registers its geo index, placed `.both` when `on` is `nil`; it takes no
+/// `unique` or `name`, and one the server keeps lists `skipped`.
 ///
 /// ```swift
 /// try await client.db3.indexes.register(db3Id, Db3IndexRegistration(model: "Note", field: "email"))
@@ -2052,6 +2102,7 @@ public struct Db3TextIndex: Sendable, Equatable, Decodable {
 ///     db3Id, Db3IndexRegistration(model: "Note", fields: ["title", "body"], kind: .text, on: .device,
 ///                                 text: Db3TextIndexOptions(weights: ["title": 3]))
 /// )
+/// try await client.db3.indexes.register(db3Id, Db3IndexRegistration(model: "Place", field: "location", kind: .geo))
 /// ```
 public struct Db3IndexRegistration: Sendable, Encodable {
     /// - Stability: beta

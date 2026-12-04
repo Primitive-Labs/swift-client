@@ -630,11 +630,22 @@ public struct DocumentPermissionEntry: Decodable, Sendable, Equatable {
 /// A group's permission entry on a document.
 public struct DocumentGroupPermissionEntry: Decodable, Sendable, Equatable {
     public let documentId: String
-    public let groupType: String
+    // DEPRECATED(#4718): the fallback goes when the server stops sending groupType.
+    let groupTypeSent: String?
+    /// The group's stored type; `""` when the server does not send it.
+    public var groupType: String {
+        groupTypeSent ?? ""
+    }
     public let groupId: String
     public let permission: DocumentGrantLevel
     public let grantedAt: String
     public let grantedBy: String
+
+    private enum CodingKeys: String, CodingKey {
+        case documentId
+        case groupTypeSent = "groupType"
+        case groupId, permission, grantedAt, grantedBy
+    }
 }
 
 /// Parameters for `grantGroupPermission`: the group, by id, and the

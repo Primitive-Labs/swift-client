@@ -427,6 +427,26 @@ public enum Db3AppAccessLevel: String, Codable, Sendable {
     case readWrite = "read-write"
 }
 
+/// One collection a db3 is in, as `client.db3.listCollections(_:options:)`
+/// answers it.
+public struct Db3CollectionInfo: Decodable, Sendable, Equatable {
+    /// The collection's id.
+    public let collectionId: String
+    /// The collection's name.
+    public let name: String
+    /// When the db3 was added to the collection (ISO 8601).
+    public let addedAt: String?
+    /// The user who added it.
+    public let addedBy: String?
+
+    public init(collectionId: String, name: String, addedAt: String? = nil, addedBy: String? = nil) {
+        self.collectionId = collectionId
+        self.name = name
+        self.addedAt = addedAt
+        self.addedBy = addedBy
+    }
+}
+
 /// A db3's app access, as `client.db3.getAppAccess(_:)` answers it: `level` is
 /// `nil` while no app grant exists.
 public struct Db3AppAccess: Decodable, Sendable, Equatable {

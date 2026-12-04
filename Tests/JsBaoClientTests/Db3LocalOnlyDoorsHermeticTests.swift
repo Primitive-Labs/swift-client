@@ -49,6 +49,7 @@ final class Db3LocalOnlyDoorsHermeticTests: XCTestCase {
         await assertLocalOnly("db3.getType", id) { _ = try await db3.getType(id) }
         await assertLocalOnly("db3.setType", id) { _ = try await db3.setType(id, type: "orders") }
         await assertLocalOnly("db3.getAppAccess", id) { _ = try await db3.getAppAccess(id) }
+        await assertLocalOnly("db3.listCollections", id) { _ = try await db3.listCollections(id) }
         await assertLocalOnly("db3.setAppAccess", id) { _ = try await db3.setAppAccess(id, level: nil) }
         await assertLocalOnly("db3.transfer", id) { _ = try await db3.transfer(id, to: "app") }
         await assertLocalOnly("db3.setOwnerRow", id) { _ = try await db3.setOwnerRow(id, present: false) }

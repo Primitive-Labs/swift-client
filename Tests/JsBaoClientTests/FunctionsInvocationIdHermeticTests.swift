@@ -70,7 +70,7 @@ final class FunctionsInvocationIdHermeticTests: XCTestCase {
     func testDynamicInvokeCarriesItOnAFailedInvocation() async throws {
         // The failing invocation is the one an operator follows the id for.
         let api = makeApi(json: """
-        {"status":"failed","error":"boom","errorCode":"FUNCTION_THREW",
+        {"status":"failed","failure":{"kind":"failed","code":"FUNCTION_THREW","message":"boom"},
          "invocationId":"01K4ANRRG1ZZZZZZZZZZZZZZZZ"}
         """)
 
@@ -80,15 +80,15 @@ final class FunctionsInvocationIdHermeticTests: XCTestCase {
         )
 
         XCTAssertEqual(result.status, "failed")
-        XCTAssertEqual(result.errorCode, "FUNCTION_THREW")
+        XCTAssertEqual(result.failure?.code, "FUNCTION_THREW")
         XCTAssertEqual(result.invocationId, "01K4ANRRG1ZZZZZZZZZZZZZZZZ")
     }
 
     func testDynamicInvokeCarriesItOnATimeout() async throws {
         // #3448 D3448-002: a timeout now names its message and its code too.
         let api = makeApi(json: """
-        {"status":"timeout","error":"Function 'sum' did not finish within 1000 ms",
-         "errorCode":"FUNCTION_TIMEOUT","invocationId":"01K4ANRRG2ZZZZZZZZZZZZZZZZ"}
+        {"status":"timeout","failure":{"kind":"timeout","code":"FUNCTION_TIMEOUT",
+         "message":"Function 'sum' did not finish within 1000 ms"},"invocationId":"01K4ANRRG2ZZZZZZZZZZZZZZZZ"}
         """)
 
         let result: FunctionResult<JSONValue> = try await api.invoke(
@@ -97,8 +97,9 @@ final class FunctionsInvocationIdHermeticTests: XCTestCase {
         )
 
         XCTAssertEqual(result.status, "timeout")
-        XCTAssertEqual(result.errorCode, "FUNCTION_TIMEOUT")
-        XCTAssertEqual(result.error, "Function 'sum' did not finish within 1000 ms")
+        XCTAssertEqual(result.failure?.kind, "timeout")
+        XCTAssertEqual(result.failure?.code, "FUNCTION_TIMEOUT")
+        XCTAssertEqual(result.failure?.message, "Function 'sum' did not finish within 1000 ms")
         XCTAssertEqual(result.invocationId, "01K4ANRRG2ZZZZZZZZZZZZZZZZ")
     }
 

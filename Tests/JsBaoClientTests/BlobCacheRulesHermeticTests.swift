@@ -478,4 +478,33 @@ final class BlobCacheRulesHermeticTests: XCTestCase {
             XCTAssertEqual(kept?.data, Data("v2".utf8))
         }
     }
+
+    // MARK: - No session token (one rule with the JS client)
+
+    /// A bucket answers a request with no token 403, which would read as a
+    /// revoke and remove the copy. With no token held, a stale copy is served
+    /// with no request and kept, and its age is kept too.
+    func testAStaleCopyIsServedWithNoRequestWhileNoTokenIsHeld() async throws {
+        for target in Self.both {
+            P.reset()
+            P.respond { _ in .ok(Data("v1".utf8), etag: "\"e1\"") }
+            let identity = LockedBox(T.identity("u-a"))
+            let manager = manager(identity: identity)
+            _ = try await read(manager, target, "B1")
+            await manager.backdateLocalCopies(by: Self.stale)
+            identity.value = UploadIdentity(token: nil, userId: "u-a", epoch: 0)
+            P.respond { _ in .refusal(403) }
+            let served = try await read(manager, target, "B1")
+            XCTAssertEqual(served, Data("v1".utf8), "\(target.family)")
+            XCTAssertEqual(gets.count, 1, "\(target.family): no revalidation without a token")
+            let kept = await copy(manager, target, "B1")
+            XCTAssertEqual(kept?.data, Data("v1".utf8), "\(target.family): the copy stays")
+
+            identity.value = T.identity("u-a")
+            P.respond { _ in .notModified }
+            _ = try await read(manager, target, "B1")
+            XCTAssertEqual(gets.count, 2, "\(target.family): with a token again it is revalidated, its age kept")
+            XCTAssertEqual(gets.last?.ifNoneMatch, "\"e1\"")
+        }
+    }
 }

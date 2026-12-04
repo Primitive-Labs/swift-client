@@ -41,12 +41,13 @@ public struct FunctionInvokeLimits: Decodable, Sendable, Equatable {
 public struct FunctionInvokeResult: Decodable, Sendable {
     /// `"completed"`, `"failed"` or `"timeout"`.
     public let status: String
-    /// Present when `status` is `"completed"`. Opaque blob; a JSON `null`
-    /// output decodes to `.null`.
+    /// Present when `status` is `"completed"` and the function returned a
+    /// value. Opaque blob; a JSON `null` output and an absent one are `nil`.
     public let output: JSONValue?
-    /// Present when `status` is `"failed"` or `"timeout"`.
-    public let error: String?
-    public let errorCode: String?
+    /// How the invocation ended when it did not complete: `kind` `"timeout"`
+    /// for `status: "timeout"`, `"failed"` for `status: "failed"`. `nil` for
+    /// a completed invocation.
+    public let failure: FunctionFailure?
     /// The ceilings the sandbox ran under; `nil` when it never reported.
     public let limits: FunctionInvokeLimits?
     /// The invocation-log record this answer belongs to.
@@ -61,15 +62,13 @@ public struct FunctionInvokeResult: Decodable, Sendable {
     public init(
         status: String,
         output: JSONValue? = nil,
-        error: String? = nil,
-        errorCode: String? = nil,
+        failure: FunctionFailure? = nil,
         limits: FunctionInvokeLimits? = nil,
         invocationId: String? = nil
     ) {
         self.status = status
         self.output = output
-        self.error = error
-        self.errorCode = errorCode
+        self.failure = failure
         self.limits = limits
         self.invocationId = invocationId
     }
@@ -83,8 +82,9 @@ public struct FunctionInvokeResult: Decodable, Sendable {
 public struct FunctionResult<Output: Decodable & Sendable>: Sendable {
     public let status: String
     public let output: Output?
-    public let error: String?
-    public let errorCode: String?
+    /// How the invocation ended when it did not complete; see
+    /// `FunctionInvokeResult.failure`.
+    public let failure: FunctionFailure?
     public let limits: FunctionInvokeLimits?
     /// The invocation-log record this answer belongs to; see
     /// `FunctionInvokeResult.invocationId`.
@@ -93,15 +93,13 @@ public struct FunctionResult<Output: Decodable & Sendable>: Sendable {
     public init(
         status: String,
         output: Output?,
-        error: String? = nil,
-        errorCode: String? = nil,
+        failure: FunctionFailure? = nil,
         limits: FunctionInvokeLimits? = nil,
         invocationId: String? = nil
     ) {
         self.status = status
         self.output = output
-        self.error = error
-        self.errorCode = errorCode
+        self.failure = failure
         self.limits = limits
         self.invocationId = invocationId
     }
@@ -114,7 +112,7 @@ public struct FunctionResult<Output: Decodable & Sendable>: Sendable {
 /// function run exactly as it polls a DSL workflow run, and that is not true
 /// if starting one looks different from starting the other. `existing` marks
 /// a REPLAY — a repeated `runKey` names the run that already exists, which may
-/// carry its outcome in `output` / `error`.
+/// carry its outcome in `output` / `failure`.
 public struct FunctionStartResult: Decodable, Sendable, Equatable {
     public let runId: String
     public let runKey: String
@@ -123,7 +121,8 @@ public struct FunctionStartResult: Decodable, Sendable, Equatable {
     /// `true` on a replay of a run that already existed for this `runKey`.
     public let existing: Bool?
     public let output: JSONValue?
-    public let error: String?
+    /// On a replay, the existing run's failure, when it has one.
+    public let failure: FunctionFailure?
 
     public init(
         runId: String,
@@ -132,7 +131,7 @@ public struct FunctionStartResult: Decodable, Sendable, Equatable {
         status: String,
         existing: Bool? = nil,
         output: JSONValue? = nil,
-        error: String? = nil
+        failure: FunctionFailure? = nil
     ) {
         self.runId = runId
         self.runKey = runKey
@@ -140,11 +139,11 @@ public struct FunctionStartResult: Decodable, Sendable, Equatable {
         self.status = status
         self.existing = existing
         self.output = output
-        self.error = error
+        self.failure = failure
     }
 
     private enum CodingKeys: String, CodingKey {
-        case runId, runKey, instanceId, status, existing, output, error
+        case runId, runKey, instanceId, status, existing, output, failure
     }
 
     public init(from decoder: Decoder) throws {
@@ -160,7 +159,7 @@ public struct FunctionStartResult: Decodable, Sendable, Equatable {
         } else {
             output = nil
         }
-        error = try c.decodeIfPresent(String.self, forKey: .error)
+        failure = try? c.decodeIfPresent(FunctionFailure.self, forKey: .failure)
     }
 }
 

@@ -149,7 +149,7 @@ public final class CollectionsAPI: @unchecked Sendable {
     /// List collections that contain a specific document. For non-admin
     /// callers this returns only collections the caller is a direct member of.
     /// - Stability: production
-    @available(*, deprecated, message: "GET documents/{documentId}/collections is deprecated with the documents family: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
+    @available(*, deprecated, message: "GET documents/{documentId}/collections is deprecated with the documents family: build on db3 (client.db3); for a db3, call client.db3.listCollections(_:options:). It keeps answering until a later removal project. (api-surface-stability)")
     public func listCollectionsForDocument(documentId: String, options: PaginationOptions? = nil) async throws -> PaginatedResult<DocumentCollectionInfo> {
         let page: DocumentCollectionPage = try await transport.request(
             method: .get,

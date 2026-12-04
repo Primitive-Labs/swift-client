@@ -43,6 +43,40 @@ public actor AnalyticsQueue {
     // pattern's motivation.
     private var pendingFlushTask: Task<Void, Never>?
 
+    // Every batch handed to the transport and not yet settled, by id. A
+    // `flush()` can start while an earlier send is still out, so the latest
+    // task alone does not account for them all; the logout drain and
+    // `awaitPendingPersistence()` wait for each one (#6597).
+    private var inFlightDeliveries: [Int: Task<Void, Never>] = [:]
+    private var nextDeliveryId = 0
+
+    // Bumped when a logout retires the signed-out user's queue. A batch or a
+    // restore started under an earlier generation settles without touching the
+    // buffer, so a late failure cannot hand their events to the next user (#6597).
+    private var generation = 0
+
+    // True until the signed-in user's stored events are back in the buffer:
+    // at construction and after each logout. Until then a persist would
+    // replace their row with only what was logged since, so it restores
+    // first (#6597).
+    private var needsRestore = true
+    private var restoreInFlight: (id: Int, userId: String, task: Task<Void, Never>)?
+    private var nextRestoreId = 0
+
+    // The user whose session the buffer was filled under, read at every entry
+    // point. When the signed-in user is another one, with or without a logout
+    // in between, the buffer is retired before anything is sent or persisted
+    // under the new user (#6597). `nil` until the first read.
+    private var sessionUser: String??
+
+    // The user the last logout drained, whose row a wiping logout deletes.
+    private var loggedOutUser: String?
+
+    /// How long a logout waits for the signed-out user's events to be sent or
+    /// stored before it carries on. A stalled socket must not hang sign-out;
+    /// the web client uses the same bound.
+    static let logoutSettleNanoseconds: UInt64 = 2_000_000_000
+
     // Overrides
     private var planOverride: String?
     private var appVersionOverride: String?
@@ -188,6 +222,7 @@ public actor AnalyticsQueue {
     }
 
     private func ingest(_ event: [String: JSONValue], occurredAt: Date) {
+        retireIfUserChanged()
         guard isWithinRateLimit() else {
             logger.debug("Analytics rate limit exceeded, dropping event")
             return
@@ -227,8 +262,9 @@ public actor AnalyticsQueue {
     /// for the send**. This is the shape the queue has always had — the send
     /// has always run in an unstructured `Task`.
     public func flush() {
+        retireIfUserChanged()
         guard let batch = takeBatch() else { return }
-        pendingFlushTask = Task { await self.deliver(batch) }
+        startDelivery(batch)
     }
 
     /// Drain the buffer and wait until the batch has actually reached the
@@ -240,10 +276,35 @@ public actor AnalyticsQueue {
     /// then tears the client down can lose the batch. The public `flushAsync()`
     /// and `flushAnalyticsAsync()` come through here.
     public func flushAndWait() async {
+        retireIfUserChanged()
         guard let batch = takeBatch() else { return }
-        let task = Task { await self.deliver(batch) }
+        await startDelivery(batch).value
+    }
+
+    /// Hand a batch to the transport in its own task, tracked until it settles.
+    @discardableResult
+    private func startDelivery(_ batch: (message: String, events: [[String: JSONValue]])) -> Task<Void, Never> {
+        let id = nextDeliveryId
+        nextDeliveryId += 1
+        let batchGeneration = generation
+        let task = Task {
+            await self.deliver(batch, generation: batchGeneration)
+            self.finishDelivery(id)
+        }
+        inFlightDeliveries[id] = task
         pendingFlushTask = task
-        await task.value
+        return task
+    }
+
+    private func finishDelivery(_ id: Int) {
+        inFlightDeliveries[id] = nil
+    }
+
+    /// Wait until no batch is out, including any started while waiting.
+    private func awaitInFlightDeliveries() async {
+        while let task = inFlightDeliveries.values.first {
+            await task.value
+        }
     }
 
     /// Take the whole buffer and encode it as one `analytics.batch` frame.
@@ -281,10 +342,17 @@ public actor AnalyticsQueue {
         return (jsonString, events)
     }
 
-    private func deliver(_ batch: (message: String, events: [[String: JSONValue]])) async {
+    private func deliver(_ batch: (message: String, events: [[String: JSONValue]]), generation batchGeneration: Int) async {
         do {
             try await sendMessage?(batch.message)
         } catch {
+            // A logout retired the queue this batch was taken from: its events
+            // belong to the signed-out user, so they are dropped rather than
+            // buffered or persisted under whoever is signed in now (#6597).
+            guard batchGeneration == generation else {
+                logger.debug("Dropping a failed analytics batch from a signed-out session")
+                return
+            }
             // Persist failed events
             buffer.insert(contentsOf: batch.events, at: 0)
             await persistBuffer()
@@ -296,12 +364,29 @@ public actor AnalyticsQueue {
     /// flush timer and triggers the final flush — without awaiting,
     /// the persist-on-failure path could race the SQLite close.
     public func awaitPendingPersistence() async {
-        await pendingFlushTask?.value
+        await awaitInFlightDeliveries()
     }
 
     // MARK: - Persistence
 
     public func persistBuffer() async {
+        retireIfUserChanged()
+        let userId = getUserId?()
+        let persistGeneration = generation
+        if let userId {
+            // The signed-in user's stored row comes back into the buffer
+            // before anything is written over it (#6597).
+            await restoreIfNeeded(userId: userId)
+            // The restore suspends. When the user changed meanwhile, the
+            // buffer is the previous user's: it is retired here, and this
+            // persist is abandoned rather than given the new user's row.
+            retireIfUserChanged()
+            guard generation == persistGeneration, getUserId?() == userId else {
+                logger.debug("Dropping an analytics persist that outlived its user")
+                return
+            }
+        }
+
         // Enforce the persisted-bytes cap (oldest-event eviction) before
         // reading the buffer to persist, mirroring the JS client's
         // `enforcePersistenceCap()` which trims the buffer in place ahead
@@ -310,7 +395,7 @@ public actor AnalyticsQueue {
 
         let events = buffer
 
-        guard !events.isEmpty, let userId = getUserId?() else { return }
+        guard !events.isEmpty, let userId else { return }
 
         do {
             try await offlineStore?.persistAnalyticsQueue(appId: appId, userId: userId, events: events)
@@ -347,17 +432,164 @@ public actor AnalyticsQueue {
         return data.count
     }
 
+    /// Put the signed-in user's stored events back in front of the buffer,
+    /// once per session: at start-up, and at the first sign-in after each
+    /// logout. A no-op when this session's restore already ran.
     public func restoreBuffer() async {
+        retireIfUserChanged()
         guard let userId = getUserId?() else { return }
+        await restoreIfNeeded(userId: userId)
+    }
 
+    private func restoreIfNeeded(userId: String) async {
+        guard needsRestore else { return }
+        if let inFlight = restoreInFlight, inFlight.userId == userId {
+            await inFlight.task.value
+            return
+        }
+        let id = nextRestoreId
+        nextRestoreId += 1
+        let restoreGeneration = generation
+        let task = Task { await self.loadStoredEvents(userId: userId, generation: restoreGeneration) }
+        restoreInFlight = (id, userId, task)
+        await task.value
+        if restoreInFlight?.id == id { restoreInFlight = nil }
+    }
+
+    private func loadStoredEvents(userId: String, generation restoreGeneration: Int) async {
+        var events: [[String: JSONValue]] = []
         do {
-            let events = try await offlineStore?.loadAnalyticsQueue(appId: appId, userId: userId) ?? []
-            if !events.isEmpty {
-                buffer.insert(contentsOf: events, at: 0)
-                scheduleFlush()
-            }
+            events = try await offlineStore?.loadAnalyticsQueue(appId: appId, userId: userId) ?? []
         } catch {
             logger.warn("Failed to restore analytics queue:", error.localizedDescription)
+        }
+        // A logout that ran while the row was loading retired this user's
+        // queue; another user signed in meanwhile restores their own.
+        guard restoreGeneration == generation, getUserId?() == userId else { return }
+        needsRestore = false
+        if !events.isEmpty {
+            buffer.insert(contentsOf: events, at: 0)
+            scheduleFlush()
+        }
+    }
+
+    // MARK: - Logout and user changes
+
+    /// The signed-in user, `nil` when nobody is.
+    private func currentUser() -> String? {
+        guard let userId = getUserId?(), !userId.isEmpty else { return nil }
+        return userId
+    }
+
+    /// Retire the buffer when the signed-in user is no longer the one it was
+    /// filled under: another user's token replaced theirs, or theirs was
+    /// cleared. What they had buffered is dropped, never sent or persisted
+    /// under whoever is signed in now. Events logged while nobody was signed in
+    /// carry on into the next session.
+    private func retireIfUserChanged() {
+        let current = currentUser()
+        guard let recorded = sessionUser else {
+            sessionUser = .some(current)
+            return
+        }
+        guard recorded != current else { return }
+        sessionUser = .some(current)
+        guard recorded != nil else { return }
+        if !buffer.isEmpty {
+            logger.debug("Dropping \(buffer.count) analytics event(s) logged by the previous user")
+        }
+        retire()
+    }
+
+    /// End the buffer's session: batches still out and restores still loading
+    /// settle without touching the buffer, the next user's stored events are
+    /// restored at their sign-in, and the buffer is emptied.
+    private func retire() {
+        generation += 1
+        needsRestore = true
+        restoreInFlight = nil
+        flushTimer?.cancel()
+        flushTimer = nil
+        buffer.removeAll()
+    }
+
+    /// Called when the client's signed-in user changed, so the previous
+    /// user's buffer is retired at once rather than at the queue's next use.
+    func signedInUserChanged() {
+        retireIfUserChanged()
+    }
+
+    /// Hand the signed-in user's events on before their session goes, and
+    /// empty the buffer: what reaches the socket is sent under their session,
+    /// and the rest is persisted under their key, or, on a wiping logout,
+    /// dropped along with their stored row. Called at the start of a logout,
+    /// while the token and the socket are still up (#6597).
+    ///
+    /// Waits at most `timeout` nanoseconds. Past it the batches still out are
+    /// retired (sent if their send succeeds, dropped if it fails), the rest of
+    /// the buffer is dropped, and the logout carries on.
+    func drainForLogout(
+        wipeLocal: Bool = false,
+        within timeout: UInt64 = AnalyticsQueue.logoutSettleNanoseconds
+    ) async {
+        retireIfUserChanged()
+        flushTimer?.cancel()
+        flushTimer = nil
+        let userId = currentUser()
+        loggedOutUser = userId
+        let drainGeneration = generation
+        let handOff = Task {
+            await self.handOffForLogout(userId: userId, wipeLocal: wipeLocal, generation: drainGeneration)
+        }
+        if await taskFinishes(handOff, withinNanoseconds: timeout) { return }
+        logger.warn("The logout's analytics hand-off did not settle in time; dropping the unsent events")
+        if generation == drainGeneration { retire() }
+    }
+
+    private func handOffForLogout(userId: String?, wipeLocal: Bool, generation drainGeneration: Int) async {
+        // Every batch already in flight settles first: sent, or put back and persisted.
+        await awaitInFlightDeliveries()
+        guard generation == drainGeneration else { return }
+        // Their stored events not yet restored this session go out now too,
+        // and are not written over by the persist below.
+        if let userId { await restoreIfNeeded(userId: userId) }
+        guard generation == drainGeneration else { return }
+        await flushAndWait()
+        await awaitInFlightDeliveries()
+        guard generation == drainGeneration else { return }
+        // No connection, or a send that failed: the buffer is the user's
+        // unsent events. It replaces what their row held, or on a wiping
+        // logout it is dropped and the row deleted.
+        if let userId {
+            enforcePersistenceCap()
+            do {
+                if wipeLocal {
+                    try await offlineStore?.clearAnalyticsQueue(appId: appId, userId: userId)
+                } else {
+                    try await offlineStore?.persistAnalyticsQueue(appId: appId, userId: userId, events: buffer)
+                }
+            } catch {
+                logger.warn("Failed to hand the analytics queue on at logout:", error.localizedDescription)
+            }
+        }
+        guard generation == drainGeneration else { return }
+        buffer.removeAll()
+    }
+
+    /// Drop whatever is still buffered once the signed-out user's token is
+    /// gone, so nothing they logged is sent or persisted under the next user.
+    /// A batch still in flight is not awaited: the generation bump means a
+    /// late failure drops its events instead of re-buffering them. A wiping
+    /// logout deletes the signed-out user's stored row again here, in case a
+    /// send that failed since the drain stored it.
+    func discardForLogout(wipeLocal: Bool = false) async {
+        retire()
+        sessionUser = .some(currentUser())
+        guard wipeLocal, let userId = loggedOutUser else { return }
+        do {
+            try await offlineStore?.clearAnalyticsQueue(appId: appId, userId: userId)
+        } catch {
+            logger.warn("Failed to delete the analytics queue at logout:", error.localizedDescription)
         }
     }
 

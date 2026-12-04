@@ -2508,6 +2508,15 @@ public final class JsBaoClient: @unchecked Sendable {
         return Array(ids)
     }
 
+    /// The sweep's documents still to close: `logoutSweepDocumentIds()` less
+    /// each db3 the document manager no longer holds whose store is still
+    /// bound. Closing such a db3 again changes nothing (its close keeps the
+    /// binding); the logout's `releaseAll(unbind: true)` unbinds it.
+    private func logoutSweepDocumentIdsToClose() -> [String] {
+        let held = Set(documentManager.retainedDocumentIdsForLogout())
+        return logoutSweepDocumentIds().filter { held.contains($0) || recordLogBinding($0) == nil }
+    }
+
     /// Everything the client tears down for a logout, awaited by
     /// `AuthController.logout` through `onLogoutCleanup`. Mirrors the
     /// JS client's `handleLogoutCleanup`.
@@ -2544,28 +2553,19 @@ public final class JsBaoClient: @unchecked Sendable {
         // and must fail loudly rather than silently — a non-empty snapshot
         // after the last pass means documents are still open and the
         // signed-out user's rows are still readable.
-        var drained = false
+        //
+        // A db3 the close kept bound stays connected to the shared stores
+        // until the release below unbinds it (#6597). The passes leave it to
+        // that release, and the warning is decided after it, so it names only
+        // documents that stay readable.
         for _ in 0..<3 {
-            let documentIds = logoutSweepDocumentIds()
-            if documentIds.isEmpty {
-                drained = true
-                break
-            }
+            let documentIds = logoutSweepDocumentIdsToClose()
+            if documentIds.isEmpty { break }
             for documentId in documentIds {
                 _ = await closeDocument(
                     documentId,
                     options: CloseDocumentOptions(evictLocal: false),
                     door: nil
-                )
-            }
-        }
-        if !drained {
-            let stillOpen = logoutSweepDocumentIds().count
-            if stillOpen > 0 {
-                logger.warn(
-                    "[logout] close sweep did not drain:", stillOpen,
-                    "document(s) still open after 3 passes; the signed-out user's",
-                    "rows may remain readable (#2874)"
                 )
             }
         }
@@ -2577,6 +2577,21 @@ public final class JsBaoClient: @unchecked Sendable {
         // is discarded when it finishes.
         forgetDb3Identity()
         await _db3Lifecycle.releaseAll(unbind: true)
+
+        let stillOpen = logoutSweepDocumentIds()
+        if !stillOpen.isEmpty {
+            logger.warn(
+                "[logout] close sweep did not drain:", stillOpen.count,
+                "document(s) still open after 3 passes and the db3 release",
+                "(\(stillOpen.sorted().joined(separator: ", ")));",
+                "the signed-out user's rows may remain readable (#2874)"
+            )
+        }
+
+        // Anything logged since the drain at the start of the logout is
+        // dropped: the next user to sign in sends and persists only their own.
+        // A wiping logout leaves none of the signed-out user's events stored.
+        await analyticsQueue.discardForLogout(wipeLocal: options.wipeLocal)
 
         // On every logout, wipe or not: a signed-out user's failed create may
         // not retry under the next session's transport.
@@ -6785,6 +6800,13 @@ public final class JsBaoClient: @unchecked Sendable {
         authController.appBaseURLProvider = { [weak self] in self?.links.appBaseURL }
         // logout(waitForDisconnect:) tears down networking via this hook.
         authController.onLogoutDisconnect = { [weak self] in await self?.disconnect() }
+        // The signed-out user's buffered analytics are sent under their
+        // session, or persisted under their key (dropped on a wiping logout),
+        // before the token goes (#6597). Bounded: a stalled send cannot hang
+        // the logout.
+        authController.onLogoutBegin = { [weak self] options in
+            await self?.analyticsQueue.drainForLogout(wipeLocal: options.wipeLocal)
+        }
         // Every logout — wipe or not — closes the signed-out user's documents
         // before the controller signals completion (#2874, JS parity with
         // `deps.onLogoutCleanup`). Without it the shared cross-document store
@@ -7078,6 +7100,9 @@ public final class JsBaoClient: @unchecked Sendable {
             if let heldRelease { db3IdentityRelease.end(heldRelease) }
             return false
         }
+        // Another user's token, or none, retires the previous user's buffered
+        // analytics before anything is sent or persisted for the next (#6597).
+        await analyticsQueue.signedInUserChanged()
         let userId = authController.getUserId() ?? ""
         let scoped = documentManager.userId
         guard scoped != userId else {
@@ -7093,6 +7118,9 @@ public final class JsBaoClient: @unchecked Sendable {
                 await documentManager.loadLocalMetadata()
                 releaseHeldOutboundClassifications()
             }
+            // The analytics events a logout kept for this user go out in this
+            // session (#6597); a no-op when no logout ran in between.
+            await analyticsQueue.restoreBuffer()
             // A logout unbound this user's db3s: bind them again.
             return true
         }
@@ -7126,6 +7154,9 @@ public final class JsBaoClient: @unchecked Sendable {
         try? await offlineStore.ensureMetadataDb(appId: options.appId, userId: newUserId)
         await documentManager.loadLocalMetadata()
         releaseHeldOutboundClassifications()
+        // The new user's stored analytics events, kept at their last logout
+        // or from an earlier launch, go out in this session (#6597).
+        await analyticsQueue.restoreBuffer()
         db3IdentityRelease.end(release)
         return true
     }

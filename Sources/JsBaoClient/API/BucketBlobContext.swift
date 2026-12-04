@@ -126,6 +126,40 @@ public final class BucketBlobContext: Sendable {
         return try await transport.request(method: .get, path: try path("/\(URLEncoding.pathSegment(blobId, name: "blobId"))"))
     }
 
+    /// Mint a signed read URL for each blob named, in one request. Each URL
+    /// downloads its blob with no credential until `expiresAt`, so it fits
+    /// `AsyncImage` or a reader the bucket's preset does not admit; an id
+    /// with no stored blob comes back in `missing`. Every id must pass the
+    /// preset's `share` rule, or the whole call is refused.
+    ///
+    /// Nothing is kept on the device: a blob loaded through a URL is not
+    /// cached by the client, and the call is never queued (offline it throws
+    /// `.offline`). Mint again after a blob is re-uploaded: a URL opens only
+    /// the blob it was minted for.
+    ///
+    /// ```swift
+    /// let signed = try await client.blobBuckets.blobs("avatars")
+    ///     .getSignedUrls(blobIds: ids, expiresInSeconds: 3600, disposition: .inline)
+    /// ```
+    /// - Parameters:
+    ///   - blobIds: The blobs, 0 to 100 ids.
+    ///   - expiresInSeconds: How long every URL works, 30 to 86,400 seconds; the server's default is 300.
+    ///   - disposition: `.inline` is honoured only for non-SVG images, audio and video; anything else downloads.
+    /// - Throws: `HttpError` for a refusal: 400 `SIGNED_URL_OPTIONS_INVALID`
+    ///   (`details.field` names the field) for more than 100 ids or an expiry
+    ///   out of range, 403 for an id the preset's `share` rule refuses, 404
+    ///   for an unknown bucket.
+    /// - Stability: beta
+    public func getSignedUrls(
+        blobIds: [String], expiresInSeconds: Int? = nil, disposition: BlobDisposition? = nil
+    ) async throws -> BlobSignedUrlsResult {
+        try refuseDotSegments()
+        return try await transport.request(
+            method: .post, path: try path("/signed-urls"),
+            body: BlobSignedUrlsBody(blobIds: blobIds, expiresInSeconds: expiresInSeconds, disposition: disposition)
+        )
+    }
+
     /// A blob's download URL, built without a request. It carries no
     /// credentials, so the route refuses a load that adds none (a bare
     /// `AsyncImage`) unless the bucket is `public`: show the blob with

@@ -2350,8 +2350,10 @@ public actor BlobManager {
     /// cover it, in one isolated step. A copy kept under another user is not
     /// this user's. A copy is served as it is while it is fresh, while its
     /// upload is queued or in flight, and while the client may not use the
-    /// network. A read called under another auth epoch (`startedIn`) is
-    /// served nothing and sends nothing.
+    /// network, or while no session token is held (a bucket answers a request
+    /// with no token 403, which must not read as a revoke). A read called
+    /// under another auth epoch (`startedIn`) is served nothing and sends
+    /// nothing.
     private func beginManagedRead(
         family: BlobRouteFamily, documentId: String, blobId: String, key: String, force: Bool, startedIn: UInt64?
     ) -> ManagedReadStart {
@@ -2361,7 +2363,8 @@ public actor BlobManager {
         var copy: LocalBlobCopy?
         if !force, let entry = memoryBlobs[key], entry.userId == userId {
             let fresh = Date().timeIntervalSince1970 - entry.confirmedAt < Self.localCopyMaxAge
-            if fresh || !context.networking || hasPendingUpload(family, documentId, blobId) {
+            let hasToken = getToken?() != nil
+            if fresh || !context.networking || !hasToken || hasPendingUpload(family, documentId, blobId) {
                 return .serve(entry.data)
             }
             copy = entry

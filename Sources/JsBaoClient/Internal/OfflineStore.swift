@@ -33,7 +33,10 @@ public actor OfflineStore {
     static let storeAuth = "auth"
     static let storeKv = "kv"
 
-    private static let analyticsQueueKey = "queue"
+    /// The analytics queue's row for one user. The app's SQLite file is
+    /// shared by every user who signs in on the device, so the key is what
+    /// keeps one user's unsent events from being restored under another.
+    private static func analyticsQueueKey(userId: String) -> String { "queue:\(userId)" }
     private static let analyticsMetaKey = "metadata"
 
     public init() {}
@@ -265,20 +268,40 @@ public actor OfflineStore {
     public func persistAnalyticsQueue(appId: String, userId: String, events: [[String: JSONValue]]) async throws {
         try await ensureMetadataDb(appId: appId, userId: userId)
         guard let provider = storageProvider else { return }
+        try await putAnalyticsEvents(provider, key: Self.analyticsQueueKey(userId: userId), events)
+    }
+
+    /// The analytics events persisted for `userId`. The row every user of the
+    /// app shared before the queue was stored per user is not read: its
+    /// events name no owner the store can trust.
+    public func loadAnalyticsQueue(appId: String, userId: String) async throws -> [[String: JSONValue]] {
+        try await ensureMetadataDb(appId: appId, userId: userId)
+        guard let provider = storageProvider else { return [] }
+        return try await getAnalyticsEvents(provider, key: Self.analyticsQueueKey(userId: userId))
+    }
+
+    /// Delete the analytics events persisted for `userId`. A wiping logout
+    /// calls this so none of the signed-out user's unsent events stay on the
+    /// device.
+    public func clearAnalyticsQueue(appId: String, userId: String) async throws {
+        try await ensureMetadataDb(appId: appId, userId: userId)
+        guard let provider = storageProvider else { return }
+        try await provider.delete(store: Self.storeAnalytics, key: Self.analyticsQueueKey(userId: userId))
+    }
+
+    private func putAnalyticsEvents(_ provider: StorageProvider, key: String, _ events: [[String: JSONValue]]) async throws {
         let data = try JSONCoding.encodeData(events)
         let jsonString = String(data: data, encoding: .utf8) ?? "[]"
         try await provider.put(
             store: Self.storeAnalytics,
-            key: Self.analyticsQueueKey,
+            key: key,
             value: jsonString,
             metadata: ["updatedAt": ISO8601DateFormatter().string(from: Date())]
         )
     }
 
-    public func loadAnalyticsQueue(appId: String, userId: String) async throws -> [[String: JSONValue]] {
-        try await ensureMetadataDb(appId: appId, userId: userId)
-        guard let provider = storageProvider else { return [] }
-        let record: StorageRecord<String>? = try await provider.get(store: Self.storeAnalytics, key: Self.analyticsQueueKey)
+    private func getAnalyticsEvents(_ provider: StorageProvider, key: String) async throws -> [[String: JSONValue]] {
+        let record: StorageRecord<String>? = try await provider.get(store: Self.storeAnalytics, key: key)
         guard let jsonString = record?.value,
               let data = jsonString.data(using: .utf8),
               let arr = try? JSONCoding.decodeData([[String: JSONValue]].self, from: data) else {

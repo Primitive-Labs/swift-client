@@ -20,6 +20,136 @@ true: the mirror has no tags. Corrected in #2367.)
 
 ## Unreleased
 
+### Fixed: no analytics event goes out under the next user to sign in
+
+`logout()` now sends the signed-out user's pending analytics events while the
+socket is still up, waiting up to 2 seconds, and then empties the queue. Events
+it cannot send are stored for that user and go out at their next sign-in;
+`logout(wipeLocal: true)` deletes them instead. Remove any flush you run before
+`logout()`: it is no longer needed. When another user's token replaces the
+signed-in user's, or the token is cleared and someone else signs in, the
+previous user's buffered events are dropped and never sent or stored under the
+new user.
+
+Unsent events are now stored per user. Events an earlier build stored in the
+single shared row are not restored: they name no user the client can trust.
+
+`logout()` also no longer logs "close sweep did not drain" for db3s it is
+about to release; the warning names only documents that stay open after the
+logout.
+### Breaking: one `failure` object on an invoke result and a run result
+
+An invoked function and a settled run now report how they ended through the
+same value, `failure: FunctionFailure?` (`kind`, `code`, `message`), which the
+server answers. `kind` is `"failed"`, `"timeout"`, `"terminated"` or
+`"denied"`; `code` is a platform code or the code your handler passed to
+`fail(code)`; a completed call has no failure. This is an accepted breaking
+change: the old fields are removed with nothing kept beside them.
+
+```swift
+func describe(_ outcome: some FunctionOutcome) -> String {
+    if outcome.failure?.kind == "timeout" { return "timed out" }
+    if let failure = outcome.failure { return "\(failure.code ?? ""): \(failure.message ?? "")" }
+    return outcome.status
+}
+```
+
+- `FunctionInvokeResult`, `FunctionResult<Output>`, `FunctionRunStatus` and
+  `FunctionRunResult<Output>` gain `failure`, lose `error` / `errorCode`, and
+  conform to the new `FunctionOutcome` protocol.
+- All four decode a JSON `null` output and an absent one as `nil`, so an empty
+  completion reads `status == "completed"` with `output == nil`
+  (`FunctionInvokeResult.output` was `.null`).
+- `FunctionRunInfo` gains `failure` (present on a listed run) and loses
+  `errorMessage` / `errorCode`; `FunctionStartResult` loses `error` and gains
+  `failure`. `FunctionRunError` is removed.
+- A handler's `fail("ORDER_LOCKED", "x")` now reads code `ORDER_LOCKED` and
+  message `x` on a run too. A `fail` value that contains `:`, is over 128
+  bytes, or is a platform code reads `FUNCTION_THREW` with
+  `<value>: <message>` on both paths.
+- A failed call whose function answered no code now reads code
+  `FUNCTION_THREW` through invoke (it read no code).
+- A plain throw whose message leads with `FUNCTION_TIMEOUT:` or an `ENGINE_*`
+  code now reads `kind: "failed"`, code `FUNCTION_THREW` on a run, as it
+  already did through invoke.
+- A failed, timed-out or denied log record whose text was withheld reads
+  a `failure` with only `kind` (its `errorCode` and `errorMessage` were both `null`).
+
+| Old | New |
+| --- | --- |
+| invoke `result.error` / `result.errorCode` | `result.failure?.message` / `result.failure?.code` |
+| run `status.error?.message` / `.code` | `status.failure?.message` / `.code` |
+| run `status.error?.name`, `.details` | removed |
+| `run.errorMessage` / `run.errorCode` on a status read's run block | `status.failure?.message` / `status.failure?.code` |
+| `run.errorMessage` / `run.errorCode` on a listing | `run.failure?.message` / `run.failure?.code` |
+| `FunctionInvokeResult.output == .null` for an empty completion | `output == nil` |
+| `status == "timeout"` (invoke) or code `FUNCTION_TIMEOUT` (run) | `failure?.kind == "timeout"` on both |
+
+Update the server before taking this client: against an older server
+`failure` reads `nil`.
+
+### Added: signed read URLs from the bucket and db3 blob contexts (beta)
+
+`client.blobBuckets.blobs(_:).getSignedUrls(blobIds:expiresInSeconds:disposition:)`
+and `client.db3.blobs(_:).getSignedUrls(blobIds:expiresInSeconds:disposition:)`
+mint, in one request, a URL for each of up to 100 blobs that downloads it with
+no token until it expires. They answer `BlobSignedUrlsResult` (`items:
+[BlobSignedUrl]`, `missing`, `expiresAt`, `expiresInSeconds`), with `items` in
+the order asked and the ids with no blob in `missing`; `expiresInSeconds` is
+sent only when given (30 to 86,400; 300 by default), and so is `disposition`.
+The server checks every value, and a refusal throws `HttpError` with its
+status and `serverCode` (`SIGNED_URL_OPTIONS_INVALID`, `403`, `404`). The
+device guards stay: a bucket or db3 id of exactly `.` or `..` throws
+`.invalidArgument`, and a db3 that lives only on this device throws
+`.db3LocalOnly`, before any request. Offline the call throws `.offline` and
+queues nothing, and the client keeps neither the URLs nor a blob loaded
+through one.
+
+### Changed: collection and group responses decode without the deprecated compatibility fields
+
+The client now decodes a collection or group response that omits a deprecated
+compatibility field, or sends `null` for it, instead of throwing. Calls such as
+`client.collections.list()`, `listMembers(collectionId:)`,
+`addMember(collectionId:params:)` and `client.groups.get(groupId:)` keep
+working when the server stops sending these fields. Every field keeps its name
+and type, so an app compiles unchanged, and a field the server sends reads as
+sent. An absent field reads:
+
+- `collectionType`: `"default"`.
+- `groupType` and `addedBy`: `""`.
+- A collection `permission`: the level for the row's `role` (`.reader` for
+  viewer and contributor, `.readWrite` for editor, manager and owner; `.reader`
+  with no role). `CollectionInfo.permission` stays `nil` on a row with no
+  `role`.
+
+Read `role` in place of these fields: they go away with the compatibility
+layer.
+
+### Added: the collections a db3 is in, `client.db3.listCollections(_:options:)` (beta)
+
+`client.db3.listCollections(db3Id, options: PaginationOptions(limit:cursor:))`
+answers one page of the collections a db3 belongs to as a
+`PaginatedResult<Db3CollectionInfo>` (`collectionId`, `name`, `addedAt`,
+`addedBy`). An app owner or admin sees every collection; any other member sees
+the ones they are a direct member of. A member's page can be short or empty
+while `hasMore` is true, so follow `nextCursor` until `hasMore` is false. It
+waits for a pending create of the db3 first, as the other `client.db3` server
+calls do. Use it in place of the deprecated
+`client.collections.listCollectionsForDocument(documentId:options:)` for a db3.
+### Added: geo indexes
+
+`client.db3.indexes.register(db3Id, Db3IndexRegistration(model: "Place", field: "location", kind: .geo))`
+registers an index on a geo field, `idx_geo_<model>_<field>`, placed `.both`
+when `on` is `nil`. `Db3Index` gains `skipped: Int?`: on a geo index the
+server keeps (`.server` or `.both`), the records whose field holds no point,
+an empty field included; `nil` on a geo index placed `.device` and on every
+other kind. A geo index covers one field the model declares `geo` and takes no
+`unique` or `name` (`DB3_INDEX_INVALID`); placed on the server over more
+records than it builds one over in a request, it is refused
+`DB3_INDEX_TOO_LARGE`. This client builds nothing for a geo index on the
+device yet: `indexes.skipped(_:)` lists it with the reason
+`this client builds no index of kind geo`.
+
 ### Breaking: kinds, field types, error codes and value types become extensible, and geo fields
 
 This is a one-time source change. From this release on, a new index kind, field
@@ -135,8 +265,10 @@ confirmed less than 30 minutes ago is served with no request; an older one is
 checked by the read that finds it while online: `304` keeps it, `403` or
 `404` removes every copy of the blob and the read throws, `200` replaces it,
 and a check that cannot decide (network error, `401`, `429`, `5xx`) serves the
-copy as it is. A blob over 10 MB is returned and not kept, and `prefetch`
-skips it. A db3's copies are removed when the db3 is gone or evicted.
+copy as it is. While no session token is held an older copy is also served
+as it is, with no request, because a bucket answers a request with no token
+`403`. A blob over 10 MB is returned and not kept, and `prefetch` skips it. A
+db3's copies are removed when the db3 is gone or evicted.
 
 ### Changed: a db3 blob upload answered 409 is not retried
 

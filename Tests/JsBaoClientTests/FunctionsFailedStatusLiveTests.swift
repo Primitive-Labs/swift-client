@@ -103,11 +103,12 @@ final class FunctionsFailedStatusLiveTests: XCTestCase {
         )
         XCTAssertEqual(settled.status, "failed")
         XCTAssertTrue(settled.isFailure)
-        // #3565 — ONE structured error on the function type, so `error` IS the
-        // value rather than a message beside a `failure`.
+        // #6272 — the server's one `failure` object.
+        XCTAssertEqual(settled.failure?.kind, "failed")
+        XCTAssertEqual(settled.failure?.code, "FUNCTION_THREW")
         let waitMessage = try XCTUnwrap(
-            settled.error?.message,
-            "a failed run carries its structured error"
+            settled.failure?.message,
+            "a failed run carries its failure"
         )
         XCTAssertTrue(
             waitMessage.contains("boom from swift"),
@@ -117,7 +118,7 @@ final class FunctionsFailedStatusLiveTests: XCTestCase {
         // `getStatus` on the same run agrees, and so does the typed overload.
         let status = try await client.functions.getStatus(runId: started.runId)
         XCTAssertEqual(status.status, "failed")
-        XCTAssertEqual(status.error?.message, waitMessage)
+        XCTAssertEqual(status.failure?.message, waitMessage)
         // `run` decodes through `FunctionRunInfo`, so a status that came back
         // at all is the whole response decoding, not one field.
         XCTAssertEqual(status.run?.runId, started.runId)
@@ -127,7 +128,7 @@ final class FunctionsFailedStatusLiveTests: XCTestCase {
             runId: started.runId
         )
         XCTAssertEqual(typed.status, "failed")
-        XCTAssertEqual(typed.error, status.error)
+        XCTAssertEqual(typed.failure, status.failure)
 
         let typedWait = try await client.functions.waitFor(
             runId: started.runId,
@@ -135,7 +136,7 @@ final class FunctionsFailedStatusLiveTests: XCTestCase {
             options: FunctionWaitOptions(timeout: 120)
         )
         XCTAssertEqual(typedWait.status, "failed")
-        XCTAssertEqual(typedWait.error, settled.error)
+        XCTAssertEqual(typedWait.failure, settled.failure)
     }
 
     // MARK: - Behavior 13: a failed DSL durable run, through both surfaces

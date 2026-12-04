@@ -114,6 +114,8 @@ final class Db3SurfaceHermeticTests: XCTestCase {
         let _: (String) async throws -> Db3TypeState = api.getType(_:)
         let _: (String, String) async throws -> Db3TypeChange = api.setType(_:type:)
         let _: (String) async throws -> Db3AppAccess = api.getAppAccess(_:)
+        // #6567: the collections a db3 is in.
+        let _: (String, PaginationOptions?) async throws -> PaginatedResult<Db3CollectionInfo> = api.listCollections(_:options:)
         let _: (String, Db3AppAccessLevel?) async throws -> Db3AppAccessChange = api.setAppAccess(_:level:)
         let _: (String, String) async throws -> Db3Info = api.transfer(_:to:)
         let _: (String, Bool) async throws -> Db3OwnerRowChange = api.setOwnerRow(_:present:)

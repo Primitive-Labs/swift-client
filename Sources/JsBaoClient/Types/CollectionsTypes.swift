@@ -69,6 +69,26 @@ public enum CollectionPermission: RawRepresentable, CaseIterable, Codable, Senda
 /// `CollectionDocumentInfo.permission`.
 public typealias CollectionDocumentPermission = DocumentAccessLevel
 
+// DEPRECATED(#4718): goes with the collection `permission` fields it fills in.
+/// The collection level a row reports beside its role, for a row that omits
+/// it: the level the server sends today, `reader` for viewer and contributor
+/// and `read-write` for editor, manager and owner; `reader` with no role.
+func compatCollectionLevel<Level: RawRepresentable>(sent: String?, role: CollectionRole?) -> Level
+where Level.RawValue == String {
+    let raw: String
+    if let sent {
+        raw = sent
+    } else {
+        switch role {
+        case .owner, .manager, .editor: raw = "read-write"
+        case .contributor, .viewer, nil: raw = "reader"
+        }
+    }
+    // Both collection level types decode every string (an unknown one as
+    // `.unknown`), so this never fails.
+    return Level(rawValue: raw)!
+}
+
 // MARK: Collection metadata
 
 /// Metadata for a single collection. Mirrors JS `CollectionInfo`.
@@ -78,7 +98,7 @@ public struct CollectionInfo: Decodable, Sendable, Equatable {
     public let name: String
     public let description: String?
     /// The collection's stored type; `"default"` for every collection created
-    /// since collection roles.
+    /// since collection roles, and when the server does not send it.
     @available(*, deprecated, message: "Collections have fixed roles: read role and settings. Removed by #4718.")
     public let collectionType: String
     public let documentCount: Int
@@ -94,9 +114,43 @@ public struct CollectionInfo: Decodable, Sendable, Equatable {
     /// The caller's role on the collection. Populated by `list()`.
     public let role: CollectionRole?
     /// The caller's direct permission on the collection. Populated by
-    /// `list()` only — `nil` from `listAll()` / `get()`.
+    /// `list()` only: the level sent, or the one for `role` when the server
+    /// does not send it; `nil` from `listAll()` / `get()`.
     @available(*, deprecated, message: "Read role. Removed by #4718.")
     public let permission: CollectionPermission?
+}
+
+extension CollectionInfo {
+    private enum CodingKeys: String, CodingKey {
+        case collectionId, appId, name, description, collectionType, documentCount
+        case createdAt, createdBy, modifiedAt, custodian, settings, role, permission
+    }
+
+    /// Decodes a collection. A deprecated field the server does not send
+    /// reads its fallback.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let role = try c.decodeIfPresent(CollectionRole.self, forKey: .role)
+        let permissionSent = try c.decodeIfPresent(String.self, forKey: .permission)
+        self.init(
+            collectionId: try c.decode(String.self, forKey: .collectionId),
+            appId: try c.decode(String.self, forKey: .appId),
+            name: try c.decode(String.self, forKey: .name),
+            description: try c.decodeIfPresent(String.self, forKey: .description),
+            // DEPRECATED(#4718): the fallback goes when the server stops sending collectionType.
+            collectionType: try c.decodeIfPresent(String.self, forKey: .collectionType) ?? "default",
+            documentCount: try c.decode(Int.self, forKey: .documentCount),
+            createdAt: try c.decode(String.self, forKey: .createdAt),
+            createdBy: try c.decode(String.self, forKey: .createdBy),
+            modifiedAt: try c.decode(String.self, forKey: .modifiedAt),
+            custodian: try c.decodeIfPresent(String.self, forKey: .custodian),
+            settings: try c.decodeIfPresent(ResourceSettings.self, forKey: .settings),
+            role: role,
+            // DEPRECATED(#4718): the derived level goes when the server stops sending permission.
+            permission: permissionSent == nil && role == nil
+                ? nil : compatCollectionLevel(sent: permissionSent, role: role)
+        )
+    }
 }
 
 /// A document belonging to a collection. Mirrors JS `CollectionDocumentInfo`.
@@ -216,27 +270,73 @@ public struct DocumentCollectionInfo: Decodable, Sendable, Equatable {
 /// `CollectionGroupPermissionInfo`.
 public struct CollectionGroupPermissionInfo: Decodable, Sendable, Equatable {
     public let collectionId: String
+    // DEPRECATED(#4718): the fallback goes when the server stops sending groupType.
+    let groupTypeSent: String?
+    /// The group's stored type; `""` when the server does not send it.
     @available(*, deprecated, message: "Groups are addressed by groupId alone. Removed by #4718.")
-    public let groupType: String
+    public var groupType: String {
+        groupTypeSent ?? ""
+    }
     public let groupId: String
+    // DEPRECATED(#4718): the derived level goes when the server stops sending permission.
+    let permissionSent: String?
+    /// The group's level: the level sent, or the one for `role` when the
+    /// server does not send it.
     @available(*, deprecated, message: "Read role. Removed by #4718.")
-    public let permission: CollectionAccessLevel
+    public var permission: CollectionAccessLevel {
+        compatCollectionLevel(sent: permissionSent, role: role)
+    }
     /// The group's role on the collection.
     public let role: CollectionRole?
     public let grantedAt: String
     public let grantedBy: String
+
+    private enum CodingKeys: String, CodingKey {
+        case collectionId
+        case groupTypeSent = "groupType"
+        case groupId
+        case permissionSent = "permission"
+        case role, grantedAt, grantedBy
+    }
 }
 
 /// A direct member of a collection. Mirrors JS `CollectionMemberInfo`.
 public struct CollectionMemberInfo: Decodable, Sendable, Equatable {
     public let userId: String
+    /// The member's level: the level sent, or the one for `role` when the
+    /// server does not send it.
     @available(*, deprecated, message: "Read role. Removed by #4718.")
     public let permission: CollectionAccessLevel
     /// The member's role on the collection.
     public let role: CollectionRole?
     public let addedAt: String?
+    /// Who added the member; `""` when the server does not send it.
     @available(*, deprecated, message: "Read role. Removed by #4718.")
     public let addedBy: String
+}
+
+extension CollectionMemberInfo {
+    private enum CodingKeys: String, CodingKey {
+        case userId, permission, role, addedAt, addedBy
+    }
+
+    /// Decodes a member. A deprecated field the server does not send reads
+    /// its fallback.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let role = try c.decodeIfPresent(CollectionRole.self, forKey: .role)
+        self.init(
+            userId: try c.decode(String.self, forKey: .userId),
+            // DEPRECATED(#4718): the derived level goes when the server stops sending permission.
+            permission: compatCollectionLevel(
+                sent: try c.decodeIfPresent(String.self, forKey: .permission), role: role
+            ),
+            role: role,
+            addedAt: try c.decodeIfPresent(String.self, forKey: .addedAt),
+            // DEPRECATED(#4718): the fallback goes when the server stops sending addedBy.
+            addedBy: try c.decodeIfPresent(String.self, forKey: .addedBy) ?? ""
+        )
+    }
 }
 
 /// A collection's access info: its group grants and direct members.
@@ -255,13 +355,39 @@ public struct PendingCollectionInvitationEntry: Decodable, Sendable, Equatable {
     public let email: String
     /// The role the recipient will hold once they accept and sign in.
     public let role: CollectionRole?
-    /// The permission the recipient will hold once they accept and sign in.
+    /// The permission the recipient will hold once they accept and sign in:
+    /// the level sent, or the one for `role` when the server does not send it.
     @available(*, deprecated, message: "Read role. Removed by #4718.")
     public let permission: CollectionPermission
     public let invitationId: String
     public let createdAt: String
     public let expiresAt: String
     public let addedBy: String?
+}
+
+extension PendingCollectionInvitationEntry {
+    private enum CodingKeys: String, CodingKey {
+        case email, role, permission, invitationId, createdAt, expiresAt, addedBy
+    }
+
+    /// Decodes a pending invitation. A `permission` the server does not send
+    /// reads the level for `role`.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let role = try c.decodeIfPresent(CollectionRole.self, forKey: .role)
+        self.init(
+            email: try c.decode(String.self, forKey: .email),
+            role: role,
+            // DEPRECATED(#4718): the derived level goes when the server stops sending permission.
+            permission: compatCollectionLevel(
+                sent: try c.decodeIfPresent(String.self, forKey: .permission), role: role
+            ),
+            invitationId: try c.decode(String.self, forKey: .invitationId),
+            createdAt: try c.decode(String.self, forKey: .createdAt),
+            expiresAt: try c.decode(String.self, forKey: .expiresAt),
+            addedBy: try c.decodeIfPresent(String.self, forKey: .addedBy)
+        )
+    }
 }
 
 // MARK: Create / update inputs
@@ -474,13 +600,32 @@ public struct DirectCollectionAdd: Decodable, Sendable, Equatable {
     public let principal: String?
     /// The member's role (for `already_member`, the role already held).
     public let role: CollectionRole?
+    // DEPRECATED(#4718): the derived level goes when the server stops sending permission.
+    let permissionSent: String?
+    /// The member's level: the level sent, or the one for `role` when the
+    /// server does not send it.
     @available(*, deprecated, message: "Read role. Removed by #4718.")
-    public let permission: CollectionPermission
+    public var permission: CollectionPermission {
+        compatCollectionLevel(sent: permissionSent, role: role)
+    }
     public let addedAt: String?
+    // DEPRECATED(#4718): the fallback goes when the server stops sending addedBy.
+    let addedBySent: String?
+    /// Who added the member; `""` when the server does not send it.
     @available(*, deprecated, message: "Read role. Removed by #4718.")
-    public let addedBy: String
+    public var addedBy: String {
+        addedBySent ?? ""
+    }
     public let userName: String?
     public let userEmail: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case status, userId, principal, role
+        case permissionSent = "permission"
+        case addedAt
+        case addedBySent = "addedBy"
+        case userName, userEmail
+    }
 }
 
 /// Result of a deferred collection add — the email does not yet map to an
@@ -492,8 +637,14 @@ public struct DeferredCollectionAdd: Decodable, Sendable, Equatable {
     public let email: String
     /// The role the invitee receives when they sign up.
     public let role: CollectionRole?
+    // DEPRECATED(#4718): the derived level goes when the server stops sending permission.
+    let permissionSent: String?
+    /// The invitee's level: the level sent, or the one for `role` when the
+    /// server does not send it.
     @available(*, deprecated, message: "Read role. Removed by #4718.")
-    public let permission: CollectionPermission
+    public var permission: CollectionPermission {
+        compatCollectionLevel(sent: permissionSent, role: role)
+    }
     public let appInvitationCreated: Bool
     public let deferredId: String
     public let expiresAt: String
@@ -503,6 +654,12 @@ public struct DeferredCollectionAdd: Decodable, Sendable, Equatable {
     /// Tokenized accept token; combine with your app's accept-page URL. May
     /// be `nil`.
     public let inviteToken: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case status, email, role
+        case permissionSent = "permission"
+        case appInvitationCreated, deferredId, expiresAt, collectionId, invitationId, inviteToken
+    }
 }
 
 /// Result of `addMember` — either a direct or a deferred add, distinguished
@@ -533,14 +690,39 @@ public struct CollectionGroupMemberAdd: Decodable, Sendable, Equatable {
     /// The group as a principal: `group:<groupId>`.
     public let principal: String
     public let groupId: String
+    // DEPRECATED(#4718): the fallback goes when the server stops sending groupType.
+    let groupTypeSent: String?
+    /// The group's stored type; `""` when the server does not send it.
     @available(*, deprecated, message: "Groups are addressed by groupId alone. Removed by #4718.")
-    public let groupType: String
+    public var groupType: String {
+        groupTypeSent ?? ""
+    }
     public let role: CollectionRole
+    // DEPRECATED(#4718): the derived level goes when the server stops sending permission.
+    let permissionSent: String?
+    /// The group's level: the level sent, or the one for `role` when the
+    /// server does not send it.
     @available(*, deprecated, message: "Read role. Removed by #4718.")
-    public let permission: CollectionAccessLevel
+    public var permission: CollectionAccessLevel {
+        compatCollectionLevel(sent: permissionSent, role: role)
+    }
     public let addedAt: String?
+    // DEPRECATED(#4718): the fallback goes when the server stops sending addedBy.
+    let addedBySent: String?
+    /// Who added the group; `""` when the server does not send it.
     @available(*, deprecated, message: "Read role. Removed by #4718.")
-    public let addedBy: String
+    public var addedBy: String {
+        addedBySent ?? ""
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case status, principal, groupId
+        case groupTypeSent = "groupType"
+        case role
+        case permissionSent = "permission"
+        case addedAt
+        case addedBySent = "addedBy"
+    }
 }
 
 // MARK: Members as principals
@@ -557,11 +739,23 @@ public struct CollectionMemberEntry: Decodable, Sendable, Equatable {
     @available(*, deprecated, message: "Groups are addressed by groupId alone. Removed by #4718.")
     public let groupType: String?
     public let role: CollectionRole
+    // DEPRECATED(#4718): the derived level goes when the server stops sending permission.
+    let permissionSent: String?
+    /// The member's level: the level sent, or the one for `role` when the
+    /// server does not send it.
     @available(*, deprecated, message: "Read role. Removed by #4718.")
-    public let permission: CollectionAccessLevel
+    public var permission: CollectionAccessLevel {
+        compatCollectionLevel(sent: permissionSent, role: role)
+    }
     public let addedAt: String?
     @available(*, deprecated, message: "Read role. Removed by #4718.")
     public let addedBy: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case principal, userId, groupId, groupType, role
+        case permissionSent = "permission"
+        case addedAt, addedBy
+    }
 }
 
 /// Where a user's collection role comes from: their own row, or the group

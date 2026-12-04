@@ -203,6 +203,40 @@ public final class Db3BlobContext: Sendable {
         return result
     }
 
+    /// Mint a signed read URL for each of the db3's blobs named, in one
+    /// request. Each URL downloads its blob with no credential until
+    /// `expiresAt`, so it fits `AsyncImage` or a reader who holds no grant;
+    /// an id with no uploaded blob comes back in `missing`. Whoever may read
+    /// the db3 may mint.
+    ///
+    /// Nothing is kept on the device: a blob loaded through a URL is not
+    /// cached by the client, and the call is never queued (offline it throws
+    /// `.offline`). Mint again after a blob is re-uploaded: a URL opens only
+    /// the bytes it was minted for.
+    ///
+    /// ```swift
+    /// let signed = try await client.db3.blobs(db3Id).getSignedUrls(blobIds: ids)
+    /// ```
+    /// - Parameters:
+    ///   - blobIds: The blobs, 0 to 100 ids.
+    ///   - expiresInSeconds: How long every URL works, 30 to 86,400 seconds; the server's default is 300.
+    ///   - disposition: `.inline` is honoured only for non-SVG images, audio and video; anything else downloads.
+    /// - Throws: `HttpError` for a refusal: 400 `SIGNED_URL_OPTIONS_INVALID`
+    ///   (`details.field` names the field) for more than 100 ids or an expiry
+    ///   out of range, 403 for a caller who may not read the db3; `JsBaoError`
+    ///   `.db3LocalOnly` for a db3 that lives only on this device.
+    /// - Stability: beta
+    public func getSignedUrls(
+        blobIds: [String], expiresInSeconds: Int? = nil, disposition: BlobDisposition? = nil
+    ) async throws -> BlobSignedUrlsResult {
+        try refuseDotSegments()
+        try await refuseIfLocalOnly()
+        return try await transport.request(
+            method: .post, path: path("/signed-urls"),
+            body: BlobSignedUrlsBody(blobIds: blobIds, expiresInSeconds: expiresInSeconds, disposition: disposition)
+        )
+    }
+
     /// A blob's bytes: the local copy, else the server's (kept locally).
     /// - Parameters:
     ///   - blobId: The blob.

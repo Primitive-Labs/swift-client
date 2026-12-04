@@ -13,90 +13,6 @@ import Foundation
 // same block — which on this side is enforced by construction, because Swift
 // can only decode the keys it declares.
 
-/// Why a function run failed. The ONE structured error on this surface.
-///
-/// The workflow type carries two fields for this — a message on `error` and a
-/// normalized `failure` beside it — because principle 5 forbade moving a
-/// published value. This is a new type, so it has one.
-public struct FunctionRunError: Decodable, Sendable, Equatable {
-    /// The thrown error's own NAME, when the engine preserved one (`Error`,
-    /// `TypeError`, a tenant's own class).
-    ///
-    /// `nil` for a failure read off the persisted row: the platform keeps only
-    /// the message there and labels it `WorkflowError`, which is a placeholder
-    /// rather than a name, so this client drops it. Also `nil` whenever the
-    /// engine dropped the name, which the deployed engine does. NEVER the
-    /// platform's code — read ``code`` for that.
-    public let name: String?
-    /// What went wrong. A failure the client publishes is one it can describe,
-    /// so this is never absent. A platform refusal leads its message with its
-    /// code (`FUNCTION_OUTPUT_INVALID: …`).
-    public let message: String
-    /// The platform's classification, when it made one. The same value as
-    /// ``FunctionRunInfo/errorCode``.
-    ///
-    /// A plain `String?`, by the Swift client's convention: a spelling the
-    /// server adds must never fail a decode. The closed set is documented on
-    /// the JS client's `FunctionRunErrorCode`.
-    public let code: String?
-    /// Whatever else the wire object carried, key for key. A wire `details` is
-    /// one of those remaining keys like any other, so an error sending
-    /// `details: ["x"]` reads here as `details` containing `{"details": ["x"]}`.
-    public let details: JSONValue?
-
-    public init(
-        name: String? = nil,
-        message: String,
-        code: String? = nil,
-        details: JSONValue? = nil
-    ) {
-        self.name = name
-        self.message = message
-        self.code = code
-        self.details = details
-    }
-
-    /// The platform's placeholder name, which is not a name.
-    ///
-    /// `settledStatusResponse` writes `{ name: "WorkflowError", message }` for
-    /// EVERY failure read off a terminal row, function rows included — and
-    /// since the engine sink settles a function run's row at the end of its
-    /// invocation, that is the ordinary path a caller's first read takes. It
-    /// says nothing about the function, so the function readers drop it rather
-    /// than moving it into ``details``.
-    static let platformPlaceholderName = "WorkflowError"
-
-    /// Read a raw `status.error` value, or `nil` when there is none to publish.
-    ///
-    /// NEVER throws and never fails the read around it — the same rule, and
-    /// the whole reason that child existed. Delegates to
-    /// ``RunErrorEnvelope/read(_:)``, which is the one parser for this field,
-    /// and adds the two function-side projections: the wire's `code` key is
-    /// lifted out of the remaining keys, and the placeholder name is dropped.
-    public static func read(_ value: JSONValue?) -> FunctionRunError? {
-        guard let base = RunErrorEnvelope.read(value) else { return nil }
-
-        // Only a STRING `code` is lifted. A `code` of another JSON kind is not
-        // the platform's classification whatever else it is, so it stays under
-        // `details` as the ordinary extra key it is.
-        var code: String? = nil
-        var details = base.details
-        if let object = details?.objectValue, let raw = object["code"]?.stringValue {
-            code = raw
-            var rest = object
-            rest.removeValue(forKey: "code")
-            details = rest.isEmpty ? nil : .object(rest)
-        }
-
-        return FunctionRunError(
-            name: base.name == platformPlaceholderName ? nil : base.name,
-            message: base.message,
-            code: code,
-            details: details
-        )
-    }
-}
-
 /// A function run's row, with only the fields a function row has.
 ///
 /// `workflowId`, `workflowKey`, `revisionId`, `skipReason` and the three
@@ -131,10 +47,10 @@ public struct FunctionRunInfo: Decodable, Sendable, Equatable {
     public let queueDelayMs: Int?
     public let createCallDurationMs: Int?
     public let endedAt: String?
-    public let errorMessage: String?
-    /// The platform's classification of this failure. Same value as
-    /// ``FunctionRunError/code``.
-    public let errorCode: String?
+    /// How the run ended when it did not complete. Present on a listed run
+    /// (`functions.listRuns`) only: a status read answers it as
+    /// ``FunctionRunStatus/failure``.
+    public let failure: FunctionFailure?
     public let errorTitle: String?
     public let meta: JSONValue?
 
@@ -144,7 +60,7 @@ public struct FunctionRunInfo: Decodable, Sendable, Equatable {
         case parentFunctionKey, parentRunId, nestDepth
         case status, startedAt, executionStartedAt, queueDelayMs
         case createCallDurationMs, endedAt
-        case errorMessage, errorCode, errorTitle, meta
+        case failure, errorTitle, meta
     }
 
     public init(
@@ -165,8 +81,7 @@ public struct FunctionRunInfo: Decodable, Sendable, Equatable {
         queueDelayMs: Int? = nil,
         createCallDurationMs: Int? = nil,
         endedAt: String? = nil,
-        errorMessage: String? = nil,
-        errorCode: String? = nil,
+        failure: FunctionFailure? = nil,
         errorTitle: String? = nil,
         meta: JSONValue? = nil
     ) {
@@ -187,8 +102,7 @@ public struct FunctionRunInfo: Decodable, Sendable, Equatable {
         self.queueDelayMs = queueDelayMs
         self.createCallDurationMs = createCallDurationMs
         self.endedAt = endedAt
-        self.errorMessage = errorMessage
-        self.errorCode = errorCode
+        self.failure = failure
         self.errorTitle = errorTitle
         self.meta = meta
     }
@@ -215,55 +129,11 @@ public struct FunctionRunInfo: Decodable, Sendable, Equatable {
         queueDelayMs = try c.decodeIfPresent(Int.self, forKey: .queueDelayMs)
         createCallDurationMs = try c.decodeIfPresent(Int.self, forKey: .createCallDurationMs)
         endedAt = try c.decodeIfPresent(String.self, forKey: .endedAt)
-        errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
-        errorCode = try c.decodeIfPresent(String.self, forKey: .errorCode)
+        // A `failure` the client cannot read is "no failure", never a thrown
+        // run block.
+        failure = (try? c.decodeIfPresent(FunctionFailure.self, forKey: .failure)) ?? nil
         errorTitle = try c.decodeIfPresent(String.self, forKey: .errorTitle)
         meta = try c.decodeIfPresent(JSONValue.self, forKey: .meta)
-    }
-}
-
-/// The raw shape every `status.error` arrives in, parsed once.
-///
-/// OWNED BY THIS SURFACE, as ``FunctionRunSlice`` is: the workflow surface it
-/// once shared the field with retired with the DSL engine.
-///
-/// NEVER throws and never fails the read around it — this rule. A value
-/// of another JSON kind, and an object whose `message` is not a string, are
-/// both "no error the client can describe", the same reading the `slice`
-/// block takes: a status is an answer about a run, and a field the
-/// client cannot vouch for must not cost the caller the answer.
-struct RunErrorEnvelope {
-    let name: String?
-    let message: String
-    let details: JSONValue?
-
-    static func read(_ value: JSONValue?) -> RunErrorEnvelope? {
-        guard let value, !value.isNull else { return nil }
-
-        // The older form: a bare string is the message and nothing else.
-        if let message = value.stringValue {
-            return RunErrorEnvelope(name: nil, message: message, details: nil)
-        }
-
-        guard let object = value.objectValue else { return nil }
-        guard let message = object["message"]?.stringValue else { return nil }
-
-        // A `name` that is not a string reads as no name. It is the error's
-        // NAME, and one invented out of a number would be worse than none —
-        // and it is the `name` key rather than one of the remaining ones, so
-        // it does not fall through into `details` either.
-        let name = object["name"]?.stringValue
-
-        var rest: [String: JSONValue] = [:]
-        for (key, entry) in object where key != "name" && key != "message" {
-            rest[key] = entry
-        }
-
-        return RunErrorEnvelope(
-            name: name,
-            message: message,
-            details: rest.isEmpty ? nil : .object(rest)
-        )
     }
 }
 
@@ -445,7 +315,7 @@ public struct FunctionRunSlice: Decodable, Sendable, Equatable {
 ///
 /// Decoded FIELD BY FIELD through the nested `status` container, following
 /// this rule: a surprise in one field cannot cost the caller the read, so a
-/// malformed `error` or `slice` drops to `nil` with the status kept. An
+/// malformed `failure` or `slice` drops to `nil` with the status kept. An
 /// already-flattened payload decodes by the same rule.
 public struct FunctionRunStatus: Decodable, Sendable, Equatable {
     /// The server's status for this run, verbatim. The six words a function
@@ -458,39 +328,40 @@ public struct FunctionRunStatus: Decodable, Sendable, Equatable {
     /// `true` only when the platform could store a PREVIEW of the output
     /// rather than the whole value. `nil` otherwise.
     public let outputTruncated: Bool?
-    /// Present when the run failed. The one structured error.
-    public let error: FunctionRunError?
+    /// How the run ended when it did not complete: present for `failed`,
+    /// `terminated` and `denied`, `nil` otherwise.
+    public let failure: FunctionFailure?
     public let run: FunctionRunInfo?
     public let slice: FunctionRunSlice?
 
     private enum CodingKeys: String, CodingKey {
-        case status, output, outputTruncated, error, run, slice
+        case status, output, outputTruncated, failure, run, slice
     }
 
     /// The keys the server nests under `status`.
     private enum NestedKeys: String, CodingKey {
-        case status, output, outputTruncated, error
+        case status, output, outputTruncated, failure
     }
 
     public init(
         status: String,
         output: JSONValue? = nil,
         outputTruncated: Bool? = nil,
-        error: FunctionRunError? = nil,
+        failure: FunctionFailure? = nil,
         run: FunctionRunInfo? = nil,
         slice: FunctionRunSlice? = nil
     ) {
         self.status = status
         self.output = output
         self.outputTruncated = outputTruncated
-        self.error = error
+        self.failure = failure
         self.run = run
         self.slice = slice
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        var rawError: JSONValue? = nil
+        var decodedFailure: FunctionFailure? = nil
         if let nested = try? c.nestedContainer(keyedBy: NestedKeys.self, forKey: .status) {
             let nestedStatus: String? =
                 try? nested.decodeIfPresent(String.self, forKey: .status)
@@ -500,14 +371,14 @@ public struct FunctionRunStatus: Decodable, Sendable, Equatable {
             output = try nestedOutput ?? c.decodeIfPresent(JSONValue.self, forKey: .output)
             outputTruncated =
                 (try? nested.decodeIfPresent(Bool.self, forKey: .outputTruncated)) ?? nil
-            rawError = (try? nested.decodeIfPresent(JSONValue.self, forKey: .error)) ?? nil
+            decodedFailure = (try? nested.decodeIfPresent(FunctionFailure.self, forKey: .failure)) ?? nil
         } else {
             status = try c.decodeIfPresent(String.self, forKey: .status) ?? ""
             output = try c.decodeIfPresent(JSONValue.self, forKey: .output)
             outputTruncated = try? c.decodeIfPresent(Bool.self, forKey: .outputTruncated)
-            rawError = try? c.decodeIfPresent(JSONValue.self, forKey: .error)
+            decodedFailure = (try? c.decodeIfPresent(FunctionFailure.self, forKey: .failure)) ?? nil
         }
-        error = FunctionRunError.read(rawError)
+        failure = decodedFailure
         // A block the client cannot read is "no block", never a thrown status:
         // the run and the slice are observability beside the answer.
         run = try? c.decodeIfPresent(FunctionRunInfo.self, forKey: .run)
@@ -545,7 +416,9 @@ public struct FunctionRunResult<Output: Decodable & Sendable>: Sendable {
     public let status: String
     public let output: Output?
     public let outputTruncated: Bool?
-    public let error: FunctionRunError?
+    /// How the run ended when it did not complete; see
+    /// ``FunctionRunStatus/failure``.
+    public let failure: FunctionFailure?
     public let run: FunctionRunInfo?
     public let slice: FunctionRunSlice?
 
@@ -553,14 +426,14 @@ public struct FunctionRunResult<Output: Decodable & Sendable>: Sendable {
         status: String,
         output: Output? = nil,
         outputTruncated: Bool? = nil,
-        error: FunctionRunError? = nil,
+        failure: FunctionFailure? = nil,
         run: FunctionRunInfo? = nil,
         slice: FunctionRunSlice? = nil
     ) {
         self.status = status
         self.output = output
         self.outputTruncated = outputTruncated
-        self.error = error
+        self.failure = failure
         self.run = run
         self.slice = slice
     }

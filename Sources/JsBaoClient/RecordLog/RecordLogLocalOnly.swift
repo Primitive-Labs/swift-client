@@ -621,5 +621,7 @@ extension Db3Index {
         self.generation = nil
         self.revision = nil
         self.annModel = nil
+        // The device counts its own skipped rows in its local index status, never here.
+        self.skipped = nil
     }
 }

@@ -111,7 +111,7 @@ An app on an image library sends the object's `downloadRequest(blobId:)` (`clien
 
 ## Blobs
 
-`client.db3.blobs(db3Id)` holds a database's files and `client.blobBuckets.blobs(bucket)` a bucket's, with the same methods: `upload`, `list`, `get`, `read`, `prefetch`, `delete`, `deleteBatch`, `downloadUrl`, `downloadRequest` and the upload queue (`uploadsAsync`, pause and resume). Bucket administration (`createBucket`, `updateBucket`, `getSignedUrl`, …) stays on `client.blobBuckets`.
+`client.db3.blobs(db3Id)` holds a database's files and `client.blobBuckets.blobs(bucket)` a bucket's, with the same methods: `upload`, `list`, `get`, `read`, `prefetch`, `delete`, `deleteBatch`, `getSignedUrls`, `downloadUrl`, `downloadRequest` and the upload queue (`uploadsAsync`, pause and resume). Bucket administration (`createBucket`, `updateBucket`, …) stays on `client.blobBuckets`.
 
 ```swift
 let avatars = client.blobBuckets.blobs("avatars")
@@ -119,10 +119,12 @@ let uploaded = try await avatars.upload(
     data: png, options: BucketBlobUploadOptions(filename: "me.png", contentType: "image/png", tags: ["profile"])
 )
 let bytes = try await avatars.read(blobId: uploaded.blobId)
+let signed = try await avatars.getSignedUrls(blobIds: [uploaded.blobId], expiresInSeconds: 3600, disposition: .inline)
 ```
 
 - **Offline:** an upload made offline, or one that cannot reach the server, is stored and queued and answers `bytesTransferred == 0`; the queue is kept in the client's storage and sent after reconnecting, by this launch or the next. A refusal (400, 403, 404, 409, 413) throws and queues nothing, and a queued upload answered one is dropped with `willRetry: false`. A 409 means other bytes are already stored under the id: upload them under a new id.
 - **Local copies:** `read` serves the copy on the device first; with none, offline, it throws `JsBaoError` `.offline`. A copy confirmed less than 30 minutes ago is served with no request. An older one is checked by the read that finds it while online: a `304` keeps it and restarts the 30 minutes, a `403` or `404` removes every copy of the blob and the read throws, a `200` replaces it; a check that cannot decide serves the copy as it is. A copy is served only to the user it was kept under, a blob over 10 MB is not kept, and a db3's copies go when the db3 is gone or evicted. Copies are kept in memory; queued uploads survive a restart.
+- **Signed URLs:** `getSignedUrls(blobIds:expiresInSeconds:disposition:)` mints, in one request, a URL for each of up to 100 blobs that opens it with no token until `expiresAt`, for `AsyncImage` or a reader who holds no access; ids with no blob come back in `missing`. It is never queued (offline it throws `.offline`), and nothing it answers, nor a blob loaded through a URL, is kept on the device. The server's refusal comes back as `HttpError`: `400 SIGNED_URL_OPTIONS_INVALID` for more than 100 ids or an expiry outside 30 to 86,400 seconds, `403` for an id the caller may not share or read.
 - **A change of user:** a `read` or `prefetch` belongs to the user signed in when it is called. Once another user is signed in, the read sends nothing and throws `JsBaoError` `.blobReadIdentityChanged`, and the prefetch stops; read again as the new user.
 - **Choosing an id:** `BucketBlobUploadOptions(blobId:)` takes a ULID, checked on the device (`.invalidArgument` otherwise). The upload waits until this user's queued uploads from an earlier launch are restored; if they cannot be read, it throws `.unavailable` and stores nothing. While an upload of the id is queued here, the same bytes for the same bucket answer it again; another bucket, other bytes or another user throw `.invalidArgument` and leave the queued upload as it is.
 

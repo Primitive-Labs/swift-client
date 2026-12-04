@@ -158,6 +158,12 @@ final class TypedQueryCompileHermeticTests: XCTestCase {
         "id": "id", "stringset": "tags", "vector": "embedding", "geo": "location",
     ]
 
+    /// Manifest operators no Swift token has a method for yet, named so the
+    /// debt is visible: `$geoWithin` (#6586) until #6589 adds the geo
+    /// token's method and empties this set. Any other operator with no
+    /// method still fails the parity test.
+    private static let awaitingSwift: Set<String> = ["$geoWithin"]
+
     /// Each manifest operator's token method.
     private static let methodOfOperator: [String: String] = [
         "$eq": "eq", "$ne": "ne", "$in": "in", "$nin": "notIn", "$exists": "exists",
@@ -199,8 +205,9 @@ final class TypedQueryCompileHermeticTests: XCTestCase {
     /// For every kind and operator row the manifest names, the token's method
     /// compiles exactly when the manifest lists the pair; `isNull()` exactly
     /// where the kind's shorthand takes `null`; a `Date` operand on the date
-    /// token never. No pair is excepted, and every kind the manifest names is
-    /// probed (`geo` too, since #6583).
+    /// token never. No pair is excepted but the operators awaiting Swift
+    /// (`awaitingSwift`), and every kind the manifest names is probed (`geo`
+    /// too, since #6583).
     func testEachTokenTakesExactlyTheManifestsOperators() throws {
         let manifest = try Self.manifest()
         let kinds = try XCTUnwrap(manifest["kinds"] as? [String])
@@ -208,6 +215,9 @@ final class TypedQueryCompileHermeticTests: XCTestCase {
         let capabilities = try XCTUnwrap(manifest["capabilities"] as? [String: [String: Any]])
         XCTAssertEqual(Set(kinds), Set(Self.fieldOfKind.keys), "the ledger has a field of every kind the manifest names")
         XCTAssertTrue(kinds.contains("geo"))
+        let rowOperators = Set(try rows.map { try XCTUnwrap($0["operator"] as? String) })
+        XCTAssertTrue(Self.awaitingSwift.isSubset(of: rowOperators), "an operator awaiting Swift is a manifest row: \(Self.awaitingSwift.subtracting(rowOperators))")
+        XCTAssertTrue(Self.awaitingSwift.isDisjoint(with: Set(Self.methodOfOperator.keys)), "an operator with a token method awaits nothing")
         var lines = ["import Foundation", "import JsBaoClient", "", "func parity() {", "    let f = Entry6270.fields"]
         for kind in kinds {
             let field = try XCTUnwrap(Self.fieldOfKind[kind])
@@ -215,6 +225,7 @@ final class TypedQueryCompileHermeticTests: XCTestCase {
             let listed = try XCTUnwrap(capability["operators"] as? [String], kind)
             for row in rows {
                 let op = try XCTUnwrap(row["operator"] as? String)
+                if Self.awaitingSwift.contains(op) { continue }
                 let method = try XCTUnwrap(Self.methodOfOperator[op], "no token method for \(op)")
                 let value = try Self.operand(try XCTUnwrap(row["value"] as? String), kind: kind)
                 lines.append("    _ = f.\(field).\(method)(\(value))" + (listed.contains(op) ? "" : " // REFUSE"))

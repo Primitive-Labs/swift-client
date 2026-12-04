@@ -281,6 +281,16 @@ let package = Package(
             path: "Tests/JsBaoClientTests/CrossPlatform/E2E/swift",
             plugins: [.plugin(name: "JsBaoCodegenPlugin")]
         ),
+        // The Swift participant of the three-way document E2E: the real
+        // client in a CLI speaking the document session protocol
+        // (`CrossPlatform/E2E/README.md`). Spawned by the Android client's
+        // `ThreeWayDocumentLiveTests`, beside the Kotlin mini-app and the JS
+        // client peer. No codegen plugin: it reads documents, not models.
+        .executableTarget(
+            name: "E2EDocumentMiniApp",
+            dependencies: ["JsBaoClient"],
+            path: "Tests/JsBaoClientTests/CrossPlatform/E2E/swift-documents"
+        ),
         // The bundled SQLite's first use in a fresh process: `sqlite3_config`
         // before first use, then two threads open the process's first
         // connections at once and each asks for vec1, again after a

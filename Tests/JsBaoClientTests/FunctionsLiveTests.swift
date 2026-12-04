@@ -79,7 +79,7 @@ final class FunctionsLiveTests: XCTestCase {
         XCTAssertEqual(completed.status, "completed")
         XCTAssertEqual(completed.output?["total"]?.numberValue, 5)
         XCTAssertNotNil(completed.limits, "the sandbox ran, so the ceilings it ran under are reported")
-        XCTAssertNil(completed.error)
+        XCTAssertNil(completed.failure)
 
         let boom = key("boom")
         try await ctx.pushFunction(
@@ -92,7 +92,7 @@ final class FunctionsLiveTests: XCTestCase {
             boom, input: nil as JSONValue?, timeout: generousTimeout
         )
         XCTAssertEqual(failed.status, "failed")
-        XCTAssertTrue(failed.error?.contains("nope") == true, "\(String(describing: failed.error))")
+        XCTAssertTrue(failed.failure?.message?.contains("nope") == true, "\(String(describing: failed.failure))")
         XCTAssertNil(failed.output)
 
         let slow = key("slow")
@@ -127,7 +127,7 @@ final class FunctionsLiveTests: XCTestCase {
         let arrayResult: FunctionResult<Echo<[String]>> = try await client.functions.invoke(
             tags, input: ["a", "b"], timeout: generousTimeout
         )
-        XCTAssertEqual(arrayResult.status, "completed", "\(String(describing: arrayResult.error))")
+        XCTAssertEqual(arrayResult.status, "completed", "\(String(describing: arrayResult.failure))")
         XCTAssertEqual(arrayResult.output, Echo(echoed: ["a", "b"]))
 
         let shout = key("shout")
@@ -140,7 +140,7 @@ final class FunctionsLiveTests: XCTestCase {
         let stringResult: FunctionResult<Echo<String>> = try await client.functions.invoke(
             shout, input: "hello", timeout: generousTimeout
         )
-        XCTAssertEqual(stringResult.status, "completed", "\(String(describing: stringResult.error))")
+        XCTAssertEqual(stringResult.status, "completed", "\(String(describing: stringResult.failure))")
         XCTAssertEqual(stringResult.output, Echo(echoed: "hello"))
     }
 
@@ -267,7 +267,7 @@ final class FunctionsLiveTests: XCTestCase {
         let settled = try await client.functions.waitFor(
             runId: started.runId, options: FunctionWaitOptions(timeout: 120)
         )
-        XCTAssertEqual(settled.status, "completed", "\(String(describing: settled.error))")
+        XCTAssertEqual(settled.status, "completed", "\(String(describing: settled.failure))")
 
         // The wrapper settles the record as the run ends, so re-read briefly:
         // the case is about the settled record, not about winning a race with

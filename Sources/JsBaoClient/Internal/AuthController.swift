@@ -1817,6 +1817,10 @@ public final class AuthController: @unchecked Sendable {
         // the server logout below, whose own 401 path can drive a refresh.
         lock.withLock { blockNonInteractiveAuth = true }
 
+        // The signed-out user's analytics go out (or into their own row) while
+        // their token and socket are still up (#6597).
+        await onLogoutBegin?(options)
+
         // JS parity (#2655): step 1 of the JS `logout()` is a best-effort
         // `POST /auth/logout` that clears the server's refresh cookie. It runs
         // before the token is dropped so the request still carries the bearer
@@ -1876,6 +1880,12 @@ public final class AuthController: @unchecked Sendable {
     /// Wired by `JsBaoClient` (which owns the WebSocket lifecycle); `nil` when
     /// the controller is used standalone.
     var onLogoutDisconnect: (@Sendable () async -> Void)?
+
+    /// Client-owned work awaited at the start of every logout, before the
+    /// server logout and before the token is dropped, with the logout's
+    /// options. Wired by `JsBaoClient` to drain the analytics queue; `nil`
+    /// when the controller is used standalone.
+    var onLogoutBegin: (@Sendable (LogoutOptions) async -> Void)?
 
     /// Client-owned logout cleanup, awaited on EVERY logout before
     /// `onLogoutDisconnect` and before `AuthLogoutCompleteEvent`.

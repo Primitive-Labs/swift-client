@@ -162,11 +162,29 @@ public struct DeferredGroupGrant: Decodable, Sendable, Equatable {
     /// Always `.group`.
     public let type: DeferredGrantType
     public let email: String
-    public let groupType: String
+    // DEPRECATED(#4718): the fallback goes when the server stops sending groupType.
+    let groupTypeSent: String?
+    /// The group's stored type; `""` when the server does not send it.
+    public var groupType: String {
+        groupTypeSent ?? ""
+    }
     public let groupId: String
-    public let addedBy: String
+    // DEPRECATED(#4718): the fallback goes when the server stops sending addedBy.
+    let addedBySent: String?
+    /// Who made the grant; `""` when the server does not send it.
+    public var addedBy: String {
+        addedBySent ?? ""
+    }
     public let createdAt: String
     public let expiresAt: String
+
+    private enum CodingKeys: String, CodingKey {
+        case deferredId, type, email
+        case groupTypeSent = "groupType"
+        case groupId
+        case addedBySent = "addedBy"
+        case createdAt, expiresAt
+    }
 }
 
 /// One entry in `listDeferredGrants` — a document- or group-scoped grant,
