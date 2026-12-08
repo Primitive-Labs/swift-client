@@ -11,6 +11,9 @@
 // `"db3": true` keeps its db3 stores in SQLite under a temporary directory
 // outside the checkout (a db3 does not sync on `.memory` storage), removed
 // when the client is destroyed; the db3 ops write and read a db3's records.
+// Schemas registered with `db3Register` (TOML) before `start` are the
+// client's models: `db3Query`, `db3Count` and `db3Aggregate` read a db3
+// through `client.codegen` scoped to it, as the generated models do.
 
 import Foundation
 import JsBaoClient
@@ -62,6 +65,8 @@ final class DocumentSession {
     private var client: JsBaoClient?
     private var documents: [String: YDocument] = [:]
     private var directory: URL?
+    private var schemas: [String: PrimitiveSchema] = [:]
+    private var schemaOrder: [String] = []
 
     func handle(_ op: String, _ request: [String: Any]) async throws -> [String: Any] {
         switch op {
@@ -78,7 +83,7 @@ final class DocumentSession {
             client = started
             // A db3's store opens with the storage provider's database.
             if directory != nil {
-                started.registerModels([PrimitiveSchema]())
+                started.registerModels(schemaOrder.compactMap { schemas[$0] })
                 _ = await started.waitForStorageReady()
             }
             try await started.connect()
@@ -164,6 +169,36 @@ final class DocumentSession {
                 cursor = page.hasMore ? page.nextCursor : nil
             } while cursor != nil
             return ["rows": rows]
+        case "db3Register":
+            guard client == nil else { throw MiniAppError("db3Register must come before start") }
+            for schema in try TomlSchemaLoader.load(tomlString: try string(request, "toml")) {
+                if schemas[schema.name] == nil { schemaOrder.append(schema.name) }
+                schemas[schema.name] = schema
+            }
+            return ["models": schemaOrder]
+        case "db3Query":
+            let id = try string(request, "documentId")
+            let schema = try registered(request)
+            let codegen = try requireClient().codegen
+            let options = request["options"] as? [String: Any] ?? [:]
+            let sort = (options["sort"] as? [[Any]])?.compactMap { pair -> (String, Int)? in
+                guard pair.count == 2, let field = pair[0] as? String, let direction = pair[1] as? Int else { return nil }
+                return (field, direction)
+            }
+            let queryOptions = QueryOptions(sortOrder: sort, limit: options["limit"] as? Int, db3: [id])
+            let filter = try Wire.filter(request["filter"])
+            let includes = try (request["include"] as? [[String: Any]] ?? []).map { try include($0) }
+            let rows = includes.isEmpty
+                ? try codegen.query(schema, filter: filter, options: queryOptions)
+                : try codegen.query(schema, filter: filter, options: queryOptions, include: includes)
+            return ["rows": try rows.map { try Db3Values.json($0) }]
+        case "db3Count":
+            let id = try string(request, "documentId")
+            return ["count": try requireClient().codegen.count(try registered(request), filter: try Wire.filter(request["filter"]), options: QueryOptions(db3: [id]))]
+        case "db3Aggregate":
+            let id = try string(request, "documentId")
+            let rows = try requireClient().codegen.aggregate(try registered(request), options: try Wire.aggregate(request["options"] as? [String: Any] ?? [:], db3: id))
+            return ["rows": try rows.map { try Db3Values.json($0) }]
         case "destroy":
             await destroy()
             return [:]
@@ -187,6 +222,25 @@ final class DocumentSession {
         try FileManager.default.createDirectory(at: made, withIntermediateDirectories: true)
         directory = made
         return .sqlite(directory: made.appendingPathComponent("client.sqlite").path)
+    }
+
+    /// The registered schema `request["model"]` names.
+    private func registered(_ request: [String: Any]) throws -> PrimitiveSchema {
+        let name = try string(request, "model")
+        guard let schema = schemas[name] else { throw MiniAppError("no registered model \(name): send db3Register first") }
+        return schema
+    }
+
+    /// An include spec as the room takes it, as an `Include` over a registered model.
+    private func include(_ spec: [String: Any]) throws -> Include {
+        let target = try requireClient().codegen.includeTarget(for: try registered(["model": spec["model"] as Any]))
+        guard let kind = (spec["type"] as? String).flatMap(IncludeKind.init(rawValue:)) else { throw MiniAppError("an include needs a type") }
+        return Include(
+            type: kind, target: target, sourceField: spec["sourceField"] as? String, foreignKey: spec["foreignKey"] as? String,
+            filter: try Wire.filter(spec["filter"]), sort: spec["sort"] as? [String: Int],
+            limit: spec["limit"] as? Int, projection: spec["projection"] as? [String: Int], resultKey: spec["as"] as? String,
+            include: try (spec["include"] as? [[String: Any]])?.map { try include($0) }
+        )
     }
 
     private func requireClient() throws -> JsBaoClient {
@@ -267,6 +321,41 @@ enum Db3Values {
     static func json(_ row: [String: JSONValue]) throws -> Any {
         let data = try JSONEncoder().encode(row)
         return try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+    }
+}
+
+/// Query inputs as the room's request JSON carries them, read into the client's types.
+enum Wire {
+    /// A filter object (absent: none).
+    static func filter(_ value: Any?) throws -> DocumentFilter? {
+        guard let value, !(value is NSNull) else { return nil }
+        let data = try JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed])
+        guard case .object(let object) = try JSONDecoder().decode(JSONValue.self, from: data) else {
+            throw MiniAppError("a filter must be a JSON object")
+        }
+        return object
+    }
+
+    /// An aggregate request's options, scoped to `db3`.
+    static func aggregate(_ options: [String: Any], db3: String) throws -> AggregateOptions {
+        let groupBy: [AggregateGroupBy] = try (options["groupBy"] as? [Any] ?? []).map { level in
+            if let field = level as? String { return .field(field) }
+            guard let object = level as? [String: Any], let field = object["field"] as? String else { throw MiniAppError("a groupBy level must be a field or an object") }
+            if let contains = object["contains"] as? String { return .stringSetMembership(field: field, contains: contains) }
+            guard let period = (object["period"] as? String).flatMap(DatePeriod.init(rawValue:)) else { throw MiniAppError("a groupBy object needs contains or period") }
+            return .datePeriod(field: field, period: period)
+        }
+        let operations: [AggregateOperation] = try (options["operations"] as? [[String: Any]] ?? []).map { op in
+            guard let type = (op["type"] as? String).flatMap(AggregateOperation.OperationType.init(rawValue:)) else { throw MiniAppError("an operation needs a type") }
+            return AggregateOperation(type: type, field: op["field"] as? String, outputField: op["outputField"] as? String)
+        }
+        let sort = (options["sort"] as? [String: Any]).flatMap { sort in
+            (sort["field"] as? String).map { AggregateSort(field: $0, direction: sort["direction"] as? Int ?? 1) }
+        }
+        return AggregateOptions(
+            groupBy: groupBy, operations: operations, filter: try filter(options["filter"]), sort: sort,
+            limit: options["limit"] as? Int, db3: [db3]
+        )
     }
 }
 

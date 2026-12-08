@@ -124,7 +124,8 @@ final class RecordLogReadForce {
 ///   partial index proves at prepare time; include legs plan freely.
 /// - A member force reads that member table for its field and no other.
 /// - `none` reads through the view's primary-key autoindex with no member or
-///   text table; a `$search` is refused, and a `$near` under any force.
+///   text table; a `$search` is refused, and a `$near`, `$geoWithin` or
+///   `$geoNear` under any force.
 ///
 /// Nothing is written.
 enum RecordLogExplain {
@@ -202,6 +203,9 @@ enum RecordLogExplain {
         if filter?["$near"] != nil {
             throw cannotServe(index, model, "near", "A $near reads its vector index, so it cannot be forced onto another index or none")
         }
+        if let op = RecordLogGeoSearch.firstOperator(filter) {
+            throw cannotServe(index, model, "geo", "A \(op) reads its geo index, so it cannot be forced onto another index or none")
+        }
         if index == "none" {
             if RecordLogTextSearch.has(filter) {
                 throw cannotServe(index, model, "search", "A $search reads its text index, so it cannot be read with no index")
@@ -272,6 +276,20 @@ enum RecordLogExplain {
         if let index = request.index, index.isEmpty {
             throw JsBaoError(code: .invalidArgument, message: "index must be an index name or none", details: ["index": ""])
         }
+        // A geo read's explain is one snapshot of the store (#6589): its
+        // force, its rows, its registry lookup and its plans run in the one
+        // read transaction the reader's own geo read joins, so an index list
+        // applied meanwhile lands after it. Any other explain runs as before.
+        let filter = request.op == .aggregate ? request.aggregate?.filter : request.filter
+        if !RecordLogGeoSearch.find(model, filter, include: request.op == .query ? request.include : nil).isEmpty {
+            return try store.readView { _ in try explained(store: store, model: model, request: request, setFields: setFields, cleared: cleared) }
+        }
+        return try explained(store: store, model: model, request: request, setFields: setFields, cleared: cleared)
+    }
+
+    private static func explained(
+        store: RecordLogStore, model: String, request: Db3ExplainRequest, setFields: Set<String>, cleared: RecordLogClearedDeclarations?
+    ) throws -> Db3Explain {
         let planned = try planForce(store, model, request)
         let runs = RecordedRuns()
         let force = RecordLogReadForce(

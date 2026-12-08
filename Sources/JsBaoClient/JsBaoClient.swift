@@ -47,7 +47,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// - Stability: production
     public let groups: GroupsAPI
     /// - Stability: production
-    @available(*, deprecated, message: "Rule sets are app configuration only an app admin can change: author them in rule-sets/<name>.toml, apply them with `primitive config push` and read them with `primitive rule-sets`.")
+    @available(*, deprecated, message: "Rule sets are not evaluated: no stored rule set decides any access. Use roles on groups and collections, a database type's `create` setting, and a server function's `authorize` instead.")
     public var ruleSets: RuleSetsAPI { _ruleSets }
     private let _ruleSets: RuleSetsAPI
     /// Server functions (invoke / start / getStatus / waitFor / terminate).
@@ -145,6 +145,10 @@ public final class JsBaoClient: @unchecked Sendable {
 
     /// The client's default for the device indexes its db3s' rooms place on it.
     var deviceIndexDefault: Db3DeviceIndexes { options.deviceIndexes }
+    /// What a write past a db3 copy's write deadline does (#6679).
+    var offlineWriteDeadlineMode: Db3OfflineWriteDeadline { options.offlineWriteDeadline }
+    /// How long before a copy's write deadline it is announced `approaching` (#6679).
+    var offlineWriteDeadlineLead: TimeInterval { options.offlineWriteDeadlineLead }
 
     /// `internal` (not `private`) so the client's own extensions in other
     /// files of this module can log — the record-log front door in
@@ -757,6 +761,12 @@ public final class JsBaoClient: @unchecked Sendable {
             refreshProxy: options.auth.refreshProxy,
             persistConfig: options.auth
         )
+        // With no constructor token the storage setup runs the launch
+        // restore, which first checks for a signed-out record. Until it has,
+        // a refresh asked for by a request answered 401 waits.
+        if options.token == nil {
+            authController.armLaunchCheck()
+        }
 
         // WebSocket manager — created BEFORE the HTTP client so the HTTP
         // layer can forward the live connection id as `X-JB-Connection-Id`.
@@ -6471,6 +6481,9 @@ public final class JsBaoClient: @unchecked Sendable {
     private func setupDependencies() {
         // Wire the auth controller's typed transport (one-shot).
         authController.setTransport(httpClient)
+        // Sign-out deletes the refresh cookie from the storage this session
+        // sends it from.
+        authController.setRefreshCookieStorage(httpClient.session.configuration.httpCookieStorage)
 
         // Note: HTTP client's getConnectionId is set via config closure at init time
 
@@ -6873,6 +6886,9 @@ public final class JsBaoClient: @unchecked Sendable {
 
             await offlineStore.setStorageProvider(provider)
             await offlineStore.setAuthStorageProvider(authProvider)
+            // A sign-out (or sign-in) made before the providers were bound
+            // reaches the store now, ahead of the launch restore's check.
+            authController.storageDidBind()
             await kvCache.setStorageProvider(provider)
             if let hold = storageBindHoldForTest { await hold() }
 
@@ -7961,6 +7977,12 @@ public final class JsBaoClient: @unchecked Sendable {
             // #5888 — the user lost their access to it: the last frame heard
             // wins, so a grant heard before no longer stands.
             if actionStr == "deleted" { _db3Lifecycle?.accessRevoked(docId) }
+            // #6748 — a db3 this user may no longer reach: its session would
+            // hear the room's refusal only at its next write or reconnect, so
+            // it re-handshakes now. A refusal turns its subscriptions `gone`
+            // at once; a user who still has access is simply re-opened.
+            // Mirrors `handleDocumentMetadataUpdate` in `src/client/JsBaoClient.ts`.
+            if actionStr == "deleted" { await restartRecordLogSession(docId) }
             await documentManager.applyDocumentMetadataUpdate(
                 documentId: docId,
                 metadata: metadata,

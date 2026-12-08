@@ -169,9 +169,8 @@ final class Db3SyncOffLiveTests: XCTestCase {
         _ = try await ctx.appRequest(
             method: "DELETE", appId: live.app.appId, path: "/documents/\(m.id)/permissions/\(m.userId)", body: nil, jwt: live.app.ownerJWT
         )
-        try await delay(Self.permissionCache)
-        try save(c, m.id, "sent after the revocation")
-        try await eventually(timeout: 20, description: "gone") { !gone.value.isEmpty }
+        // The revocation notice alone turns it gone, with no write (#6748).
+        try await eventually(timeout: 5, description: "gone") { !gone.value.isEmpty }
         XCTAssertEqual(gone.value, [Db3GoneEvent(id: m.id, reason: .permission)])
         XCTAssertEqual(m.handle.state.error?.code, "DB3_ACCESS_REFUSED")
     }

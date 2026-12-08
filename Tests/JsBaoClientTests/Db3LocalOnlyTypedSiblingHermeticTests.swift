@@ -1,4 +1,3 @@
-import JsBaoSQLite
 import XCTest
 @testable import JsBaoClient
 
@@ -307,36 +306,9 @@ final class Db3LocalOnlyTypedSiblingHermeticTests: XCTestCase {
 
     // MARK: - C022
 
-    /// Every statement the provider's connection runs, with its bound values.
-    private final class Trace: @unchecked Sendable {
-        let lock = NSLock()
-        var statements: [String] = []
-        func take() -> [String] {
-            lock.withLock {
-                defer { statements = [] }
-                return statements
-            }
-        }
-    }
-
-    /// Trace `provider`'s connection while `body` runs, answering its statements.
+    /// The statements `body` runs on `provider`'s connection, and none the client's own background work runs there meanwhile.
     private func traced(_ provider: SQLiteStorageProvider, _ body: () throws -> Void) throws -> [String] {
-        let trace = Trace()
-        let context = Unmanaged.passRetained(trace).toOpaque()
-        defer { Unmanaged<Trace>.fromOpaque(context).release() }
-        _ = try provider.withRecordLogConnection { connection in
-            sqlite3_trace_v2(connection.rawHandle, UInt32(SQLITE_TRACE_STMT), { _, context, statement, _ in
-                guard let context, let statement, let expanded = sqlite3_expanded_sql(OpaquePointer(statement)) else { return 0 }
-                defer { sqlite3_free(expanded) }
-                let trace = Unmanaged<Trace>.fromOpaque(context).takeUnretainedValue()
-                let text = String(cString: expanded)
-                trace.lock.withLock { trace.statements.append(text) }
-                return 0
-            }, context)
-        }
-        defer { _ = try? provider.withRecordLogConnection { sqlite3_trace_v2($0.rawHandle, 0, nil, nil) } }
-        try body()
-        return trace.take()
+        try RecordLogStatementsRun.during(provider, body)
     }
 
     /// A statement that reads the type entry and nothing else.

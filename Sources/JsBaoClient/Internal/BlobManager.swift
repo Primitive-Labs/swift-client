@@ -738,6 +738,16 @@ public actor BlobManager {
         return request
     }
 
+    /// The client's identity headers on `request`: `X-Global-Admin-App-Id`
+    /// when the client has one, and the app-version headers. No
+    /// `Authorization`. A signed upload sends exactly these.
+    nonisolated func applyIdentityHeaders(to request: inout URLRequest) {
+        if let adminAppId = getGlobalAdminAppId?() {
+            request.setValue(adminAppId, forHTTPHeaderField: "X-Global-Admin-App-Id")
+        }
+        versionHeaders.apply(to: &request)
+    }
+
     /// Percent-encode a string as an RFC 5987 ext-value payload. Everything
     /// outside the unreserved set is percent-encoded so the result is always
     /// safe to decode server-side. Mirrors the JS client's `encodeRFC5987Value`.
@@ -3888,6 +3898,13 @@ public struct BlobInfo: Sendable, Codable {
     /// `uploaded`.
     /// - Stability: beta
     public let status: String?
+    /// A signed read URL of a db3 blob, on a `list` page asked for with
+    /// `signedUrls: true`; `nil` otherwise.
+    /// - Stability: beta
+    public let signedUrl: String?
+    /// When `signedUrl` stops working, in unix seconds.
+    /// - Stability: beta
+    public let signedUrlExpiresAt: Int?
 }
 
 // MARK: - ULID Generator

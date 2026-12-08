@@ -100,6 +100,9 @@ struct RecordLogViewReader {
     /// them as unset on that db3's rows, and no row answers them. Empty, every
     /// statement and row is as it was.
     var cleared: [String: RecordLogClearedDeclarations] = [:]
+    /// A geo read's access to its db3's geo indexes (#6589), set inside the
+    /// read's transaction once its judgement passed; `nil` for every other read.
+    var geo: RecordLogGeoRead? = nil
 
     /// How `model`'s statements over `documents` read the hidden fields: every
     /// name some db3 of them hides, and for a name only some hide, those.
@@ -448,7 +451,80 @@ struct RecordLogViewReader {
     func page(
         _ model: String, _ filter: DocumentFilter, options: QueryOptions?, shape: RowShape, include: [Include]? = nil
     ) throws -> Page {
-        try hiding(model, over: documents) { try unhiddenPage(model, filter, options: options, shape: shape, include: include) }
+        let sorted = !(options?.sortOrder ?? []).isEmpty || !(options?.sort ?? [:]).isEmpty
+        return try geoRead(model, filter, include: include, sorted: sorted) { reader in
+            try reader.hiding(model, over: documents) { try reader.unhiddenPage(model, filter, options: options, shape: shape, include: include) }
+        }
+    }
+
+    // MARK: - Geo reads (#6589)
+
+    /// Run `body` with this reader, or, for a read using a geo operator (its
+    /// filter or any include's, at any depth), inside one read transaction
+    /// opened before its judgement and kept to its last row: the judgement
+    /// (``judgeGeo(_:_:_:found:sorted:)``), every candidate count and
+    /// `$geoNear` widening, the rows, the include legs and the sync state are
+    /// one snapshot of the store. A read with no geo operator opens its
+    /// transaction where it always has.
+    private func geoRead<T>(_ model: String, _ filter: DocumentFilter?, include: [Include]?, sorted: Bool, _ body: (RecordLogViewReader) throws -> T) throws -> T {
+        let found = RecordLogGeoSearch.find(model, filter, include: include)
+        if found.isEmpty { return try body(self) }
+        return try store.readView { sql in
+            var reader = self
+            reader.geo = try judgeGeo(sql, model, filter, found: found, sorted: sorted)
+            return try body(reader)
+        }
+    }
+
+    /// Judge a read's geo operators before any statement reads a row, as the
+    /// room judges its own (js-bao's `geoReadOf`), in this order: a
+    /// `$geoNear` at the top of the filter beside another key or with a sort,
+    /// or one anywhere else, refused for its placement; a read of other than
+    /// one db3 refused; then each operator on a field that is a name, of a
+    /// model whose type does not clear it, needs a geo index on this device:
+    /// none cached `.queryIndexNotOnDevice` (naming the index placed on the
+    /// server only, when there is one), one declined
+    /// `.db3IndexDeclinedOnDevice`, one this device holds no R*Tree for
+    /// `.db3IndexPlacementUnsupported`. Only the store's bookkeeping is read;
+    /// the arguments and the budget are the translator's, so the checks run in
+    /// the room's order: placement, db3s, index, arguments, budget.
+    private func judgeGeo(
+        _ sql: RecordLogSql, _ model: String, _ filter: DocumentFilter?, found: [RecordLogGeoSearch.Found], sorted: Bool
+    ) throws -> RecordLogGeoRead {
+        if let filter, found.contains(where: { $0.operatorName == "$geoNear" && $0.place == .root }) {
+            try RecordLogGeoSearch.judgeNearPlacement(filter, sorted: sorted)
+        }
+        if found.contains(where: { $0.operatorName == "$geoNear" && $0.place != .root }) { throw RecordLogGeoSearch.nestedNear() }
+        guard documents.count == 1, let documentId = documents.first else {
+            throw RecordLogGeoSearch.oneDb3(operator: found[0].operatorName, documents: documents.count)
+        }
+        for entry in found {
+            guard let field = entry.field, RecordLogSchema.isValidIdentifier(field) else { continue }
+            if cleared[documentId]?[entry.model]?.contains(field) == true { continue }
+            guard let index = try RecordLogIndexes.geoIndex(
+                sql, documentId: documentId, model: entry.model, field: field, deviceIndexes: store.deviceIndexes
+            ) else {
+                throw RecordLogGeoSearch.notOnDevice(
+                    operator: entry.operatorName, model: entry.model, field: field,
+                    index: try RecordLogIndexes.serverGeoIndex(sql, documentId: documentId, model: entry.model, field: field)
+                )
+            }
+            if let declined = index.declined { throw RecordLogGeoSearch.declined(model: entry.model, index: index.roomName, reason: declined) }
+            if index.table == nil {
+                throw RecordLogGeoSearch.notBuilt(model: entry.model, on: index.on, reason: index.unbuilt ?? "the geo index is not built on this device")
+            }
+        }
+        return RecordLogGeoRead(
+            documentId: documentId, budget: store.geoCandidateBudgetForTest ?? RecordLogGeoSearch.candidateBudget, sql: sql,
+            deviceIndexes: store.deviceIndexes
+        )
+    }
+
+    /// Whether a geo condition leads this read's statement over `filter`: its
+    /// type and document conditions are then written with a unary plus, so
+    /// the rows are reached by rowid from the geo index's candidates.
+    private func geoLeads(_ filter: DocumentFilter?) -> Bool {
+        geo != nil && RecordLogGeoSearch.conditionLeads(filter)
     }
 
     private func unhiddenPage(
@@ -478,12 +554,15 @@ struct RecordLogViewReader {
         }
         // A `$near` is its filter's only key: its k nearest rows are joined, nearest first (#5230).
         if near != nil { rest = [:] }
-        var (clause, params) = try QueryTranslator.translateView(rest, model: model)
+        // As is a `$geoNear` (#6589).
+        let geoNear = geo != nil && RecordLogGeoSearch.hasNear(filter)
+        if geoNear { rest = [:] }
+        var (clause, params) = try QueryTranslator.translateView(rest, model: model, geo: geo)
         // A search with no sort answers the best match first, then by id; a `$near` the nearest first.
         var ordered = options
         let unsorted = (options.sortOrder ?? []).isEmpty && (options.sort ?? [:]).isEmpty
         if search != nil, unsorted { ordered.sortOrder = [(Self.scoreKey, -1)] }
-        if near != nil, unsorted { ordered.sortOrder = [(Self.distanceKey, 1)] }
+        if near != nil || geoNear, unsorted { ordered.sortOrder = [(Self.distanceKey, 1)] }
         let sort = ordered.pagingSort
         let fields = sort.fields + [Self.documentTieBreak]
         let directions = sort.directions + [1]
@@ -493,6 +572,8 @@ struct RecordLogViewReader {
                 columns[field] = "_search.\(Self.scoreKey)"
             } else if near != nil && field == Self.distanceKey {
                 columns[field] = "_near.\(Self.distanceKey)"
+            } else if geoNear && field == Self.distanceKey {
+                columns[field] = "_geo.\(Self.distanceKey)"
             } else {
                 columns[field] = try QueryTranslator.viewField(field)
             }
@@ -505,7 +586,7 @@ struct RecordLogViewReader {
         return try store.readView { _ in
             // Every name judged, the db3's member tables are read (#5156, #5223).
             let local = try deviceIndexRead(model)
-            if !local.tables.isEmpty { (clause, params) = try QueryTranslator.translateView(rest, memberIndexTable: local.table, model: model) }
+            if !local.tables.isEmpty { (clause, params) = try QueryTranslator.translateView(rest, memberIndexTable: local.table, model: model, geo: geo) }
             // The vector index read again in the rows' transaction: an index list applied since may have dropped the ANN table judged above.
             if near != nil, let near = try nearIndex(model, filter) {
                 let members: ((String) -> String?)? = local.tables.isEmpty ? nil : { local.table($0) }
@@ -513,9 +594,17 @@ struct RecordLogViewReader {
                 join = " JOIN (\(rows.sql)) AS _near ON _near.rowid = record_log_view.rowid"
                 joinBindings = rows.params
             }
+            // A `$geoNear`'s k nearest rows, its widening run in the rows' transaction (#6589).
+            if geoNear, let geo, let value = filter["$geoNear"] {
+                let members: ((String) -> String?)? = local.tables.isEmpty ? nil : { local.table($0) }
+                let rows = try QueryTranslator.geoNearRows(value, model: model, geo: geo, memberIndexTable: members)
+                join = " JOIN (\(rows.sql)) AS _geo ON _geo.rowid = record_log_view.rowid"
+                joinBindings = rows.params
+            }
 
+            let leads = geoLeads(filter)
             let type = typeCondition(model)
-            var conditions = [type.sql, "(\(clause))"]
+            var conditions = [(leads ? "+" : "") + type.sql, "(\(clause))"]
             var bindings: [Format2SqlValue] = joinBindings + type.bindings + params.map(Format2SqlValue.init(bindable:))
             if let cursor = options.cursor {
                 let (paging, cursorParams) = try CursorManager.buildJSONPaginationConditions(
@@ -525,7 +614,7 @@ struct RecordLogViewReader {
                 conditions.append(paging)
                 bindings += cursorParams.map(Format2SqlValue.init(bindable:))
             }
-            conditions.append(Self.scopeClause(documents.count))
+            conditions.append((leads ? "+" : "") + Self.scopeClause(documents.count))
             bindings += documents.map { .text($0) }
             // A backward page is read nearest the cursor first.
             let backward = options.direction == .backward
@@ -535,7 +624,8 @@ struct RecordLogViewReader {
             // One row past the page says whether a further one exists.
             let statement = "SELECT json(_data) AS _data, _id, _type, doc_id"
                 + (search != nil ? ", _search.\(Self.scoreKey) AS \(Self.scoreKey)" : "")
-                + (near != nil ? ", _near.\(Self.distanceKey) AS \(Self.distanceKey)" : "") + " FROM \(viewFrom(model))\(join) WHERE "
+                + (near != nil ? ", _near.\(Self.distanceKey) AS \(Self.distanceKey)" : "")
+                + (geoNear ? ", _geo.\(Self.distanceKey) AS \(Self.distanceKey)" : "") + " FROM \(viewFrom(model))\(join) WHERE "
                 + conditions.joined(separator: " AND ") + " ORDER BY " + order.joined(separator: ", ")
                 + " LIMIT \(limit + 1)"
 
@@ -544,6 +634,7 @@ struct RecordLogViewReader {
             var minting: [RecordLogRow] = []
             var used = 0
             var hasMore = false
+            if geo != nil { try store.geoJudgedForTest?() }
             noteRun(model, statement, bindings)
             try store.readView { sql in
                 try sql.connection.eachRow(statement, bindings) { raw in
@@ -574,7 +665,7 @@ struct RecordLogViewReader {
                     let score = search == nil ? nil : Self.scoreValue(raw[Self.scoreKey])
                     if let score { answered[Self.scoreKey] = score }
                     // As does a `$near`'s exact distance (#5230).
-                    let distance = near == nil ? nil : Self.scoreValue(raw[Self.distanceKey])
+                    let distance = near == nil && !geoNear ? nil : Self.scoreValue(raw[Self.distanceKey])
                     if let distance { answered[Self.distanceKey] = distance }
                     // A row counts as it is answered: its stored text with its `id` restored.
                     let bytes = !reshaped && !reshapedByHiding && !markedCleared && options.projection == nil && score == nil && distance == nil
@@ -654,7 +745,9 @@ struct RecordLogViewReader {
     /// With `maxDrift`, the count and the scope's sync state are read in one
     /// read transaction and refused `DB3_DRIFT_EXCEEDED` as a page is.
     func count(_ model: String, _ filter: DocumentFilter, maxDrift: Db3MaxDrift? = nil, options: QueryOptions? = nil) throws -> Int {
-        try hiding(model, over: documents) { try unhiddenCount(model, filter, maxDrift: maxDrift, options: options) }
+        try geoRead(model, filter, include: nil, sorted: false) { reader in
+            try reader.hiding(model, over: documents) { try reader.unhiddenCount(model, filter, maxDrift: maxDrift, options: options) }
+        }
     }
 
     private func unhiddenCount(_ model: String, _ filter: DocumentFilter, maxDrift: Db3MaxDrift?, options: QueryOptions?) throws -> Int {
@@ -664,7 +757,7 @@ struct RecordLogViewReader {
         try QueryTranslator.requireViewIdentifier(model, context: "query model")
         // A text search keeps the rows its index matches (#5223).
         let search = try searchIndex(model, filter)
-        var (clause, params) = try QueryTranslator.translateView(filter, textIndex: search, vectorIndex: near, model: model)
+        var (clause, params) = try QueryTranslator.translateView(filter, textIndex: search, vectorIndex: near, model: model, geo: geo)
         let maxDrift = try Db3DriftJudge.checked(maxDrift)
         guard !documents.isEmpty else { return 0 }
         return try store.readView { sql in
@@ -674,12 +767,14 @@ struct RecordLogViewReader {
             if !local.tables.isEmpty || near != nil {
                 let members: ((String) -> String?)? = local.tables.isEmpty ? nil : { local.table($0) }
                 (clause, params) = try QueryTranslator.translateView(
-                    filter, memberIndexTable: members, textIndex: search, vectorIndex: near, model: model
+                    filter, memberIndexTable: members, textIndex: search, vectorIndex: near, model: model, geo: geo
                 )
             }
             let type = typeCondition(model)
-            let statement = "SELECT COUNT(*) AS n FROM \(viewFrom(model)) WHERE \(type.sql) AND (\(clause)) AND \(Self.scopeClause(documents.count))"
+            let plus = geoLeads(filter) ? "+" : ""
+            let statement = "SELECT COUNT(*) AS n FROM \(viewFrom(model)) WHERE \(plus)\(type.sql) AND (\(clause)) AND \(plus)\(Self.scopeClause(documents.count))"
             let bindings = type.bindings + params.map(Format2SqlValue.init(bindable:)) + documents.map { .text($0) }
+            if geo != nil { try store.geoJudgedForTest?() }
             noteRun(model, statement, bindings)
             let count = try sql.first(statement, bindings)?["n"].intValue ?? 0
             if maxDrift != nil { _ = try judgedDrift(maxDrift, options) }
@@ -698,7 +793,9 @@ struct RecordLogViewReader {
     /// `limit` (1 to 10,000) and `sort` as the room applies them. Rows whose
     /// JSON passes 8 MiB are refused `DB3_PAGE_TOO_LARGE`, never cut.
     func aggregate(_ model: String, _ options: AggregateOptions, setFields: Set<String>) throws -> [[String: JSONValue]] {
-        try hiding(model, over: documents) { try unhiddenAggregate(model, options, setFields: setFields) }
+        try geoRead(model, options.filter, include: nil, sorted: false) { reader in
+            try reader.hiding(model, over: documents) { try reader.unhiddenAggregate(model, options, setFields: setFields) }
+        }
     }
 
     private func unhiddenAggregate(_ model: String, _ options: AggregateOptions, setFields: Set<String>) throws -> [[String: JSONValue]] {
@@ -731,6 +828,7 @@ struct RecordLogViewReader {
             let statement = try aggregateStatement(
                 model, options, setFields: setFields, local: try deviceIndexRead(model), textIndex: search, vectorIndex: near
             )
+            if geo != nil { try store.geoJudgedForTest?() }
             noteRun(model, statement.sql, statement.bindings)
             return try sql.rows(statement.sql, statement.bindings).map(Self.aggregateRow)
         }
@@ -770,9 +868,11 @@ struct RecordLogViewReader {
         }
         let table = "record_log_view"
         let (clause, filterParams) = try QueryTranslator.translateView(
-            options.filter ?? [:], memberIndexTable: local.table, textIndex: textIndex, vectorIndex: vectorIndex, model: model
+            options.filter ?? [:], memberIndexTable: local.table, textIndex: textIndex, vectorIndex: vectorIndex, model: model, geo: geo
         )
-        let scope = Self.scopeClause(documents.count, table: table)
+        // A statement a geo condition leads reaches its rows by rowid (#6589).
+        let plus = geoLeads(options.filter) ? "+" : ""
+        let scope = plus + Self.scopeClause(documents.count, table: table)
         let scopeParams = documents.map { Format2SqlValue.text($0) }
         let filterBindings = filterParams.map(Format2SqlValue.init(bindable:))
 
@@ -835,7 +935,7 @@ struct RecordLogViewReader {
             }
             let type = typeCondition(model, table: table)
             var sql = "SELECT \(select.joined(separator: ", ")) FROM \(viewFrom(model)), json_each(\(path)) AS _facet"
-                + " WHERE \(type.sql) AND json_type(\(path)) = 'array' AND (\(clause)) AND \(scope)"
+                + " WHERE \(plus)\(type.sql) AND json_type(\(path)) = 'array' AND (\(clause)) AND \(scope)"
                 + " GROUP BY \(member)"
             sql += try orderAndLimit(tieBreak: tieBreak, order)
             return (sql, type.bindings + filterBindings + scopeParams)
@@ -880,7 +980,7 @@ struct RecordLogViewReader {
         select += try operations(false)
         if select.isEmpty { select.append("COUNT(*) AS \"count\"") }
         let type = typeCondition(model, table: table)
-        var sql = "SELECT \(select.joined(separator: ", ")) FROM \(viewFrom(model)) WHERE \(type.sql) AND (\(clause)) AND \(scope)"
+        var sql = "SELECT \(select.joined(separator: ", ")) FROM \(viewFrom(model)) WHERE \(plus)\(type.sql) AND (\(clause)) AND \(scope)"
         if !group.isEmpty { sql += " GROUP BY \(group.joined(separator: ", "))" }
         sql += try orderAndLimit { field in
             if field == "count" { return "COUNT(*)" }
@@ -992,6 +1092,11 @@ struct RecordLogViewReader {
 
     /// ``typeCondition(_:table:)`` for an include leg's statement.
     fileprivate func legType(_ model: String) -> (sql: String, bindings: [Format2SqlValue]) { typeCondition(model) }
+
+    /// The unary plus an include leg's type and document conditions take when
+    /// a geo condition leads its filter, so its rows are reached by rowid from
+    /// the geo index's candidates as a root read's are (#6589); `""` otherwise.
+    fileprivate func legPlus(_ filter: DocumentFilter?) -> String { geoLeads(filter) ? "+" : "" }
 
     /// Run `statement` within `document`, a row at a time, each as a record
     /// (its `_data` read as `json(_data)`, its `id` restored from `_id`).
@@ -1295,7 +1400,7 @@ private final class RecordLogIncludeResolution {
         _ model: String, field: String, _ values: [JSONValue], filter extra: DocumentFilter?, sort: [String: Int]?,
         rowLimit: (() -> Int)?, document: String, _ onRow: (RecordLogRow) throws -> Void
     ) throws {
-        let extraParams = try extra.map { try QueryTranslator.translateView($0, model: model).1.count } ?? 0
+        let extraParams = try extra.map { try QueryTranslator.translateView($0, model: model, geo: reader.geo).1.count } ?? 0
         let chunkSize = max(1, Self.boundParams - 2 - extraParams)
         let order = try Self.order(sort)
         var start = 0
@@ -1304,9 +1409,10 @@ private final class RecordLogIncludeResolution {
             start += chunkSize
             var filter: DocumentFilter = [field: ["$in": .array(chunk)]]
             for (name, value) in extra ?? [:] { filter[name] = value }
-            let (clause, params) = try QueryTranslator.translateView(filter, model: model)
+            let (clause, params) = try QueryTranslator.translateView(filter, model: model, geo: reader.geo)
             let type = reader.legType(model)
-            var statement = "SELECT json(_data) AS _data, _id FROM \(reader.legFrom(model)) WHERE \(type.sql) AND doc_id = ? AND (\(clause)) ORDER BY \(order)"
+            let plus = reader.legPlus(filter)
+            var statement = "SELECT json(_data) AS _data, _id FROM \(reader.legFrom(model)) WHERE \(plus)\(type.sql) AND \(plus)doc_id = ? AND (\(clause)) ORDER BY \(order)"
             if let rowLimit { statement += " LIMIT \(rowLimit())" }
             try reader.readLeg(model, statement, type.bindings + [.text(document)] + params.map(Format2SqlValue.init(bindable:)), onRow)
         }
@@ -1331,7 +1437,7 @@ private final class RecordLogIncludeResolution {
         _ onRow: (RecordLogRow) throws -> Void
     ) throws {
         let foreignKey = try QueryTranslator.viewField(spec.foreignKey ?? "")
-        let (filterClause, filterParams) = try QueryTranslator.translateView(spec.filter ?? [:], model: spec.target.modelName)
+        let (filterClause, filterParams) = try QueryTranslator.translateView(spec.filter ?? [:], model: spec.target.modelName, geo: reader.geo)
         let chunkSize = max(1, Self.boundParams - 4 - filterParams.count)
         let order: String
         if let sort = spec.sort, !sort.isEmpty {
@@ -1340,13 +1446,14 @@ private final class RecordLogIncludeResolution {
         } else {
             order = "\"_id\" ASC"
         }
+        let plus = reader.legPlus(spec.filter)
         var start = 0
         while start < values.count {
             let chunk = Array(values[start..<min(start + chunkSize, values.count)])
             start += chunkSize
             let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
             let statement = "SELECT json(_data) AS _data, _id FROM (SELECT _data, _id, ROW_NUMBER() OVER (PARTITION BY \(foreignKey) ORDER BY \(order)) AS _rn"
-                + " FROM \(reader.legFrom(spec.target.modelName)) WHERE \(reader.legType(spec.target.modelName).sql) AND doc_id = ? AND \(foreignKey) IN (\(placeholders))"
+                + " FROM \(reader.legFrom(spec.target.modelName)) WHERE \(plus)\(reader.legType(spec.target.modelName).sql) AND \(plus)doc_id = ? AND \(foreignKey) IN (\(placeholders))"
                 + " AND (\(filterClause))) WHERE _rn <= ? LIMIT ?"
             let bindings: [Format2SqlValue] = reader.legType(spec.target.modelName).bindings + [.text(document)]
                 + chunk.map { Format2SqlValue(json: $0) } + filterParams.map(Format2SqlValue.init(bindable:))

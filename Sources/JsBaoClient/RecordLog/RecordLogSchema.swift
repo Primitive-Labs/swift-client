@@ -72,7 +72,8 @@ enum RecordLogSchema {
         ("record_log_state", "receipt", "ALTER TABLE record_log_state ADD COLUMN receipt TEXT"),
         ("record_log_state", "segment", "ALTER TABLE record_log_state ADD COLUMN segment TEXT"),
         ("record_log_state", "staged", "ALTER TABLE record_log_state ADD COLUMN staged INTEGER"),
-    ] + localOnlyColumns + memberIndexColumns + knownHeadColumns + vectorIndexColumns + clearColumns
+    ] + localOnlyColumns + memberIndexColumns + knownHeadColumns + vectorIndexColumns + clearColumns + geoIndexColumns
+        + writeUntilColumns
 
     /// The columns storage version 4 adds: the mark of a db3 that
     /// lives only on this device, and the index registrations made on it here.
@@ -113,10 +114,26 @@ enum RecordLogSchema {
         ("record_log_state", "cleared_models", "ALTER TABLE record_log_state ADD COLUMN cleared_models TEXT"),
     ]
 
+    /// The column storage version 12 adds (#6589, js-bao's version 13): the
+    /// R*Tree a geo entry is kept in on this device, NULL for every other kind.
+    static let geoIndexColumns: [(table: String, column: String, add: String)] = [
+        ("record_log_indexes", "geo", "ALTER TABLE record_log_indexes ADD COLUMN geo TEXT"),
+    ]
+
+    /// The column storage version 13 adds (#6679, js-bao's version 14): the
+    /// copy's write deadline, epoch ms in the device's clock, NULL until a
+    /// claim of the room's write window is taken. Past it the device refuses
+    /// new writes to a copy that is not live.
+    static let writeUntilColumns: [(table: String, column: String, add: String)] = [
+        ("record_log_state", "write_until", "ALTER TABLE record_log_state ADD COLUMN write_until INTEGER"),
+    ]
+
     /// The table naming the user the record-log tables belong to.
     static let ownerTable = "record_log_owner"
 
-    /// The storage version a store is brought to at open: 11 adds the
+    /// The storage version a store is brought to at open: 13 adds the copy's
+    /// write deadline, `record_log_state.write_until`; 12 adds the R*Tree
+    /// a geo entry is kept in, `record_log_indexes.geo`; 11 adds the
     /// highest model clear applied, `record_log_state.cleared_lsn`, and each
     /// cleared model's, `cleared_models`; 10 adds the
     /// entries each db3's copy skipped, `record_log_index_skips`; 9 adds the
@@ -134,7 +151,7 @@ enum RecordLogSchema {
     /// projection (model tables with `_meta_doc_id`, their marks and rule, and
     /// indexes built from declarations). A build that changes the tables
     /// raises it: a store at or above the version runs no DDL at open.
-    static let storageVersion = 11
+    static let storageVersion = 13
 
     /// The version from which every row is JSONB without `id`: a store at it
     /// or above has nothing to convert.
@@ -181,7 +198,8 @@ enum RecordLogSchema {
           known_head INTEGER,
           known_head_at INTEGER,
           cleared_lsn INTEGER,
-          cleared_models TEXT
+          cleared_models TEXT,
+          write_until INTEGER
         )
         """,
         """
@@ -289,9 +307,10 @@ enum RecordLogSchema {
         "CREATE TABLE IF NOT EXISTS record_log_meta (key TEXT PRIMARY KEY, value TEXT)",
     ]
 
-    /// The index cache as storage version 9 keeps it, js-bao's
-    /// `RECORD_LOG_INDEXES_DDL`: `kind` is `scalar`, `members`, `text` or
-    /// `vector`; `vector` names a vector entry's flat table.
+    /// The index cache as storage version 12 keeps it, js-bao's
+    /// `RECORD_LOG_INDEXES_DDL`: `kind` is `scalar`, `members`, `text`,
+    /// `vector` or `geo`; `vector` names a vector entry's flat table, `geo` a
+    /// geo entry's R*Tree.
     static let indexCacheDDL = """
         CREATE TABLE IF NOT EXISTS record_log_indexes (
           doc_id TEXT NOT NULL,
@@ -304,6 +323,7 @@ enum RecordLogSchema {
           text TEXT,
           options TEXT,
           vector TEXT,
+          geo TEXT,
           PRIMARY KEY (doc_id, model, fields, kind)
         )
         """

@@ -28,6 +28,10 @@ final class ResourceMetadataAPITests: XCTestCase {
         return object
     }
 
+    // Resource metadata for users, groups and collections is soft-deleted
+    // (#5396): the type-generic members compile only under the condition no
+    // variant defines.
+    #if PRIMITIVE_SOFT_DELETED_APIS
     // MARK: - set (behavior 1)
 
     func test_set_putsWrappedDataAndDecodesWriteResult() async throws {
@@ -561,6 +565,48 @@ final class ResourceMetadataAPITests: XCTestCase {
             transport.lastCall?.path,
             "/resources/user/01ARZ3NDEKTSV4RRFFQ69G5FAV/metadata/profile"
         )
+    }
+
+    #endif
+
+    // MARK: - Database members (#5396)
+
+    func test_databaseMembers_useTheLiteralDatabaseRoutes() async throws {
+        let read = RecordingTransport(json: """
+        {"resourceType":"database","resourceId":"db1","category":"settings","data":{},"schemaVersion":null,"exists":false}
+        """)
+        _ = try await api(read).getForDatabase(databaseId: "db1", category: "settings")
+        XCTAssertEqual(read.lastCall?.method, .get)
+        XCTAssertEqual(read.lastCall?.path, "/resources/database/db1/metadata/settings")
+
+        let write = RecordingTransport(json: """
+        {"resourceType":"database","resourceId":"db1","category":"settings","data":{"tier":"pro"},"schemaVersion":1,"size":14}
+        """)
+        _ = try await api(write).setForDatabase(databaseId: "db1", category: "settings", data: ["tier": "pro"])
+        XCTAssertEqual(write.lastCall?.method, .put)
+        XCTAssertEqual(write.lastCall?.path, "/resources/database/db1/metadata/settings")
+        XCTAssertEqual(try bodyObject(write)["data"], .object(["tier": .string("pro")]))
+
+        let list = RecordingTransport(json: """
+        {"resourceType":"database","resourceId":"db1","categories":[]}
+        """)
+        _ = try await api(list).listForDatabase(databaseId: "db1")
+        XCTAssertEqual(list.lastCall?.path, "/resources/database/db1/metadata")
+
+        let delete = RecordingTransport(json: """
+        {"resourceType":"database","resourceId":"db1","category":"settings","deleted":false}
+        """)
+        _ = try await api(delete).deleteForDatabase(databaseId: "db1", category: "settings")
+        XCTAssertEqual(delete.lastCall?.method, .delete)
+        XCTAssertEqual(delete.lastCall?.path, "/resources/database/db1/metadata/settings")
+    }
+
+    func test_databaseMembers_percentEncodeTheId() async throws {
+        let transport = RecordingTransport(json: """
+        {"resourceType":"database","resourceId":"a/b%c","category":"s","data":{},"schemaVersion":null,"exists":false}
+        """)
+        _ = try await api(transport).getForDatabase(databaseId: "a/b%c", category: "s")
+        XCTAssertEqual(transport.lastCall?.path, "/resources/database/a%2Fb%25c/metadata/s")
     }
 
     // MARK: - Client wiring (behavior 9)

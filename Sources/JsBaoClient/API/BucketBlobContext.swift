@@ -118,6 +118,36 @@ public final class BucketBlobContext: Sendable {
         return try await transport.request(method: .get, path: try path(query.queryString))
     }
 
+    /// One page of the bucket's blobs, each with a signed read URL when
+    /// `signedUrls` is `true`; pass `nextCursor` back as `cursor` for the next.
+    /// Each option is sent only when given, and the server checks it.
+    ///
+    /// ```swift
+    /// let page = try await client.blobBuckets.blobs("avatars")
+    ///     .list(limit: 50, signedUrls: true, expiresInSeconds: 3600)
+    /// let links = page.items.compactMap(\.signedUrl)
+    /// ```
+    /// - Parameters:
+    ///   - limit: The page size; at most 100 with signed URLs.
+    ///   - cursor: The `nextCursor` of the page before.
+    ///   - signedUrls: Answer each item with `signedUrl` and `signedUrlExpiresAt`.
+    ///   - expiresInSeconds: How long each URL works, 30 to 86,400 seconds; the server's default is 300.
+    ///   - disposition: `.inline` is honoured only for non-SVG images, audio and video; anything else downloads.
+    /// - Throws: `HttpError` for a refusal: 400 `SIGNED_URL_OPTIONS_INVALID`
+    ///   (`details.field` names the field), 401 for a caller who is not
+    ///   signed in, 403 when an item on the page fails the preset's `share`
+    ///   rule, 404 for an unknown bucket.
+    /// - Stability: production
+    public func list(
+        limit: Int? = nil, cursor: String? = nil, signedUrls: Bool,
+        expiresInSeconds: Int? = nil, disposition: BlobDisposition? = nil
+    ) async throws -> BucketBlobListResult {
+        let query = signedListQuery(
+            limit: limit, cursor: cursor, signedUrls: signedUrls, expiresInSeconds: expiresInSeconds, disposition: disposition
+        )
+        return try await transport.request(method: .get, path: try path(query))
+    }
+
     /// A blob's metadata.
     /// - Parameter blobId: The blob.
     /// - Stability: production
@@ -126,10 +156,31 @@ public final class BucketBlobContext: Sendable {
         return try await transport.request(method: .get, path: try path("/\(URLEncoding.pathSegment(blobId, name: "blobId"))"))
     }
 
+    /// The metadata of up to 100 blobs in one request: each item is what
+    /// `get(blobId:)` answers, in the order asked; an id with no stored blob
+    /// comes back in `missing`. Every id must pass the preset's `read` rule,
+    /// or the whole call is refused. Never answered from the device and never
+    /// queued (offline it throws `.offline`).
+    ///
+    /// ```swift
+    /// let batch = try await client.blobBuckets.blobs("avatars").getMetadataBatch(blobIds: ids)
+    /// ```
+    /// - Parameter blobIds: The blobs, 0 to 100 ids.
+    /// - Throws: `HttpError` for a refusal: 400 `METADATA_BATCH_OPTIONS_INVALID`
+    ///   for more than 100 ids, 403 for an id the preset's `read` rule
+    ///   refuses, 404 for an unknown bucket.
+    /// - Stability: beta
+    public func getMetadataBatch(blobIds: [String]) async throws -> BlobMetadataBatchResult<BucketBlobInfo> {
+        try refuseDotSegments()
+        return try await transport.request(method: .post, path: try path("/metadata"), body: BlobMetadataBatchBody(blobIds: blobIds))
+    }
+
     /// Mint a signed read URL for each blob named, in one request. Each URL
-    /// downloads its blob with no credential until `expiresAt`, so it fits
-    /// `AsyncImage` or a reader the bucket's preset does not admit; an id
-    /// with no stored blob comes back in `missing`. Every id must pass the
+    /// downloads its blob with no credential until `expiresAt`: a link for a
+    /// reader the bucket's preset does not admit, another service or a player
+    /// that cannot send auth headers. To show a blob in the app, use `read`
+    /// or `BlobImage` instead. An id with no stored blob comes back in
+    /// `missing`. Every id must pass the
     /// preset's `share` rule, or the whole call is refused.
     ///
     /// Nothing is kept on the device: a blob loaded through a URL is not

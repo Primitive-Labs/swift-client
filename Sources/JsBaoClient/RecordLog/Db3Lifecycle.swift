@@ -76,6 +76,9 @@ struct Db3LifecycleDeps: Sendable {
     var socketUp: @Sendable () -> Bool = { false }
     /// Whether the client was destroyed.
     var destroyed: @Sendable () -> Bool = { false }
+    /// How long before a copy's write deadline `Db3WriteDeadlineEvent`
+    /// announces it `approaching`, in seconds (#6679); 24 hours when `nil`.
+    var writeDeadlineLead: @Sendable () -> TimeInterval? = { nil }
     /// The document's format as this client knows or can learn it now; `nil` when it cannot.
     var resolveFormat: @Sendable (String) async -> Int? = { _ in nil }
     /// Why this client's storage cannot hold a db3, or `nil` when it can.
@@ -198,7 +201,9 @@ extension Db3State {
             pendingWrites: pendingWrites, permission: permission ?? self.permission, error: error, pendingCreate: pendingCreate,
             localOnly: localOnly,
             drift: drift.map { Db3Drift(entriesBehind: $0.entriesBehind, asOf: $0.asOf, live: phase == .live, pendingWrites: $0.pendingWrites) },
-            indexes: phase == .gone ? nil : indexes
+            indexes: phase == .gone ? nil : indexes,
+            // A live or gone copy reports no write deadline (#6679).
+            offlineWrites: phase == .live || phase == .gone ? nil : offlineWrites
         )
     }
 }
@@ -332,6 +337,21 @@ final class Db3Lifecycle: @unchecked Sendable {
     /// their bindings are the previous user's, and none is resident.
     private var releasing: [Int: Set<String>] = [:]
     private var destroyedFlag = false
+
+    /// How long before a copy's write deadline it is announced, by default: 24 hours.
+    static let defaultWriteDeadlineLead: TimeInterval = 24 * 60 * 60
+
+    /// A copy's write deadline as last told (#6679): the phases announced for
+    /// it, and the timer that reads the copy again at the next one. Read and
+    /// written under `lock`.
+    private final class DeadlineTrack {
+        let deadline: Int64
+        var told = Set<Db3WriteDeadlineEvent.Phase>()
+        var timer: Task<Void, Never>?
+        init(_ deadline: Int64) { self.deadline = deadline }
+    }
+
+    private var deadlines: [String: DeadlineTrack] = [:]
     /// The db3s whose stored state said they live only on this device.
     private var localOnlyIds: Set<String> = []
 
@@ -742,6 +762,7 @@ final class Db3Lifecycle: @unchecked Sendable {
         var out: [Db3StoredEntry] = []
         for id in ids {
             let state = try await read(id)
+            trackDeadline(id, state)
             var entry = Db3StoredEntry(
                 id: id, rows: state.rows, cursor: state.cursor, pendingWrites: state.pendingWrites,
                 lastSyncAt: state.lastSyncAt, resident: state.resident, localOnly: state.localOnly,
@@ -755,13 +776,16 @@ final class Db3Lifecycle: @unchecked Sendable {
                 // #6025 — a typed local-only copy names its type.
                 entry.type = type
             }
+            entry.offlineWrites = state.offlineWrites
             out.append(entry)
         }
         return out.sorted { $0.id < $1.id }
     }
 
     func state(_ db3Id: String) async throws -> Db3State {
-        try await read(db3Id)
+        let state = try await read(db3Id)
+        trackDeadline(db3Id, state)
+        return state
     }
 
     func setRetentionPolicy(_ policy: RetentionPolicy) {
@@ -1424,6 +1448,15 @@ final class Db3Lifecycle: @unchecked Sendable {
                 await enqueue(db3Id) { [weak self] in await self?.refuseType(db3Id, type) }.value
             }
         }
+        // Each copy's write deadline is announced from start-up, with no network (#6679).
+        for db3Id in ids {
+            guard current() else { return }
+            do {
+                trackDeadline(db3Id, try await read(db3Id))
+            } catch {
+                deps.logger?.debug("[db3] \(db3Id): reading its write deadline failed:", error.localizedDescription)
+            }
+        }
     }
 
     /// Give up every subscription made before the user changed (`ready()`
@@ -1443,6 +1476,8 @@ final class Db3Lifecycle: @unchecked Sendable {
     /// start, so a subscription made right after the token changed is the new
     /// user's however the releases interleave.
     func releaseAll(unbind: Bool, keepingFrom keptIdentity: Int? = nil) async {
+        // Another user's copies: their deadlines are announced at their bind (#6679).
+        if unbind { clearDeadlines() }
         let bound = deps.boundIds()
         // Every outgoing open is retired and its close queued in the same hold
         // that moves the generation on: a reconcile queued before it does
@@ -1579,6 +1614,7 @@ final class Db3Lifecycle: @unchecked Sendable {
         }
         for db3Id in lock.withLock({ Array(chains.keys) }) { await settled(db3Id) }
         lock.withLock { destroyedFlag = true }
+        clearDeadlines()
     }
 
     // MARK: - State
@@ -1749,14 +1785,80 @@ final class Db3Lifecycle: @unchecked Sendable {
                 live: phase == .live, pendingWrites: pendingWrites
             )
         }
+        // When the copy's offline writes may be refused (#6679): while it is not live.
+        let offlineWrites = !localOnly && !pendingCreate && phase != .live && phase != .gone
+            ? stored?.writeUntil.map { until in
+                Db3OfflineWrites(deadline: Date(timeIntervalSince1970: Double(until) / 1000), expired: Self.nowMs() >= until)
+            }
+            : nil
         // The indexes placed on this device and how each stands (#5322), while the copy is bound here.
         let indexes = bound && phase != .gone ? try await deps.indexStatuses(db3Id) : nil
         return Db3State(
             id: db3Id, resident: resident, subscribed: subscribed, phase: phase, progress: progress,
             cursor: cursor, rows: stored?.rows ?? 0, lastSyncAt: Self.date(lastSyncAt),
             pendingWrites: pendingWrites, permission: permission, error: error,
-            pendingCreate: pendingCreate, localOnly: localOnly, drift: drift, indexes: indexes
+            pendingCreate: pendingCreate, localOnly: localOnly, drift: drift, indexes: indexes, offlineWrites: offlineWrites
         )
+    }
+
+    private static func nowMs() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+
+    /// Announce the copy's write deadline as `state` tells it (#6679):
+    /// `approaching` once the time left reaches the lead, `expired` once it
+    /// has passed, each once per deadline (a copy past it when first told
+    /// hears `expired` only), and nothing while the copy is live. A timer
+    /// reads the copy again at the next phase; a new deadline arms both again.
+    private func trackDeadline(_ db3Id: String, _ state: Db3State) {
+        let now = Self.nowMs()
+        let leadSeconds = deps.writeDeadlineLead() ?? Self.defaultWriteDeadlineLead
+        let lead = Int64((leadSeconds.isFinite && leadSeconds >= 0 ? leadSeconds : Self.defaultWriteDeadlineLead) * 1000)
+        let destroyed = deps.destroyed()
+        let told = lock.withLock { () -> (deadline: Int64, phase: Db3WriteDeadlineEvent.Phase)? in
+            let previous = deadlines[db3Id]
+            previous?.timer?.cancel()
+            previous?.timer = nil
+            guard let offline = state.offlineWrites, !destroyedFlag, !destroyed else { return nil }
+            let deadline = Int64((offline.deadline.timeIntervalSince1970 * 1000).rounded())
+            let track: DeadlineTrack
+            if let previous, previous.deadline == deadline {
+                track = previous
+            } else {
+                track = DeadlineTrack(deadline)
+                deadlines[db3Id] = track
+            }
+            let left = deadline - now
+            if left <= 0 {
+                if track.told.contains(.expired) { return nil }
+                track.told.formUnion([.approaching, .expired])
+                return (deadline, .expired)
+            }
+            var phase: Db3WriteDeadlineEvent.Phase?
+            if left <= lead, !track.told.contains(.approaching) {
+                track.told.insert(.approaching)
+                phase = .approaching
+            }
+            let wait = UInt64(left <= lead ? left : left - lead)
+            track.timer = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: wait * 1_000_000)
+                guard !Task.isCancelled else { return }
+                await self?.refreshState(db3Id)
+            }
+            return phase.map { (deadline, $0) }
+        }
+        guard let told else { return }
+        let event = Db3WriteDeadlineEvent(id: db3Id, deadline: Date(timeIntervalSince1970: Double(told.deadline) / 1000), phase: told.phase)
+        deps.emit(event)
+        for handle in handlesOf(db3Id) { handle.subscription.deliver(.writeDeadline(event)) }
+    }
+
+    /// Stop every deadline timer (the client is destroyed, or the user changes).
+    private func clearDeadlines() {
+        let tracks = lock.withLock { () -> [DeadlineTrack] in
+            let all = Array(deadlines.values)
+            deadlines = [:]
+            return all
+        }
+        for track in tracks { track.timer?.cancel() }
     }
 
     /// Whether the db3 lives only on this device: no room serves it,
@@ -2004,6 +2106,7 @@ final class Db3Lifecycle: @unchecked Sendable {
             deps.emit(Db3StateEvent(state: state))
             for handle in list { handle.subscription.deliver(.state(state)) }
         }
+        trackDeadline(db3Id, state)
         let outdated = isOutdated(db3Id)
         if let reason = announce, previous?.phase != .gone {
             let event = Db3GoneEvent(id: db3Id, reason: reason)

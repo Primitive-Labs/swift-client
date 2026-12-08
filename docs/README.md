@@ -119,14 +119,30 @@ let uploaded = try await avatars.upload(
     data: png, options: BucketBlobUploadOptions(filename: "me.png", contentType: "image/png", tags: ["profile"])
 )
 let bytes = try await avatars.read(blobId: uploaded.blobId)
-let signed = try await avatars.getSignedUrls(blobIds: [uploaded.blobId], expiresInSeconds: 3600, disposition: .inline)
+let signed = try await avatars.getSignedUrls(blobIds: [uploaded.blobId], expiresInSeconds: 3600, disposition: .attachment)
 ```
 
 - **Offline:** an upload made offline, or one that cannot reach the server, is stored and queued and answers `bytesTransferred == 0`; the queue is kept in the client's storage and sent after reconnecting, by this launch or the next. A refusal (400, 403, 404, 409, 413) throws and queues nothing, and a queued upload answered one is dropped with `willRetry: false`. A 409 means other bytes are already stored under the id: upload them under a new id.
 - **Local copies:** `read` serves the copy on the device first; with none, offline, it throws `JsBaoError` `.offline`. A copy confirmed less than 30 minutes ago is served with no request. An older one is checked by the read that finds it while online: a `304` keeps it and restarts the 30 minutes, a `403` or `404` removes every copy of the blob and the read throws, a `200` replaces it; a check that cannot decide serves the copy as it is. A copy is served only to the user it was kept under, a blob over 10 MB is not kept, and a db3's copies go when the db3 is gone or evicted. Copies are kept in memory; queued uploads survive a restart.
-- **Signed URLs:** `getSignedUrls(blobIds:expiresInSeconds:disposition:)` mints, in one request, a URL for each of up to 100 blobs that opens it with no token until `expiresAt`, for `AsyncImage` or a reader who holds no access; ids with no blob come back in `missing`. It is never queued (offline it throws `.offline`), and nothing it answers, nor a blob loaded through a URL, is kept on the device. The server's refusal comes back as `HttpError`: `400 SIGNED_URL_OPTIONS_INVALID` for more than 100 ids or an expiry outside 30 to 86,400 seconds, `403` for an id the caller may not share or read.
+- **Choosing a read path:** read and show blobs through the client. `read` keeps a copy on the device, so the blob is there offline, and `BlobImage` shows an image through `read`. `downloadRequest(blobId:)` builds an authenticated `URLRequest` for another library to send (an image or media library, a download task); it neither reads nor fills the client's copy, and what is cached is whatever that library caches. Hand out a signed URL only to something that has no session: a share or email link, another service, a player that cannot send auth headers. A blob loaded through one is not kept on the device and is not available offline.
+- **Signed URLs:** `getSignedUrls(blobIds:expiresInSeconds:disposition:)` mints, in one request, a URL for each of up to 100 blobs that opens it with no token until `expiresAt`, as a link for a reader who holds no access; ids with no blob come back in `missing`. It is never queued (offline it throws `.offline`), and nothing it answers, nor a blob loaded through a URL, is kept on the device. The server's refusal comes back as `HttpError`: `400 SIGNED_URL_OPTIONS_INVALID` for more than 100 ids or an expiry outside 30 to 86,400 seconds, `403` for an id the caller may not share or read.
+- **Metadata and signed lists:** `getMetadataBatch(blobIds:)` reads up to 100 blobs' metadata as a `BlobMetadataBatchResult` (`items`, `missing`), and `list(limit:cursor:signedUrls:expiresInSeconds:disposition:)` answers each item with `signedUrl` and `signedUrlExpiresAt`. Each is one request, never answered from the device and never queued (offline it throws `.offline`); the server's refusal comes back as `HttpError` (`400 METADATA_BATCH_OPTIONS_INVALID` or `SIGNED_URL_OPTIONS_INVALID`, `401`, `403`).
+- **Signed uploads:** a server function mints a signed upload URL for a bucket or a database the app holds, and `client.blobBuckets.uploadSigned(url:data:contentType:)` (a bucket's URL) or `client.db3.uploadSigned(url:data:contentType:)` (a database's) sends the file in one request with no `Authorization` header, from a client with or without a session, and returns `BucketSignedUploadResult` or `Db3SignedUploadResult`. It is never queued: offline it throws `.offline` and sends nothing, so the URL stays usable. The bucket method throws `.invalidArgument` for a database's URL before sending. A refusal comes back as `HttpError` with the server's status and code (`409 SIGNED_UPLOAD_ALREADY_USED`, `415 SIGNED_UPLOAD_TYPE_MISMATCH`, …); a request that never reaches the server throws `JsBaoNetworkError`.
 - **A change of user:** a `read` or `prefetch` belongs to the user signed in when it is called. Once another user is signed in, the read sends nothing and throws `JsBaoError` `.blobReadIdentityChanged`, and the prefetch stops; read again as the new user.
 - **Choosing an id:** `BucketBlobUploadOptions(blobId:)` takes a ULID, checked on the device (`.invalidArgument` otherwise). The upload waits until this user's queued uploads from an earlier launch are restored; if they cannot be read, it throws `.unavailable` and stores nothing. While an upload of the id is queued here, the same bytes for the same bucket answer it again; another bucket, other bytes or another user throw `.invalidArgument` and leave the queued upload as it is.
+
+## Sharing limits
+
+A share, grant or add past one of the platform's sharing limits throws an `HttpError` with `status` 409 and `serverCode` `"SHARE_LIMIT"` (`JsBaoErrorCode.shareLimit`). Its `shareLimit` is a `ShareLimitDetails`: the limit's name (a `ShareLimitName`, such as `.directSharesPerDb3`), its `max` for the app and the `count` already there. It is `nil` on every other error. The [Sharing Limits](https://primitive-labs.github.io/primitive-docs-site/getting-started/sharing-limits.html) page of the Primitive docs lists the five limits.
+
+```swift
+do {
+    _ = try await client.collections.addGroupMember(collectionId: id, groupId: groupId, role: .viewer)
+} catch let error as HttpError {
+    guard let limit = error.shareLimit else { throw error }
+    show("\(limit.limit): \(limit.count) of \(limit.max)")
+}
+```
 
 ## Status
 

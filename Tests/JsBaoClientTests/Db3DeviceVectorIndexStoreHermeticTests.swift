@@ -175,7 +175,7 @@ final class Db3DeviceVectorIndexStoreHermeticTests: XCTestCase {
         let world = try await world()
         try world.store("db3-a")
         let columns = try world.rows("SELECT name FROM pragma_table_info('record_log_indexes') ORDER BY cid").compactMap { $0["name"].stringValue }
-        XCTAssertEqual(columns, ["doc_id", "model", "fields", "kind", "is_unique", "room_name", "members", "text", "options", "vector"])
+        XCTAssertEqual(columns, ["doc_id", "model", "fields", "kind", "is_unique", "room_name", "members", "text", "options", "vector", "geo"]) // geo since #6589
         XCTAssertEqual(try world.version(), String(RecordLogSchema.storageVersion))
     }
 

@@ -243,10 +243,80 @@ enum Db3DeviceIndexOracle {
         return problems
     }
 
+    /// A geo index the store's cache names (#6589): its R*Tree, db3, model and field.
+    struct GeoIndex {
+        let table: String
+        let documentId: String
+        let model: String
+        let field: String
+    }
+
+    static func geoIndexes(_ connection: any Format2SqlConnection) throws -> [GeoIndex] {
+        let columns = Set(try connection.query("SELECT name FROM pragma_table_info('record_log_indexes')", []).compactMap { $0["name"].stringValue })
+        guard columns.contains("geo") else { return [] }
+        return try connection.query(
+            "SELECT doc_id, model, fields, geo FROM record_log_indexes WHERE kind = 'geo' AND geo IS NOT NULL ORDER BY geo", []
+        ).compactMap { row in
+            guard let table = row["geo"].stringValue, let field = parse(row["fields"].stringValue)?.arrayValue?.first?.stringValue else { return nil }
+            return GeoIndex(table: table, documentId: row["doc_id"].stringValue ?? "", model: row["model"].stringValue ?? "", field: field)
+        }
+    }
+
+    /// The entries `index`'s R*Tree holds and those an R*Tree filled from the
+    /// view holds, each `id minLat maxLat minLng maxLng`, and whether its three
+    /// triggers are on the view. The scratch R*Tree is filled by the oracle's
+    /// own reading of js-bao's point rule (`geoIndex.ts`), not the store's.
+    static func geoIndexDrift(_ connection: any Format2SqlConnection, _ index: GeoIndex) throws -> (held: [String], truth: [String], triggers: Int) {
+        let entries = { (table: String) throws -> [String] in
+            try connection.query("SELECT id, minLat, maxLat, minLng, maxLng FROM \(table) ORDER BY id", []).map { row in
+                ["id", "minLat", "maxLat", "minLng", "maxLng"].map { column -> String in
+                    switch row[column] {
+                    case .integer(let n): return String(n)
+                    case .real(let x): return String(x)
+                    default: return "?"
+                    }
+                }.joined(separator: " ")
+            }
+        }
+        let held = try entries(quote(index.table))
+        let at = { (path: String) in "'$.\(index.field)\(path)'" }
+        let lat = "json_extract(v._data, \(at(".lat")))"
+        let lng = "json_extract(v._data, \(at(".lng")))"
+        let number = { (path: String) in "json_type(v._data, \(at(path))) IN ('integer', 'real')" }
+        let valid = "json_type(v._data, \(at(""))) = 'object' AND \(number(".lat")) AND \(number(".lng"))"
+            + " AND \(lat) BETWEEN -90 AND 90 AND \(lng) BETWEEN -180 AND 180"
+            + " AND json_remove(json_extract(v._data, \(at(""))), '$.lat', '$.lng') = '{}'"
+        let bound = { (value: String, low: Bool) in
+            let away = low ? "CASE WHEN \(value) < 0 THEN -1.2e-38 ELSE 0 END" : "CASE WHEN \(value) > 0 THEN 1.2e-38 ELSE 0 END"
+            return "CASE WHEN abs(\(value)) < 1.2e-38 THEN \(away) ELSE \(value) END"
+        }
+        try connection.executeScript("DROP TABLE IF EXISTS temp.oracle_geo")
+        try connection.executeScript("CREATE VIRTUAL TABLE temp.oracle_geo USING rtree(id, minLat, maxLat, minLng, maxLng)")
+        defer { try? connection.executeScript("DROP TABLE IF EXISTS temp.oracle_geo") }
+        try connection.execute(
+            "INSERT INTO temp.oracle_geo (id, minLat, maxLat, minLng, maxLng) SELECT v.rowid, \(bound(lat, true)), \(bound(lat, false)), "
+                + "\(bound(lng, true)), \(bound(lng, false)) FROM record_log_view v WHERE v.doc_id = ? AND v._type = ? AND \(valid)",
+            [.text(index.documentId), .text(index.model)]
+        )
+        let truth = try entries("temp.oracle_geo")
+        let triggers = try connection.query(
+            "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'record_log_view' AND name IN (?, ?, ?)",
+            ["__i", "__u", "__d"].map { .text("\(index.table)\($0)") }
+        ).first?["n"].intValue ?? 0
+        return (held, truth, triggers)
+    }
+
     /// Every device index the store's cache names, compared with a rebuild:
-    /// empty when each text index, member table and vector table equals the view.
+    /// empty when each text index, member table, vector table and geo index equals the view.
     static func drift(_ connection: any Format2SqlConnection) throws -> [String] {
         var problems: [String] = []
+        for index in try geoIndexes(connection) {
+            let (held, truth, triggers) = try geoIndexDrift(connection, index)
+            if held != truth {
+                problems.append("\(index.table): \(held.count) entries, \(truth.count) in the view; \(Set(held).symmetricDifference(truth).sorted().prefix(5))")
+            }
+            if triggers != 3 { problems.append("\(index.table): \(triggers) of its 3 triggers") }
+        }
         for index in try vectorIndexes(connection) { problems += try vectorTableDrift(connection, index) }
         for index in try textIndexes(connection) {
             let drift = try textIndexDrift(connection, index)

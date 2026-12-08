@@ -435,6 +435,8 @@ func recordLogConditionProblem(_ condition: JSONValue) -> String? {
     guard let filter = condition.objectValue else {
         return "condition must be an object (the query filter grammar, e.g. { status: \"open\" })"
     }
+    // A geo operator reads an index, never one record: refused with js-bao's sentence (#6589).
+    if let op = RecordLogGeoSearch.firstOperator(filter) { return RecordLogGeoSearch.inWriteCondition(operator: op) }
     do {
         _ = try QueryTranslator.translateView(filter)
         return nil

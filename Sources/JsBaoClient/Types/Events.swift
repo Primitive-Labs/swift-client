@@ -238,6 +238,10 @@ public enum JsBaoEvent: String, Sendable {
     /// An access request on a db3 was approved or denied. Payload:
     /// `Db3AccessRequestResolvedEvent`.
     case db3AccessRequestResolved = "db3:access-request-resolved"
+    // Appended (#6679), so no earlier case's ordinal moves.
+    /// A db3 copy that is not live is near its write deadline, or past it.
+    /// Payload: `Db3WriteDeadlineEvent`.
+    case db3WriteDeadline = "db3:write-deadline"
 }
 
 // MARK: - Event Payloads

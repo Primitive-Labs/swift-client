@@ -3,6 +3,11 @@ import XCTest
 
 // The experimental resource-metadata API compiles only under the condition.
 #if PRIMITIVE_EXPERIMENTAL_APIS
+// Resource metadata for users, groups and collections is soft-deleted
+// (#5396): its type-generic members compile only under the condition no
+// variant defines. Database metadata keeps members of its own, tested by
+// `DatabaseMetadataTests` below.
+#if PRIMITIVE_SOFT_DELETED_APIS
 /// Live tests for the resource-metadata value API (`client.resourceMetadata.*`)
 /// against the local dev server — the Swift mirror of the JS client's
 /// `tests/client/js-bao-client-resource-metadata.test.ts` (#1352 / #1402 /
@@ -398,6 +403,64 @@ final class ResourceMetadataTests: XCTestCase {
         } catch let error as HttpError {
             XCTAssertEqual(error.status, 404)
         }
+    }
+}
+#endif
+
+/// Live tests for database metadata (`client.resourceMetadata.…ForDatabase`)
+/// against the local dev server (#5396). The category is created over the
+/// literal `metadata-categories/database/{category}` route as the app owner;
+/// a metadata write does not check that the database exists, so any id works.
+@available(*, deprecated)
+final class DatabaseMetadataTests: XCTestCase {
+    var ctx: TestContext!
+    var testApp: TestApp!
+    var client: JsBaoClient!
+    private let databaseId = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+
+    override func setUp() async throws {
+        ctx = TestContext()
+        try await ctx.initialize()
+        testApp = try await ctx.createTestApp(name: "swift-database-metadata")
+        _ = try await ctx.appRequest(
+            method: "PUT",
+            appId: testApp.appId,
+            path: "/metadata-categories/database/settings",
+            body: [
+                "schema": ["fields": ["tier": ["type": "string"]]],
+                "readRule": "true",
+                "writeRule": "true",
+            ],
+            jwt: testApp.ownerJWT
+        )
+        client = createTestClient(appId: testApp.appId, token: testApp.ownerJWT)
+    }
+
+    override func tearDown() async throws {
+        await client?.destroy()
+        await ctx.cleanup()
+    }
+
+    func testDatabaseMembersRoundTripAValue() async throws {
+        let written = try await client.resourceMetadata.setForDatabase(
+            databaseId: databaseId,
+            category: "settings",
+            data: ["tier": "pro"]
+        )
+        XCTAssertEqual(written.resourceType, "database")
+        XCTAssertEqual(written.data["tier"], .string("pro"))
+
+        let read = try await client.resourceMetadata.getForDatabase(databaseId: databaseId, category: "settings")
+        XCTAssertTrue(read.exists)
+        XCTAssertEqual(read.data["tier"], .string("pro"))
+
+        let listed = try await client.resourceMetadata.listForDatabase(databaseId: databaseId)
+        XCTAssertEqual(listed.categories.map(\.category), ["settings"])
+
+        let deleted = try await client.resourceMetadata.deleteForDatabase(databaseId: databaseId, category: "settings")
+        XCTAssertTrue(deleted.deleted)
+        let gone = try await client.resourceMetadata.getForDatabase(databaseId: databaseId, category: "settings")
+        XCTAssertFalse(gone.exists)
     }
 }
 #endif

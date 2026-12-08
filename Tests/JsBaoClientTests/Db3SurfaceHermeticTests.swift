@@ -55,10 +55,10 @@ final class Db3SurfaceHermeticTests: XCTestCase {
         // Each line's key is its first quoted string (a payload type may index
         // `Db3SubscriptionEvents["ready"]`).
         let jsKeys = events.split(separator: "\n").compactMap { quoted(String($0)).first }
-        XCTAssertEqual(jsKeys.count, 7, "\(jsKeys)")
+        XCTAssertEqual(jsKeys.count, 8, "\(jsKeys)")
         let db3Types: [any JsBaoEventPayload.Type] = [
             Db3StateEvent.self, Db3ReadyEvent.self, Db3RowsEvent.self, Db3WriteRefusedEvent.self,
-            Db3EvictedEvent.self, Db3GoneEvent.self, Db3ErrorEvent.self,
+            Db3WriteDeadlineEvent.self, Db3EvictedEvent.self, Db3GoneEvent.self, Db3ErrorEvent.self,
         ]
         XCTAssertEqual(db3Types.map { $0.eventKey.rawValue }, jsKeys)
         let listed = allJsBaoEventPayloadTypes.map { String(describing: $0) }
@@ -66,6 +66,12 @@ final class Db3SurfaceHermeticTests: XCTestCase {
             XCTAssertEqual(listed.filter { $0 == String(describing: type) }.count, 1, "\(type) in allJsBaoEventPayloadTypes")
         }
         XCTAssertFalse(db3Types.contains { $0.isReplayable }, "a db3 event is about one db3: it keeps no latest value")
+        // #6679: a copy near or past its write deadline, with the JS payload's fields.
+        let deadline = Db3WriteDeadlineEvent(id: "d", deadline: Date(timeIntervalSince1970: 1_000), phase: .approaching)
+        XCTAssertEqual(deadline.id, "d")
+        XCTAssertEqual(deadline.deadline, Date(timeIntervalSince1970: 1_000))
+        XCTAssertEqual(Db3WriteDeadlineEvent.Phase.allCases.map(\.rawValue), ["approaching", "expired"])
+        XCTAssertEqual(JsBaoEvent.db3WriteDeadline.rawValue, "db3:write-deadline")
     }
 
     func testThePhaseAndPermissionNamesAreTheJsClients() throws {

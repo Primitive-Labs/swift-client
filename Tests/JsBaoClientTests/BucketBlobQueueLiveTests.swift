@@ -61,15 +61,15 @@ final class BucketBlobQueueLiveTests: XCTestCase {
         XCTAssertEqual(listed.first?.attempts, 0)
         let served = try await blobs.read(blobId: queued.blobId)
         XCTAssertEqual(served, bytes)
-        let notYet = try await owner.blobBuckets.list(bucketIdOrKey: info.bucketId, limit: 100)
+        let notYet = try await owner.blobBuckets.blobs(info.bucketId).list(limit: 100)
         XCTAssertFalse(notYet.items.contains { $0.blobId == queued.blobId }, "nothing was sent")
 
         member.setNetworkMode(.online)
         try await eventually(timeout: 20, description: "the server lists the blob") {
-            try await owner.blobBuckets.list(bucketIdOrKey: info.bucketId, limit: 100).items.contains { $0.blobId == queued.blobId }
+            try await owner.blobBuckets.blobs(info.bucketId).list(limit: 100).items.contains { $0.blobId == queued.blobId }
         }
         try await eventually(timeout: 5, description: "the queue empties") { await blobs.uploadsAsync().isEmpty }
-        let landed = try await owner.blobBuckets.getMetadata(bucketIdOrKey: info.bucketId, blobId: queued.blobId)
+        let landed = try await owner.blobBuckets.blobs(info.bucketId).get(blobId: queued.blobId)
         XCTAssertEqual(landed.tags, ["q"])
     }
 
@@ -100,13 +100,13 @@ final class BucketBlobQueueLiveTests: XCTestCase {
         try await eventually(timeout: 30, description: "the restored upload completes") {
             await next.blobBuckets.blobs(info.bucketKey).uploadsAsync().isEmpty
         }
-        let landed = try await owner.blobBuckets.getMetadata(bucketIdOrKey: info.bucketId, blobId: queued.blobId)
+        let landed = try await owner.blobBuckets.blobs(info.bucketId).get(blobId: queued.blobId)
         XCTAssertEqual(landed.blobId, queued.blobId)
         XCTAssertEqual(landed.filename, "restart.txt")
         XCTAssertEqual(landed.contentType, "text/plain")
         XCTAssertEqual(landed.tags, ["r1", "r2"])
         XCTAssertEqual(landed.numBytes, bytes.count)
-        let served = try await owner.blobBuckets.download(bucketIdOrKey: info.bucketId, blobId: queued.blobId)
+        let served = try await BucketBlobTest.serverBytes(owner, bucket: info.bucketId, blobId: queued.blobId)
         XCTAssertEqual(served, bytes)
     }
 }

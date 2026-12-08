@@ -1,6 +1,12 @@
 import XCTest
 @testable import JsBaoClient
 
+// Resource metadata for users, groups and collections is soft-deleted
+// (#5396): these live tests seed category configs over the removed routes and
+// stamp `initialMetadata` on group and collection creates, so they are kept
+// and compiled only under the condition no variant defines.
+#if PRIMITIVE_SOFT_DELETED_APIS
+
 /// Live tests for create-time `initialMetadata` on the Swift client's
 /// collection-, database- and group-create surfaces (issue #1451, parity with
 /// #1420; groups since #3983).
@@ -143,3 +149,4 @@ final class InitialMetadataCreateTests: XCTestCase {
         XCTAssertFalse(list.items.contains { $0.name == name })
     }
 }
+#endif

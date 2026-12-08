@@ -115,6 +115,58 @@ public final class Db3BlobContext: Sendable {
         return page.result
     }
 
+    /// One page of the db3's blobs, each the server minted a URL for carrying
+    /// `signedUrl` and `signedUrlExpiresAt` when `signedUrls` is `true`; pass
+    /// `nextCursor` back as `cursor` for the next. Each option is sent only
+    /// when given, and the server checks it.
+    ///
+    /// ```swift
+    /// let page = try await client.db3.blobs(db3Id).list(signedUrls: true, disposition: .attachment)
+    /// let links = page.items.compactMap(\.signedUrl)
+    /// ```
+    /// - Parameters:
+    ///   - limit: The page size, 1 to 100.
+    ///   - cursor: The `nextCursor` of the page before.
+    ///   - signedUrls: Answer each item with `signedUrl` and `signedUrlExpiresAt`.
+    ///   - expiresInSeconds: How long each URL works, 30 to 86,400 seconds; the server's default is 300.
+    ///   - disposition: `.inline` is honoured only for non-SVG images, audio and video; anything else downloads.
+    /// - Throws: `HttpError` for a refusal: 400 `SIGNED_URL_OPTIONS_INVALID`
+    ///   (`details.field` names the field), 403 for a caller who may not read
+    ///   the db3; `JsBaoError` `.db3LocalOnly` for a db3 that lives only on
+    ///   this device.
+    /// - Stability: beta
+    public func list(
+        limit: Int? = nil, cursor: String? = nil, signedUrls: Bool,
+        expiresInSeconds: Int? = nil, disposition: BlobDisposition? = nil
+    ) async throws -> DocumentBlobListResult {
+        try refuseDotSegments()
+        try await refuseIfLocalOnly()
+        let query = signedListQuery(
+            limit: limit, cursor: cursor, signedUrls: signedUrls, expiresInSeconds: expiresInSeconds, disposition: disposition
+        )
+        let page: Db3BlobListResponse = try await transport.request(method: .get, path: path(query))
+        return page.result
+    }
+
+    /// The metadata of up to 100 of the db3's blobs in one request: each item
+    /// is what `get(blobId:)` answers, in the order asked; an id that is not
+    /// an uploaded blob of this db3 comes back in `missing`. Never answered
+    /// from the device and never queued (offline it throws `.offline`).
+    ///
+    /// ```swift
+    /// let batch = try await client.db3.blobs(db3Id).getMetadataBatch(blobIds: ids)
+    /// ```
+    /// - Parameter blobIds: The blobs, 0 to 100 ids.
+    /// - Throws: `HttpError` for a refusal: 400 `METADATA_BATCH_OPTIONS_INVALID`
+    ///   for more than 100 ids, 403 for a caller who may not read the db3;
+    ///   `JsBaoError` `.db3LocalOnly` for a db3 that lives only on this device.
+    /// - Stability: beta
+    public func getMetadataBatch(blobIds: [String]) async throws -> BlobMetadataBatchResult<BlobInfo> {
+        try refuseDotSegments()
+        try await refuseIfLocalOnly()
+        return try await transport.request(method: .post, path: path("/metadata"), body: BlobMetadataBatchBody(blobIds: blobIds))
+    }
+
     /// A blob's metadata.
     /// - Parameter blobId: The blob.
     /// - Stability: beta
@@ -205,8 +257,10 @@ public final class Db3BlobContext: Sendable {
 
     /// Mint a signed read URL for each of the db3's blobs named, in one
     /// request. Each URL downloads its blob with no credential until
-    /// `expiresAt`, so it fits `AsyncImage` or a reader who holds no grant;
-    /// an id with no uploaded blob comes back in `missing`. Whoever may read
+    /// `expiresAt`: a link for a reader who holds no grant, another service
+    /// or a player that cannot send auth headers. To show a blob in the app,
+    /// use `read` or `BlobImage` instead. An id with no uploaded blob comes
+    /// back in `missing`. Whoever may read
     /// the db3 may mint.
     ///
     /// Nothing is kept on the device: a blob loaded through a URL is not

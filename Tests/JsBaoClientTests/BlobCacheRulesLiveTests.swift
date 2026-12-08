@@ -73,7 +73,7 @@ final class BlobCacheRulesLiveTests: XCTestCase {
         XCTAssertEqual(uploadedOutcome, 304, "the upload answer's tag is the download route's")
 
         // Deleted by another client: 404 removes the copy.
-        _ = try await owner.blobBuckets.delete(bucketIdOrKey: info.bucketId, blobId: deleted.blobId)
+        _ = try await owner.blobBuckets.blobs(info.bucketId).delete(blobId: deleted.blobId)
         let notFound = await db3BlobRefusal { _ = try await blobs.read(blobId: deleted.blobId) }
         XCTAssertEqual(notFound.0, 404)
 

@@ -64,6 +64,11 @@ final class RecordLogClientState: @unchecked Sendable {
             return made
         }
     }
+    /// The socket was lost: no document's unanswered open can be answered (#6679).
+    func forgetOpenSendTimes() {
+        let histories = lock.withLock { Array(_histories.values) }
+        for history in histories { history.openSentAt = nil }
+    }
     var bindings: [(String, RecordLogDocumentBinding)] { lock.withLock { _bindings.map { ($0.key, $0.value) } } }
     var sessions: [RecordLogSession] { lock.withLock { Array(_sessions.values) } }
     var isEmpty: Bool { lock.withLock { _bindings.isEmpty } }
@@ -474,6 +479,8 @@ extension JsBaoClient {
         let binding = try RecordLogDocumentBinding(
             host: host, documentId: documentId, clientId: recordLogState.clientId, logger: logger, deviceIndexes: deviceIndexDefault
         )
+        // #6679 — whether a write past the copy's deadline is refused on the device.
+        binding.offlineWriteDeadline = offlineWriteDeadlineMode
         // A device read is live only while the room can reach this client, as
         // its db3's state is (#5221): offline mode can leave the session open.
         RecordLogLiveness.connect(host) { [weak self] in
@@ -959,6 +966,8 @@ extension JsBaoClient {
 
     /// The socket closed: every session drops what was in flight.
     func recordLogDisconnected() {
+        // No reply to an open sent on the lost socket can come, closed documents' included (#6679).
+        recordLogState.forgetOpenSendTimes()
         let sessions = recordLogState.sessions
         guard !sessions.isEmpty else { return }
         Task {
@@ -996,6 +1005,15 @@ extension JsBaoClient {
         } catch {
             logger.warn("[record-log]", documentId, "— the open group of saves did not commit at the release:", error.localizedDescription)
         }
+    }
+
+    /// Open `documentId` with its room again from the store's cursor (an
+    /// access change, #6748): the room answers for the user's current access,
+    /// and its refusal turns the db3's subscriptions `gone` at once. A
+    /// confirmed save waiting for the room keeps waiting. A db3 with no
+    /// conversation going is left for its next open.
+    func restartRecordLogSession(_ documentId: String) async {
+        await recordLogState.session(documentId)?.restart()
     }
 
     /// Unbind a db3: its session and binding close and its models' members

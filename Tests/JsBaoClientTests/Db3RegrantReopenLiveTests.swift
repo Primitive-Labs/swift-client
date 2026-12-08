@@ -85,13 +85,11 @@ final class Db3RegrantReopenLiveTests: XCTestCase {
         return Member(id: id, userId: member.userId, client: client, handle: handle)
     }
 
-    /// Revoke the member, wait out the permission cache, and turn the live
-    /// handle `gone` with a save the room refuses (the frozen suite's way).
+    /// Revoke the member: the revocation notice alone turns the live handle
+    /// `gone`, with no write and no wait for the permission cache (#6748).
     private func revokedAndGone(_ m: Member) async throws {
         try await revoke(m.id, m.userId)
-        try await delay(Self.permissionCache)
-        try save(m.client, m.id, "sent after the revocation")
-        try await eventually(timeout: 20, description: "the state to be gone") { m.handle.state.phase == .gone }
+        try await eventually(timeout: 5, description: "the state to be gone") { m.handle.state.phase == .gone }
         XCTAssertEqual(m.handle.state.permission, .refused)
         XCTAssertEqual(m.handle.state.error?.code, "DB3_ACCESS_REFUSED")
     }

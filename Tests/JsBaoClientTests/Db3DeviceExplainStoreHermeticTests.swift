@@ -237,6 +237,36 @@ final class Db3DeviceExplainStoreHermeticTests: XCTestCase {
         XCTAssertEqual(gone?.details?["status"], "unbuilt")
     }
 
+    // MARK: - #6589 behavior 33: a geo read
+
+    func testAGeoReadExplainsItsRTreeByTheRegistryNameAndCannotBeForced() async throws {
+        let world = try await world("geo")
+        let store = try world.store(Self.doc)
+        try world.seed(Self.doc, "Place", (0..<20).map { n in
+            ["id": .string("p\(n)"), "rank": .number(Double(n)), "at": ["lat": .number(Double(n)), "lng": .number(Double(-n))]]
+        })
+        try store.syncIndexes([
+            Db3GeoStoreFixture.entry(), RecordLogIndexEntry(name: "idx_records_place_rank", model: "Place", fields: ["rank"], unique: false, on: .device),
+        ])
+        let within: DocumentFilter = ["at": ["$geoWithin": ["box": ["minLat": 0, "maxLat": 5, "minLng": -5, "maxLng": 0]]]]
+        let near: DocumentFilter = ["$geoNear": ["field": "at", "point": ["lat": 0, "lng": 0], "k": 3]]
+        for (filter, answered) in [(within, 6), (near, 3)] {
+            let explained = try store.explainView("Place", Db3ExplainRequest(op: .query, filter: filter))
+            XCTAssertTrue(explained.indexes.contains("idx_geo_place_at"), "\(explained.indexes)")
+            XCTAssertFalse(explained.statements.isEmpty)
+            XCTAssertTrue(explained.statements.allSatisfy { $0.plan != nil }, "\(explained.statements.map(\.planError))")
+            XCTAssertTrue(explained.scanned.isEmpty, "\(explained.scanned)")
+            XCTAssertEqual(explained.answered, answered)
+            let counted = try store.explainView("Place", Db3ExplainRequest(op: .count, filter: filter))
+            XCTAssertTrue(counted.indexes.contains("idx_geo_place_at"), "\(counted.indexes)")
+            for index in ["none", "idx_records_place_rank"] {
+                let refused = refusal { _ = try store.explainView("Place", Db3ExplainRequest(op: .query, filter: filter, index: index)) }
+                XCTAssertEqual(refused?.code, .db3IndexCannotServe, index)
+                XCTAssertEqual(refused?.details?["reason"], "geo", index)
+            }
+        }
+    }
+
     // MARK: - 20: an ordinary read after a forced explain (pin)
 
     func testAnOrdinaryReadAfterAForcedExplainCarriesNoIndexedBy() async throws {

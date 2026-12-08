@@ -20,6 +20,168 @@ true: the mirror has no tags. Corrected in #2367.)
 
 ## Unreleased
 
+### Added: `ModelStringSetField.notContains(_:)`
+
+A string-set token builds `$notContains`: `f.tags.notContains("archived")`
+matches records whose set lacks the member, and records with no set. The
+server's queries and write conditions answer it; a query this client answers
+from its own copy throws `Unsupported operator` for it for now. Nothing
+existing changes.
+
+### Added: `HttpError.shareLimit`
+
+A share, grant or add refused at one of the platform's sharing limits throws an
+`HttpError` whose `serverCode` is `"SHARE_LIMIT"`. Its new `shareLimit` is a
+`ShareLimitDetails` (`limit`, `max`, `count`), `nil` on every other error.
+`ShareLimitName` names the five limits and carries any other name as itself,
+and `JsBaoErrorCode.shareLimit` names the code. Nothing existing changes.
+### Breaking: the flat bucket blob calls are removed
+
+A bucket's blobs are uploaded, read, listed, deleted and shared through the
+object `client.blobBuckets.blobs(_:)` returns. The seven flat funcs on
+`BlobBucketsAPI` that did the same are gone:
+
+| Removed | Use instead |
+| --- | --- |
+| `upload(bucketIdOrKey:data:filename:contentType:tags:blobId:)` | `blobs(bucket).upload(data:options:)`, with `BucketBlobUploadOptions(filename:contentType:tags:blobId:)` |
+| `download(bucketIdOrKey:blobId:)` | `blobs(bucket).read(blobId:)` |
+| `list(bucketIdOrKey:cursor:limit:)` | `blobs(bucket).list(limit:cursor:)` |
+| `getMetadata(bucketIdOrKey:blobId:)` | `blobs(bucket).get(blobId:)` |
+| `delete(bucketIdOrKey:blobId:)` | `blobs(bucket).delete(blobId:)` |
+| `delete(bucketIdOrKey:blobIds:)` | `blobs(bucket).deleteBatch(blobIds:)` |
+| `getSignedUrl(bucketIdOrKey:blobId:expiresInSeconds:)` | `blobs(bucket).getSignedUrls(blobIds: [blobId], expiresInSeconds:)` |
+
+`BlobSignedUrlResult`, which only `getSignedUrl` returned, is removed.
+`BucketBlobInfo`, `BucketBlobListResult`, `BatchBlobDeleteResult` and
+`BlobDeletedResult` stay. Bucket administration (`createBucket`,
+`listBuckets`, `getBucket`, `updateBucket`, `deleteBucket`),
+`BlobBucketsAPI(transport:)` and `uploadSigned(url:data:contentType:)` are
+unchanged.
+
+What changes in the answers:
+
+- `upload(data:options:)` returns `BlobUploadResult` (`blobId`, `numBytes`,
+  `contentType`, `bytesTransferred`), not the stored `BucketBlobInfo`: call
+  `get(blobId:)` for that. Offline it queues the upload and sends it once the
+  network is back, where the flat call threw. A `blobId` that is not a ULID
+  throws `JsBaoError` `.invalidArgument` before anything is sent.
+- `read(blobId:)` serves a copy kept in this process before asking the
+  server.
+- `delete(blobId:)` returns `BlobDeleteResult`.
+- `getSignedUrls` signs up to 100 ids in one call and returns
+  `BlobSignedUrlsResult` (`items`, `missing`, `expiresAt`,
+  `expiresInSeconds`). An id with no blob comes back in `missing` instead of
+  throwing, and an expiry outside the allowed range is refused instead of
+  clamped.
+
+The flat calls were marked production. On the bucket object, `list`, `get`,
+`delete` and `deleteBatch` are production, but `blobs(_:)`, `upload` and
+`read` are beta.
+
+```swift
+let blobs = client.blobBuckets.blobs("avatars")
+let uploaded = try await blobs.upload(data: png, options: BucketBlobUploadOptions(filename: "me.png", contentType: "image/png"))
+let bytes = try await blobs.read(blobId: uploaded.blobId)
+let signed = try await blobs.getSignedUrls(blobIds: [uploaded.blobId], expiresInSeconds: 600)
+```
+
+### Deprecated: `RuleSetsAPI` names no replacement file
+
+No rule set is evaluated: a stored rule set decides no access. Every
+`RuleSetsAPI` method stays deprecated, and its deprecation message now names
+what to use instead: roles on groups and collections, a database type's
+`create` setting, and a server function's `authorize`.
+
+### Breaking: an `analytics` rule set is refused
+
+`RuleSetsAPI.create(params:)` with resource type `analytics`, and
+`update(ruleSetId:params:)` or `test(ruleSetId:data:)` of a stored analytics
+rule set, throw with code `ANALYTICS_RULE_SET_RETIRED`. A stored one can still
+be listed, read and deleted.
+### Added: `uploadSigned` on `client.blobBuckets` and `client.db3`
+
+An app uploads a file to a signed upload URL a server function minted with
+`client.blobBuckets.uploadSigned(url:data:contentType:)` (a bucket's URL,
+returns `BucketSignedUploadResult`) or
+`client.db3.uploadSigned(url:data:contentType:)` (a database's URL, returns
+`Db3SignedUploadResult`), both beta. Each sends one request with no
+`Authorization` header, with or without a session. It is never queued:
+offline it throws `JsBaoError` `.offline` and sends nothing, so the URL stays
+usable. The bucket method throws `.invalidArgument` for a database's URL
+before sending; a string that is not an absolute http(s) URL throws
+`.invalidArgument` too. A refusal throws `HttpError` with the server's status
+and code; a request that never reaches the server throws `JsBaoNetworkError`.
+
+```swift
+let uploaded = try await client.blobBuckets.uploadSigned(url: url, data: png)
+```
+### Added: the offline write deadline for db3 copies (beta); writes past it are refused by default
+
+`Db3State.offlineWrites` and `Db3StoredEntry.offlineWrites`
+(`Db3OfflineWrites`: `deadline`, `expired`) report, while the db3 is not
+`live`, the time after which the server may refuse the copy's offline writes,
+as the server last gave it to this device, kept across restarts.
+`Db3WriteDeadlineEvent` (`.db3WriteDeadline`, and
+`Db3SubscriptionEvent.writeDeadline` on the db3's subscriptions) fires once
+with `.approaching` when the time left reaches
+`JsBaoClientOptions.offlineWriteDeadlineLead` (default 24 hours) and once with
+`.expired` when it passes.
+
+**Behavior change:** past the deadline, a new write to a copy that is not live
+throws `.documentOfflineWindowExpired` (`details["scope"]` `"local"`,
+`details["deadline"]`) and changes nothing on the device, where it used to
+apply and be handed back at reconnect. Pass `offlineWriteDeadline: .report`
+to keep the earlier behavior. `Db3SubscriptionEvent` gains a case, so an
+exhaustive `switch` over it needs a `.writeDeadline` arm or a `default`. The
+client declares record wire version 6.
+
+### Removed: resource metadata for users, groups and collections
+
+`client.resourceMetadata.get`, `set`, `list`, `delete`, `getBatch` and
+`resolve` compile in no variant: the routes they call answer `404`. Store
+per-user data as user properties, and group or collection data in a db3
+database keyed by the group or collection id. Database metadata stays, through
+four new methods: `getForDatabase(databaseId:category:)`,
+`setForDatabase(databaseId:category:data:)`, `listForDatabase(databaseId:)` and
+`deleteForDatabase(databaseId:category:)`. `initialMetadata` on a group or
+collection create is refused with `400 RESOURCE_METADATA_REMOVED`.
+### Removed: the admin API's workflow and script history routes
+
+The admin API no longer serves the history reads of retired workflows and
+scripts: `GET /admin/api/apps/{appId}/workflows` and
+`GET /admin/api/apps/{appId}/scripts` with their item and config reads,
+`GET /admin/api/apps/{appId}/step-runs/{runId}`,
+`GET /admin/api/apps/{appId}/users/{userId}/workflow-runs` and
+`POST /admin/api/llm/generate-evaluator-workflow` answer `404`. Read a function
+run's steps with `GET /admin/api/apps/{appId}/functions/{functionId}/runs/{runId}/steps`.
+No client member changes: the client never called these routes.
+
+### Added: `getMetadataBatch(blobIds:)` and `list` with signed URLs on `BucketBlobContext` and `Db3BlobContext` (beta)
+
+`getMetadataBatch(blobIds:)` reads up to 100 blobs' metadata in one request and
+returns `BlobMetadataBatchResult` (`items`, `missing`). A new overload
+`list(limit:cursor:signedUrls:expiresInSeconds:disposition:)` returns each item
+with `signedUrl` and `signedUrlExpiresAt`; `BucketBlobInfo` and `BlobInfo` gain
+both as optional fields. The existing `list(limit:cursor:)` is unchanged. Both
+calls are one request each and never queued (offline they throw `.offline`).
+
+Show blobs in your app through `read` or `BlobImage`; hand out a signed URL
+only as a link to something without a session.
+### Fixed: a signed-out app no longer comes back signed in after a relaunch
+
+An app terminated soon after `logout()` could relaunch signed in, restored from
+a refresh cookie the device had not yet deleted. `logout()` now records the
+sign-out on the device before anything else and deletes the app's refresh
+cookie itself, whether or not the server could be reached. A launch that finds
+the record starts signed out without trying the cookie, and a request answered
+401 during that launch does not sign the app in either. A sign-out made before
+the client's storage is ready is recorded once it is. A launch that cannot read
+the record also starts signed out, and keeps the stored session for a later
+launch that can. The next sign-in, a token passed to `updateToken`, or a token
+passed to the constructor clears the record, and a sign-in made while a launch
+is clearing the old session keeps its own. Nothing changes for an app that has
+not signed out.
+
 ### Fixed: no analytics event goes out under the next user to sign in
 
 `logout()` now sends the signed-out user's pending analytics events while the
@@ -136,6 +298,31 @@ while `hasMore` is true, so follow `nextCursor` until `hasMore` is false. It
 waits for a pending create of the db3 first, as the other `client.db3` server
 calls do. Use it in place of the deprecated
 `client.collections.listCollectionsForDocument(documentId:options:)` for a db3.
+### Added: geo queries on the device
+
+A db3's geo index placed `.device` or `.both` is built in this client's copy
+from the records it holds and kept on every write, sync and restart; a
+local-only db3 registers one with `kind: .geo` over a field its model declares
+`geo`. `$geoWithin` (`{ box: { minLat, maxLat, minLng, maxLng } }` or
+`{ center: { lat, lng }, radiusMeters }`) and `$geoNear`
+(`{ field, point, k?, maxDistanceMeters?, filter? }`, each row with
+`_distance` in meters, nearest first) answer from it, online or not, through a
+model's `query`, `count` and `aggregate`, the model-free records and include
+filters, with the server's ids and distances. A generated model's geo field
+takes `geoWithin(box:)` and `geoWithin(center:radiusMeters:)` (with the new
+`GeoBox`), and `ModelFilter.geoNear(_:point:k:maxDistanceMeters:filter:)`
+builds the `$geoNear` filter. `Db3LocalIndex` gains `skipped: Int?`: on a built
+geo index, the records of its model in this copy that hold no point; the
+existing initializer is unchanged and a second one takes `skipped`. A geo
+filter on a field with no geo index in the copy is refused
+`.queryIndexNotOnDevice` naming the model and field, a declined one
+`.db3IndexDeclinedOnDevice`, an unbuilt one `.db3IndexPlacementUnsupported`;
+one that reads more than 200,000 index entries `.queryGeoBudgetExceeded`; a
+read over more than one db3, and a geo filter in a write's `condition`, are
+refused too. The store converts to storage version 12 at its first open, and a
+geo index an earlier build of this client skipped is built at the db3's next
+open.
+
 ### Added: geo indexes
 
 `client.db3.indexes.register(db3Id, Db3IndexRegistration(model: "Place", field: "location", kind: .geo))`
@@ -146,9 +333,8 @@ an empty field included; `nil` on a geo index placed `.device` and on every
 other kind. A geo index covers one field the model declares `geo` and takes no
 `unique` or `name` (`DB3_INDEX_INVALID`); placed on the server over more
 records than it builds one over in a request, it is refused
-`DB3_INDEX_TOO_LARGE`. This client builds nothing for a geo index on the
-device yet: `indexes.skipped(_:)` lists it with the reason
-`this client builds no index of kind geo`.
+`DB3_INDEX_TOO_LARGE`. Placed `.device` or `.both`, this client builds the
+index in its own copy of the db3 (see "Added: geo queries on the device").
 
 ### Breaking: kinds, field types, error codes and value types become extensible, and geo fields
 
@@ -218,7 +404,7 @@ SQLite release and every other option are unchanged.
 
 Adopt geo fields in an app only once every client it ships runs this release:
 the Swift client on the mirror branch at or after this entry, and
-js-bao-wss-client 3.5.0 or later. An earlier Swift client fails to decode an
+js-bao-wss-client 3.5.1 or later. An earlier Swift client fails to decode an
 index listing that holds a geo index and refuses a point as an object.
 
 ### Added: `client.collections.listDb3(collectionId:options:)`

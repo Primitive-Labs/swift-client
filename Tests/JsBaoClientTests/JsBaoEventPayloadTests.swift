@@ -90,6 +90,7 @@ final class JsBaoEventPayloadTests: XCTestCase {
         Db3EvictedEvent(id: "d1", reason: .explicit),
         Db3GoneEvent(id: "d1"),
         Db3ErrorEvent(id: "d1", code: "OPEN_FAILED", message: "boom"),
+        Db3WriteDeadlineEvent(id: "d1", deadline: Date(timeIntervalSince1970: 1_000), phase: .expired),
         Db3CreatedEvent(id: "d1"),
         Db3CreateFailedEvent(code: "DB3_ID_EXISTS", message: "taken", title: "Orders", type: nil, id: "d1"),
         accessRequestCreated,

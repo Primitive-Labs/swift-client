@@ -153,8 +153,8 @@ final class KnownTypesHermeticTests: XCTestCase {
         XCTAssertEqual(entry?.type, "undeclared")
         await first.destroy()
         clients.removeAll { $0 === first }
-        // The first launch's commit retry may still hold the store's file for a moment.
-        try await Task.sleep(nanoseconds: 300_000_000)
+        // The first launch's commit, still failing in the background, writes
+        // nothing once it is destroyed (#6688): the store's file is free now.
 
         // Another launch of the same build: nothing was let in.
         let (second, _) = try await client(directory, types: PrimitiveDb3Types(knownTypesOnly: true, types: []))

@@ -121,6 +121,12 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
         self._marks = marks
         for (seq, records) in marks.unacked { unacked[seq] = records }
         vectorJobs = RecordLogVectorJobs(store: store) { [weak self] notice in self?.vectorNoticed(notice) }
+        // A geo index the previous client skipped is built at the open, offline too (#6589).
+        do {
+            try store.promoteSkippedGeo()
+        } catch {
+            logger?.warn("[record-log] \(documentId): the geo indexes an earlier client skipped were not built at open: \(RecordLogIndexes.message(error))")
+        }
     }
 
     // MARK: - Vector indexes (#5230)
@@ -359,6 +365,8 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
     // MARK: - A typed db3 that lives only on this device (#6025)
 
     private var _localBuild: RecordLogLocalType?
+
+    private var _offlineWriteDeadline: Db3OfflineWriteDeadline = .enforce
     private var _localStanding: Db3StateError?
     /// The type entry a typed local-only copy's marks were last checked
     /// against; `nil` until the first read checks it.
@@ -385,6 +393,14 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
     var localBuild: RecordLogLocalType? {
         get { state.withLock { _localBuild } }
         set { state.withLock { _localBuild = newValue } }
+    }
+
+    /// How this copy treats its write deadline (#6679): `.enforce` (the
+    /// default) refuses a commit made at or past it while the copy is not
+    /// live, `.report` commits it. Read at each commit.
+    var offlineWriteDeadline: Db3OfflineWriteDeadline {
+        get { state.withLock { _offlineWriteDeadline } }
+        set { state.withLock { _offlineWriteDeadline = newValue } }
     }
 
     /// How a typed local-only copy stands with this build when it cannot
@@ -741,9 +757,12 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
         let documentId = self.documentId
         let delivery = Delivery()
         let reply: RecordLogCommitReply
+        // The write's time; a copy that is not live has it checked against its write deadline (#6679).
+        let ts = Int64(Date().timeIntervalSince1970 * 1000)
+        let windowAt = offlineWriteDeadline == .enforce && !isLive ? ts : nil
         do {
             reply = try withOperation {
-                try store.commitEntries(writer: writer, writes: writes, listener: { [weak self] error in
+                try store.commitEntries(writer: writer, writes: writes, ts: ts, windowAt: windowAt, listener: { [weak self] error in
                     if let saved = delivery.outcome(error) { self?.groupCommitted(saved, writer: writer, error: error) }
                 }, localBuild: localBuild)
             }
@@ -1048,18 +1067,19 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
     }
 
     /// Record what the room said about epochs, constraints, the db3's type,
-    /// its head (`heard`, a `record.opened`'s) and this client's permission.
+    /// its head (`heard`, a `record.opened`'s), its write window (`writeWindow`,
+    /// a claim with its request's send time, #6679) and this client's permission.
     @discardableResult
     func setState(
         notice: (current: Int, next: Int?, entries: Int?)? = nil,
         constraints: [RecordLogConstraint]? = nil, permission: String?? = nil, type: RecordLogTypeUpdate? = nil,
-        localOnly: Bool? = nil, heard: RecordLogHeard? = nil
+        localOnly: Bool? = nil, heard: RecordLogHeard? = nil, writeWindow: RecordLogWriteWindowOffer? = nil
     ) throws -> RecordLogMarks {
         let writer = self.writer
         let marks = try withOperation {
             try store.setState(
                 writer: writer, notice: notice, constraints: constraints, permission: permission, type: type, localOnly: localOnly,
-                heard: heard
+                heard: heard, writeWindow: writeWindow
             )
         }
         state.withLock { _marks = marks }

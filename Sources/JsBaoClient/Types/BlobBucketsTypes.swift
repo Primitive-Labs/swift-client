@@ -132,9 +132,8 @@ public struct UpdateBlobBucketParams: Encodable, Sendable {
 
 /// Metadata for a single blob inside a bucket. Mirrors JS `BlobInfo`
 /// (named `BucketBlobInfo` here to avoid colliding with the per-document
-/// `BlobInfo` in `BlobManager.swift`). JS `BucketBlobUploadResult` extends
-/// `BlobInfo` with an optional `bytesTransferred`, so `upload` also returns
-/// this type.
+/// `BlobInfo` in `BlobManager.swift`). `BucketBlobContext.get(blobId:)`
+/// answers it, and each item of `BucketBlobContext.list` is one.
 public struct BucketBlobInfo: Decodable, Sendable, Equatable {
     public let blobId: String
     public let bucketId: String
@@ -150,6 +149,13 @@ public struct BucketBlobInfo: Decodable, Sendable, Equatable {
     /// On an upload's answer: the bytes sent, 0 when the same bytes were
     /// already stored under the id. `nil` on metadata and list items.
     public let bytesTransferred: Int?
+    /// A signed read URL of the blob, on a `list` page asked for with
+    /// `signedUrls: true`; `nil` otherwise.
+    /// - Stability: beta
+    public let signedUrl: String?
+    /// When `signedUrl` stops working, in unix seconds.
+    /// - Stability: beta
+    public let signedUrlExpiresAt: Int?
 }
 
 /// A page of blobs in a bucket with an optional R2 pagination cursor.
@@ -237,25 +243,15 @@ public struct BlobListOptions: Sendable {
     }
 }
 
-// MARK: Signed URL result
-
-/// Result of `getSignedUrl`. Mirrors JS `BlobSignedUrlResult`.
-public struct BlobSignedUrlResult: Decodable, Sendable, Equatable {
-    public let url: String
-    public let token: String
-    public let expiresAt: Int
-    public let expiresInSeconds: Int
-}
-
 // MARK: Small result wrappers
 
-/// `{ deleted }` — returned by `deleteBucket` and blob `delete`. Mirrors
-/// JS's `Promise<{ deleted: boolean }>`.
+/// `{ deleted }` — returned by `deleteBucket`. Mirrors JS's
+/// `Promise<{ deleted: boolean }>`.
 public struct BlobDeletedResult: Decodable, Sendable, Equatable {
     public let deleted: Bool
 }
 
-/// Result of a batch blob delete via `delete(bucketIdOrKey:blobIds:)`.
+/// Result of a batch blob delete via `BucketBlobContext.deleteBatch(blobIds:)`.
 /// Mirrors JS's `BatchBlobDeleteResult` — `{ deleted, blobIds, bucketId }`,
 /// returned by `POST /blob-buckets/:bucketId/blobs/delete`.
 public struct BatchBlobDeleteResult: Decodable, Sendable, Equatable {

@@ -107,10 +107,10 @@ final class RecordLogClearHermeticTests: XCTestCase {
     // MARK: - The wire version
 
     func testTheClientDeclaresTheClearWireVersion5() async throws {
-        XCTAssertEqual(recordLogWireVersion, 5)
+        XCTAssertGreaterThanOrEqual(recordLogWireVersion, 5) // 6 since #6679's write window
         let h = try await harness()
         await h.session.start()
-        XCTAssertEqual(h.of("record.open").first?["wireVersion"], 5)
+        XCTAssertEqual(h.of("record.open").first?["wireVersion"], .number(Double(recordLogWireVersion)))
     }
 
     func testAClearItemParsesAsAResultCarryingTheClear() {

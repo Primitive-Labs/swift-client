@@ -93,7 +93,7 @@ public struct BlobUploadFileResult: Sendable, Equatable {
 public struct BlobSignedUrl: Decodable, Sendable, Equatable {
     /// The blob the URL opens.
     public let blobId: String
-    /// The URL, for `AsyncImage`, a `URLSession` request or a reader who holds no grant.
+    /// The URL, a link for a reader, service or player that holds no session.
     public let url: String
     /// The URL's token, its only credential.
     public let token: String
@@ -113,6 +113,73 @@ public struct BlobSignedUrlsResult: Decodable, Sendable, Equatable {
     public let expiresAt: Int
     /// How long each URL works, in seconds.
     public let expiresInSeconds: Int
+}
+
+/// What `client.blobBuckets.uploadSigned(url:data:contentType:)` answers:
+/// the blob the upload stored in the bucket the URL was minted for.
+/// Mirrors JS `BucketSignedUploadResult`.
+/// - Stability: beta
+public struct BucketSignedUploadResult: Decodable, Sendable, Equatable {
+    /// The stored blob's id, the one the mint answered.
+    public let blobId: String
+    /// The bucket the blob is in.
+    public let bucketId: String
+    /// The upload URL's token id, as its mint answered it.
+    public let tokenId: String
+    public let filename: String
+    public let contentType: String
+    public let numBytes: Int
+    public let createdAt: String
+}
+
+/// What `client.db3.uploadSigned(url:data:contentType:)` answers: the blob
+/// the upload stored. Mirrors JS `Db3SignedUploadResult`.
+/// - Stability: beta
+public struct Db3SignedUploadResult: Decodable, Sendable, Equatable {
+    /// The stored blob's id, the one the mint answered.
+    public let blobId: String
+    /// The upload URL's token id, as its mint answered it.
+    public let tokenId: String
+    public let filename: String
+    public let contentType: String
+    public let numBytes: Int
+    public let createdAt: String
+}
+
+// MARK: - Metadata batches (bucket and db3 blob contexts)
+
+/// What `getMetadataBatch(blobIds:)` answers: the metadata of each id that
+/// has a blob, in the order asked (a repeated id once per occurrence), and
+/// the other ids in `missing`, in the order asked. Mirrors JS
+/// `BlobMetadataBatchResult<T>`.
+/// - Stability: beta
+public struct BlobMetadataBatchResult<Item: Decodable & Sendable>: Decodable, Sendable {
+    /// One item per id that has a blob, as `get(blobId:)` answers it, in the order asked.
+    public let items: [Item]
+    /// The ids with no blob, in the order asked.
+    public let missing: [String]
+}
+
+extension BlobMetadataBatchResult: Equatable where Item: Equatable {}
+
+/// The body of a metadata batch: `{ blobIds }` and nothing else.
+struct BlobMetadataBatchBody: Encodable, Sendable {
+    let blobIds: [String]
+}
+
+/// The query of a bucket's or a db3's `list`: `limit` and `cursor` as every
+/// list sends them, then each signed-URL option exactly when the caller gave
+/// it, with the value given.
+func signedListQuery(
+    limit: Int?, cursor: String?, signedUrls: Bool, expiresInSeconds: Int?, disposition: BlobDisposition?
+) -> String {
+    var query = URLQuery()
+    if let limit { query.append("limit", limit) }
+    if let cursor, !cursor.isEmpty { query.append("cursor", cursor) }
+    query.append("signedUrls", signedUrls ? "true" : "false")
+    if let expiresInSeconds { query.append("expiresInSeconds", expiresInSeconds) }
+    if let disposition { query.append("disposition", disposition.rawValue) }
+    return query.queryString
 }
 
 /// The body of a signed-urls mint: `blobIds`, plus each option only when

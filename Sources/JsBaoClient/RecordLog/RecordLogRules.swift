@@ -79,6 +79,15 @@ protocol RecordLogTables: AnyObject {
     func knownHead() throws -> RecordLogKnownHead?
     /// Record the room's head as heard at `at` (epoch ms).
     func setKnownHead(_ head: Int, at: Int64) throws
+    /// The copy's write deadline (epoch ms, the device's clock), or `nil`
+    /// before a claim of the room's write window is taken.
+    func writeUntil() throws -> Int64?
+    /// Store the copy's write deadline (`nil`: none).
+    func setWriteUntil(_ until: Int64?) throws
+    /// The lowest `k` and the lowest `e` of the document's entries the room
+    /// has not answered (no acknowledgement yet, withdrawn ones included),
+    /// across every writer of the store; `nil` when it has none.
+    func lowestUnanswered() throws -> (k: Int, e: Int)?
 }
 
 extension RecordLogTables {
@@ -87,6 +96,15 @@ extension RecordLogTables {
 
     /// Tables that keep no head record none.
     func setKnownHead(_ head: Int, at: Int64) throws {}
+
+    /// Tables that keep no write deadline hold none: their writes are never refused for it.
+    func writeUntil() throws -> Int64? { nil }
+
+    /// Tables that keep no write deadline store none.
+    func setWriteUntil(_ until: Int64?) throws {}
+
+    /// Tables that keep no write deadline take no claim, so they answer no entry.
+    func lowestUnanswered() throws -> (k: Int, e: Int)? { nil }
 
     /// Answered from ``pending(_:)``, reading every entry of the writer.
     func pendingEntry(_ writer: String, _ seq: Int) throws -> RecordLogPendingEntry? {
@@ -392,6 +410,42 @@ final class RecordLogRules {
         } else {
             try tables.setKnownHead(bound, at: at)
         }
+    }
+
+    /// Offer a claim of the room's write window, with the device time the
+    /// request it answers was sent. It is taken when the copy is at or above
+    /// the positions it covers: the cursor at or above `lsn`, the open epoch
+    /// at or above `epoch`, and no entry the room has not answered, of any
+    /// writer, below either (one such entry's refusal would reach its whole
+    /// writer). A taken claim replaces the stored deadline, earlier or later,
+    /// with `sentAt + (until - now)`. A claim that promises nothing (`until`
+    /// not after `now`) or names a negative position is ignored. Answers
+    /// whether it was taken. js-bao's `RecordLogClient.noteWriteWindow`.
+    @discardableResult
+    func noteWriteWindow(_ offer: RecordLogWriteWindowOffer) throws -> Bool {
+        let claim = offer.claim
+        guard claim.lsn >= 0, claim.epoch >= 0, claim.until > claim.now else { return false }
+        if try tables.cursor() < claim.lsn || tables.epochs().open < claim.epoch { return false }
+        if let lowest = try tables.lowestUnanswered(), lowest.k < claim.lsn || lowest.e < claim.epoch { return false }
+        try tables.setWriteUntil(offer.deadline)
+        return true
+    }
+
+    /// Refuse a write made at `at` (epoch ms, the device's clock) at or past
+    /// the copy's write deadline, before anything of it lands. With no
+    /// deadline stored the write passes. js-bao's `RecordLogClient.windowCheck`.
+    ///
+    /// - Throws: `JsBaoError(.documentOfflineWindowExpired)` with
+    ///   `details.scope` `"local"` and `details.deadline` past the deadline.
+    func windowCheck(documentId: String, at: Int64) throws {
+        guard let deadline = try tables.writeUntil(), at >= deadline else { return }
+        let iso = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: Double(deadline) / 1000))
+        throw JsBaoError(
+            code: .documentOfflineWindowExpired,
+            message: "This device's copy of \(documentId) has been offline past its write deadline (\(iso)), "
+                + "after which the server may refuse its writes; reconnect so the copy catches up before writing again.",
+            details: ["documentId": .string(documentId), "scope": "local", "deadline": .number(Double(deadline))]
+        )
     }
 
     /// The room says which epoch is current; the one after it is open too.
@@ -726,6 +780,8 @@ final class RecordLogRules {
     func beginFencedCatchUp(full: Bool, attempt: String? = nil) throws -> Int? {
         guard full else { return nil }
         try tables.beginReplace()
+        // The copy's rows are being replaced: its deadline waits for the next claim.
+        try tables.setWriteUntil(nil)
         guard let receiving = tables as? RecordLogReceiptTables else { return nil }
         let generation = try receiving.replacing()
         var state = try receiving.receipts() ?? RecordLogReceiptState()
@@ -1198,6 +1254,7 @@ class RecordLogMemoryTables: RecordLogReceiptTables, RecordLogClearTables {
     private var writers: [String: Writer] = [:]
     private var counts: [Int: Int] = [:]
     private var headValue: RecordLogKnownHead?
+    private var writeUntilValue: Int64?
     private var clearedValue = 0
     private var clearedModels: [String: Int] = [:]
 
@@ -1236,6 +1293,17 @@ class RecordLogMemoryTables: RecordLogReceiptTables, RecordLogClearTables {
     func setCursor(_ cursor: Int) { cursorValue = cursor }
     func knownHead() -> RecordLogKnownHead? { headValue }
     func setKnownHead(_ head: Int, at: Int64) { headValue = RecordLogKnownHead(head: head, at: at) }
+    func writeUntil() -> Int64? { writeUntilValue }
+    func setWriteUntil(_ until: Int64?) { writeUntilValue = until }
+    func lowestUnanswered() -> (k: Int, e: Int)? {
+        var lowest: (k: Int, e: Int)?
+        for writer in writers.values {
+            for entry in writer.pending where entry.acked == nil {
+                lowest = lowest.map { (min($0.k, entry.k), min($0.e, entry.e)) } ?? (entry.k, entry.e)
+            }
+        }
+        return lowest
+    }
     func epochs() -> RecordLogEpochs { epochValue }
     func setEpochs(_ epochs: RecordLogEpochs) { epochValue = epochs }
     func constraints() -> [RecordLogConstraint] { constraintList }

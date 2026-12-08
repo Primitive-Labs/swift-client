@@ -81,15 +81,28 @@ public struct QueryTranslator {
     /// keeps the `$near`'s rows (`rowid IN` its nearest rows), binding the
     /// query vector. A `$near` with no `vectorIndex`, or inside `$and` or
     /// `$or`, throws as ``RecordLogViewReader/nearIndex(_:_:)`` refuses it.
+    ///
+    /// `geo` is the read's geo index access (#6589): a `$geoWithin` keeps the
+    /// rows its R*Tree's candidates hold inside the shape, each checked
+    /// exactly on the stored doubles; a top-level `$geoNear` keeps its `k`
+    /// nearest rows. Their candidate counts and `$geoNear`'s widening run
+    /// once the statement is built, through `geo`'s runner, so a read
+    /// translating its filter more than once runs each once. With no `geo`,
+    /// either operator is refused `.queryIndexNotOnDevice`; a filter without
+    /// one is translated as it was.
     static func translateView(
         _ filter: DocumentFilter, table: String = "record_log_view", memberIndexTable: ((String) -> String?)? = nil,
-        textIndex: ViewTextIndex? = nil, vectorIndex: RecordLogNearSearch.Read? = nil, model: String? = nil
+        textIndex: ViewTextIndex? = nil, vectorIndex: RecordLogNearSearch.Read? = nil, model: String? = nil,
+        geo: RecordLogGeoRead? = nil
     ) throws -> (String, [Any]) {
-        try translate(
+        let translation = geo.map { GeoTranslation(read: $0, model: model ?? "the model") }
+        let (clause, params) = try translate(
             filter, stringsetFields: [], stringFields: nil, fieldTypes: nil, tableName: nil, viewTable: table,
             memberIndexTable: memberIndexTable,
-            search: ViewSearch(index: textIndex, vector: vectorIndex, model: model ?? "the model", nested: false)
+            search: ViewSearch(index: textIndex, vector: vectorIndex, model: model ?? "the model", nested: false, geo: translation)
         )
+        guard let translation else { return (clause, params) }
+        return (clause, try translation.settle(params, table: table))
     }
 
     /// The text index a view read's `$search` reads: its FTS5 table,
@@ -110,6 +123,8 @@ public struct QueryTranslator {
         var vector: RecordLogNearSearch.Read? = nil
         var model: String
         var nested: Bool
+        /// The read's geo index access, with this statement's pending probes (#6589).
+        var geo: GeoTranslation? = nil
     }
 
     /// `translate`, reading fields from `viewTable`'s `_data` when it is set.
@@ -151,6 +166,13 @@ public struct QueryTranslator {
                 let rows = try RecordLogViewReader.nearRows(read, memberIndexTable: memberIndexTable, model: search.model)
                 conditions.append("record_log_view.rowid IN (SELECT rowid FROM (\(rows.sql)))")
                 params.append(contentsOf: rows.params.map { $0 as Any })
+            } else if key == "$geoNear", let viewTable, let search {
+                // A count, a filter and an aggregate keep the `$geoNear`'s k rows (#6589).
+                if search.nested { throw RecordLogGeoSearch.nestedNear() }
+                try RecordLogGeoSearch.judgeNearPlacement(filter, sorted: false)
+                let rows = try geoNearRows(value, table: viewTable, memberIndexTable: memberIndexTable, model: search.model, geo: search.geo)
+                conditions.append("\(viewTable).rowid IN (SELECT rowid FROM (\(rows.sql)))")
+                params.append(contentsOf: rows.params)
             } else if key == "$and", let arr = subFilters(value) {
                 let sub = try arr.map { try translate($0, stringsetFields: stringsetFields, stringFields: stringFields, fieldTypes: fieldTypes, tableName: tableName, viewTable: viewTable, memberIndexTable: memberIndexTable, search: branch) }
                 let joined = sub.map { "(\($0.0))" }.joined(separator: " AND ")
@@ -183,6 +205,15 @@ public struct QueryTranslator {
                     )
                 }
                 for (op, opVal) in ops {
+                    if op == "$geoWithin", let viewTable {
+                        // A geo condition reads the field's geo index (#6589).
+                        let within = try geoWithinCondition(
+                            field: key, value: opVal, table: viewTable, model: search?.model ?? "the model", geo: search?.geo
+                        )
+                        conditions.append(within.sql)
+                        params.append(contentsOf: within.params)
+                        continue
+                    }
                     // A substring op on a whitespace-only value contributes
                     // NO condition (js-bao `buildLikePattern` returns null) —
                     // `translateOperator` returns nil for that case, so we
@@ -1187,3 +1218,260 @@ public struct QueryTranslator {
         }
     }
 }
+
+// MARK: - Geo (#6589)
+
+/// A geo read's access to its db3's geo indexes (#6589): the R*Tree of each
+/// `(model, field)` as the read's judgement found it, the name of one placed
+/// on the server only, and a runner for the candidate counts and `$geoNear`'s
+/// widening that answers a statement it already ran with the same binds from
+/// memory. Created inside the read's transaction and dropped when it ends,
+/// so every statement it runs reads the snapshot the rows are read in, and
+/// nothing is remembered across reads.
+final class RecordLogGeoRead {
+    let documentId: String
+    /// The most entries one geo operator may read.
+    let budget: Int
+    private let sql: RecordLogSql
+    private let deviceIndexes: Db3DeviceIndexes
+    private var tables: [String: String?] = [:]
+    private var ran: [String: [Format2SqlRow]] = [:]
+    /// Each `$geoNear`'s chosen box, by its search.
+    var plans: [String: [GeoBox]] = [:]
+
+    init(documentId: String, budget: Int, sql: RecordLogSql, deviceIndexes: Db3DeviceIndexes) {
+        self.documentId = documentId
+        self.budget = budget
+        self.sql = sql
+        self.deviceIndexes = deviceIndexes
+    }
+
+    /// The R*Tree of `documentId`'s geo index on `model.field`, or `nil` when this device holds none to read.
+    func table(_ model: String, _ field: String) throws -> String? {
+        let key = "\(model)\u{0}\(field)"
+        if let held = tables[key] { return held }
+        let found = try RecordLogIndexes.geoIndex(sql, documentId: documentId, model: model, field: field, deviceIndexes: deviceIndexes)?.table
+        tables[key] = found
+        return found
+    }
+
+    /// The geo index on `model.field` placed on the server only, which a refusal names.
+    func serverIndex(_ model: String, _ field: String) throws -> String? {
+        try RecordLogIndexes.serverGeoIndex(sql, documentId: documentId, model: model, field: field)
+    }
+
+    /// `statement`'s rows with `params` bound, from memory when this read ran it already.
+    func run(_ statement: String, _ params: [Any]) throws -> [Format2SqlRow] {
+        let bindings = params.map(Format2SqlValue.init(bindable:))
+        let key = "\(statement)\u{0}\(bindings)"
+        if let rows = ran[key] { return rows }
+        let rows = try sql.rows(statement, bindings)
+        ran[key] = rows
+        return rows
+    }
+}
+
+extension QueryTranslator {
+
+    /// One geo operator's search, run once its statement is built.
+    final class GeoNearProbe {
+        let near: RecordLogGeoSearch.Near
+        let table: String
+        let model: String
+        let filterSQL: String
+        let filterParams: [Any]
+        /// The box chosen, as two reads (the second empty for a box of one), once planned.
+        var reads: [GeoBox]?
+
+        init(near: RecordLogGeoSearch.Near, table: String, model: String, filterSQL: String, filterParams: [Any]) {
+            self.near = near
+            self.table = table
+            self.model = model
+            self.filterSQL = filterSQL
+            self.filterParams = filterParams
+        }
+    }
+
+    /// A bind standing for one coordinate of a `$geoNear`'s chosen box until its widening has run.
+    final class GeoBoxBind {
+        let probe: GeoNearProbe
+        let position: Int
+        init(probe: GeoNearProbe, position: Int) {
+            self.probe = probe
+            self.position = position
+        }
+
+        var value: Double {
+            let read = probe.reads![position / 4]
+            return [read.minLat, read.maxLat, read.minLng, read.maxLng][position % 4]
+        }
+    }
+
+    /// One statement's geo state: the read's access and the probes its conditions need.
+    final class GeoTranslation {
+        enum Probe {
+            case within(field: String, table: String, reads: [GeoBox])
+            case near(GeoNearProbe)
+        }
+
+        let read: RecordLogGeoRead
+        let model: String
+        var pending: [Probe] = []
+
+        init(read: RecordLogGeoRead, model: String) {
+            self.read = read
+            self.model = model
+        }
+
+        /// The statement's binds with its geo probes run, or `params` itself
+        /// when it has none: each distinct `$geoWithin` shape's candidates
+        /// counted once against the budget, then each `$geoNear` widened and
+        /// its binds given the box it chose.
+        func settle(_ params: [Any], table: String) throws -> [Any] {
+            let probes = pending
+            pending = []
+            if probes.isEmpty { return params }
+            var counted = Set<String>()
+            for case .within(let field, let index, let reads) in probes where counted.insert("\(index)\u{0}\(reads)").inserted {
+                _ = try judgeCandidates(index, reads, field: field, operator: "$geoWithin")
+            }
+            for case .near(let probe) in probes where probe.reads == nil {
+                probe.reads = try plan(probe, table: table)
+            }
+            return params.map { ($0 as? GeoBoxBind)?.value ?? $0 }
+        }
+
+        /// The distinct entries `reads` hold in `index`, at most the budget plus one, or the refusal past the budget.
+        func judgeCandidates(_ index: String, _ reads: [GeoBox], field: String, operator op: String) throws -> Int {
+            let budget = read.budget
+            let rows = try read.run(RecordLogGeoSearch.candidateCountSQL(index, reads: reads.count, budget: budget), reads.flatMap(RecordLogGeoSearch.readParams))
+            let count = rows.first?["n"].intValue ?? 0
+            if count > budget { throw RecordLogGeoSearch.budgetExceeded(model: model, field: field, operator: op, budget: budget) }
+            return count
+        }
+
+        /// The box a `$geoNear` reads, as two R*Tree reads: the enclosing box
+        /// of the first circle of 1,000 m × 4^i holding `k` matching records
+        /// within its radius; else, after the last, the circle of
+        /// `maxDistanceMeters` or every entry. A step whose box holds fewer
+        /// than `k` entries runs no match statement. js-bao's `planGeoNear`.
+        private func plan(_ probe: GeoNearProbe, table t: String) throws -> [GeoBox] {
+            let near = probe.near
+            let key = "\(probe.table)\u{0}\(near.field)\u{0}\(near.point)\u{0}\(near.k)\u{0}\(String(describing: near.maxDistanceMeters))"
+                + "\u{0}\(probe.filterSQL)\u{0}\(probe.filterParams.map(Format2SqlValue.init(bindable:)))"
+            if let planned = read.plans[key] { return planned }
+            let point = RecordLogIndexes.geoPointSQL(t, near.field)
+            let filter = probe.filterSQL.isEmpty ? "" : " AND \(probe.filterSQL)"
+            func pick() throws -> [GeoBox] {
+                for radius in RecordLogGeoSearch.nearRadii(near.maxDistanceMeters) {
+                    let reads = RecordLogGeoSearch.circleReads(center: near.point, radiusMeters: radius)
+                    if try judgeCandidates(probe.table, reads, field: near.field, operator: "$geoNear") < near.k { continue }
+                    let readSQL = reads.map { _ in RecordLogGeoSearch.readSQL(probe.table) }.joined(separator: " UNION ")
+                    let matched = try read.run(
+                        "SELECT COUNT(*) AS n FROM (SELECT 1 FROM \(t) WHERE \(t).rowid IN (\(readSQL)) AND +\(t)._type = ? AND +\(t).doc_id = ?\(filter)"
+                            + " AND \(RecordLogGeoSearch.distanceSQL(lat: point.lat, lng: point.lng)) <= ? LIMIT \(near.k))",
+                        reads.flatMap(RecordLogGeoSearch.readParams) + [probe.model, read.documentId] + probe.filterParams
+                            + RecordLogGeoSearch.distanceParams(near.point) + [radius]
+                    ).first?["n"].intValue ?? 0
+                    if matched >= near.k { return reads }
+                }
+                let whole = RecordLogGeoSearch.nearWholeReads(near)
+                _ = try judgeCandidates(probe.table, whole, field: near.field, operator: "$geoNear")
+                return whole
+            }
+            let reads = try pick()
+            let two = reads.count == 2 ? reads : [reads[0], RecordLogGeoSearch.emptyRead]
+            read.plans[key] = two
+            return two
+        }
+    }
+
+    /// The R*Tree `field` of `model` is read from, or the refusal of `op` on it.
+    private static func geoIndexTable(_ field: String, operator op: String, model: String, geo: GeoTranslation?) throws -> String {
+        if !viewSystemFields.contains(field), let geo, let table = try geo.read.table(model, field) { return table }
+        throw RecordLogGeoSearch.notOnDevice(operator: op, model: model, field: field, index: try geo?.read.serverIndex(model, field))
+    }
+
+    /// `$geoWithin` on `field`: the rowids the field's R*Tree holds inside the
+    /// shape's reads (32-bit bounds rounded outward, so a candidate set never
+    /// misses a point inside), each checked exactly on the stored doubles. The
+    /// index is judged before the arguments. On a field every row reads as
+    /// unset it matches nothing and reads no index.
+    private static func geoWithinCondition(
+        field: String, value: JSONValue, table: String, model: String, geo: GeoTranslation?
+    ) throws -> (sql: String, params: [Any]) {
+        try requireViewIdentifier(field)
+        if viewReadsUnset(field) {
+            _ = try RecordLogGeoSearch.parseWithin(value, model: model, field: field)
+            return ("0", [])
+        }
+        let index = try geoIndexTable(field, operator: "$geoWithin", model: model, geo: geo)
+        let shape = try RecordLogGeoSearch.parseWithin(value, model: model, field: field)
+        let reads = RecordLogGeoSearch.shapeReads(shape)
+        geo?.pending.append(.within(field: field, table: index, reads: reads))
+        let point = RecordLogIndexes.geoPointSQL(table, field)
+        let candidates = reads.map { _ in RecordLogGeoSearch.readSQL(index) }.joined(separator: " UNION ALL ")
+        var params: [Any] = reads.flatMap(RecordLogGeoSearch.readParams)
+        let exact: String
+        switch shape {
+        case .box(let box):
+            let lng = box.minLng <= box.maxLng ? "\(point.lng) >= ? AND \(point.lng) <= ?" : "(\(point.lng) >= ? OR \(point.lng) <= ?)"
+            exact = "\(point.lat) >= ? AND \(point.lat) <= ? AND \(lng)"
+            params += [box.minLat, box.maxLat, box.minLng, box.maxLng]
+        case .circle(let center, let radius):
+            exact = "\(RecordLogGeoSearch.distanceSQL(lat: point.lat, lng: point.lng)) <= ?"
+            params += RecordLogGeoSearch.distanceParams(center) + [radius]
+        }
+        return ("(\(table).rowid IN (\(candidates)) AND \(exact))", params)
+    }
+
+    /// A `$geoNear`'s k nearest rows as a statement (`rowid`, `_distance`, by
+    /// distance then `_id`) and its binds, the box bound as two R*Tree reads
+    /// whichever box the widening picks; the index judged first, then the
+    /// arguments. On a field every row reads as unset it answers no row and
+    /// reads no index. With `geo` the binds are pending until the statement
+    /// is settled; ``geoNearRows(_:model:geo:memberIndexTable:)`` settles them.
+    private static func geoNearRows(
+        _ value: JSONValue, table t: String, memberIndexTable: ((String) -> String?)?, model: String, geo: GeoTranslation?
+    ) throws -> (sql: String, params: [Any]) {
+        let field = try RecordLogGeoSearch.nearField(value, model: model)
+        let cleared = viewReadsUnset(field)
+        let index = cleared ? nil : try geoIndexTable(field, operator: "$geoNear", model: model, geo: geo)
+        let near = try RecordLogGeoSearch.parseNear(value, model: model)
+        guard let index, let geo else {
+            return ("SELECT \(t).rowid AS rowid, 0.0 AS \(RecordLogGeoSearch.distanceKey) FROM \(t) WHERE 0", [])
+        }
+        let inner = near.filter.isEmpty
+            ? ("", [Any]())
+            : try translate(
+                near.filter, stringsetFields: [], stringFields: nil, fieldTypes: nil, tableName: nil, viewTable: t, memberIndexTable: memberIndexTable,
+                search: ViewSearch(index: nil, vector: nil, model: model, nested: false, geo: geo)
+            )
+        let filterSQL = inner.0.isEmpty ? "" : "(\(inner.0))"
+        let probe = GeoNearProbe(near: near, table: index, model: model, filterSQL: filterSQL, filterParams: inner.1)
+        geo.pending.append(.near(probe))
+        let point = RecordLogIndexes.geoPointSQL(t, field)
+        let reads = "\(RecordLogGeoSearch.readSQL(index)) UNION ALL \(RecordLogGeoSearch.readSQL(index))"
+        let conditions = ["\(t).rowid IN (\(reads))", "+\(t)._type = ?", "+\(t).doc_id = ?"] + (filterSQL.isEmpty ? [] : [filterSQL])
+        let distance = RecordLogGeoSearch.distanceKey
+        let within = near.maxDistanceMeters != nil ? " WHERE \(distance) <= ?" : ""
+        let sql = "SELECT rowid, \(distance) FROM (SELECT \(t).rowid AS rowid, \(RecordLogGeoSearch.distanceSQL(lat: point.lat, lng: point.lng)) AS \(distance), "
+            + "\(t)._id AS _geo_id FROM \(t) WHERE \(conditions.joined(separator: " AND ")))\(within) ORDER BY \(distance), _geo_id LIMIT \(near.k)"
+        var params: [Any] = RecordLogGeoSearch.distanceParams(near.point)
+        params += (0..<8).map { GeoBoxBind(probe: probe, position: $0) as Any }
+        params += [model, geo.read.documentId] + inner.1
+        if let max = near.maxDistanceMeters { params.append(max) }
+        return (sql, params)
+    }
+
+    /// A top-level `$geoNear`'s k nearest rows of `model` over `record_log_view`
+    /// as a page joins them, its probes run and its binds settled.
+    static func geoNearRows(
+        _ value: JSONValue, model: String, geo: RecordLogGeoRead, memberIndexTable: ((String) -> String?)? = nil
+    ) throws -> (sql: String, params: [Format2SqlValue]) {
+        let translation = GeoTranslation(read: geo, model: model)
+        let rows = try geoNearRows(value, table: "record_log_view", memberIndexTable: memberIndexTable, model: model, geo: translation)
+        return (rows.sql, try translation.settle(rows.params, table: "record_log_view").map(Format2SqlValue.init(bindable:)))
+    }
+}
+

@@ -393,8 +393,8 @@ public enum PrimitiveFieldNames {
     }
 
     /// A query filter's field names as stored names: every key that does
-    /// not start with `$`, inside `$and`, `$or` and `$not` too, `$near`'s
-    /// `field` and `filter`, and `$search`'s `fields`. Values are kept.
+    /// not start with `$`, inside `$and`, `$or` and `$not` too, `$near`'s and
+    /// `$geoNear`'s `field` and `filter`, and `$search`'s `fields`. Values are kept.
     /// Two keys that name one field (its current and its stored name) are
     /// both kept, joined under `$and`, as js-bao's `mapFilterFields` joins them.
     public static func storedFilter(_ filter: [String: JSONValue], in fieldNames: [String: String]) -> [String: JSONValue] {
@@ -425,7 +425,7 @@ public enum PrimitiveFieldNames {
                 })
             case ("$not", .object(let inner)):
                 out[key] = .object(storedFilter(inner, in: fieldNames))
-            case ("$near", .object(var near)):
+            case ("$near", .object(var near)), ("$geoNear", .object(var near)):
                 if case .string(let field)? = near["field"] { near["field"] = .string(stored(field, in: fieldNames)) }
                 if case .object(let inner)? = near["filter"] { near["filter"] = .object(storedFilter(inner, in: fieldNames)) }
                 out[key] = .object(near)
