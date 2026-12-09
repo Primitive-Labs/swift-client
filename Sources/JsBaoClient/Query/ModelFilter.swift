@@ -209,15 +209,21 @@ public struct ModelSetSize: Sendable, Equatable {
     public static func lte(_ count: Int) -> ModelSetSize { ModelSetSize(op: "$lte", count: count) }
 }
 
-/// A `stringset` field: member operators (`contains`, `all`, `size`), the
-/// substring operators on its members, `exists` and the null match. A set is
-/// matched by its members, so it has no `eq`, `ne`, `in` or `notIn`.
+/// A `stringset` field: member operators (`contains`, `notContains`, `all`,
+/// `size`), the substring operators on its members, `exists` and the null
+/// match. A set is matched by its members, so it has no `eq`, `ne`, `in` or
+/// `notIn`.
 public struct ModelStringSetField<Model>: SubstringModelField, SortableModelField {
     public let name: String
     public init(_ name: String) { self.name = name }
 
     /// The set holds `member` exactly: `["$contains": member]`.
     public func contains(_ member: String) -> ModelFilter<Model> { .on(name, "$contains", .string(member)) }
+    /// The set does not hold `member`: `["$notContains": member]`. An absent
+    /// or null set holds no member, so it matches. The server's queries and
+    /// write conditions answer it; this client's own device queries do not
+    /// yet, and throw `Unsupported operator` for it.
+    public func notContains(_ member: String) -> ModelFilter<Model> { .on(name, "$notContains", .string(member)) }
     /// The set holds every one of `members`: `["$all": [...]]`. An empty
     /// list matches nothing.
     public func all(_ members: [String]) -> ModelFilter<Model> {
@@ -258,12 +264,54 @@ public struct ModelVectorField<Model>: ModelFieldToken {
     public func exists(_ present: Bool = true) -> ModelFilter<Model> { .on(name, "$exists", .bool(present)) }
 }
 
-/// A `geo` field: only whether it is present, as the db3 query capability
-/// manifest lists it. A point is never compared or sorted.
+/// A `geo` field: whether it is present, and whether its point lies inside a
+/// box or a circle (`$geoWithin`), as the db3 query capability manifest lists
+/// it. A point is never compared or sorted; the records nearest a point are
+/// ``ModelFilter/geoNear(_:point:k:maxDistanceMeters:filter:)``.
+///
+/// ```swift
+/// let f = Place.fields
+/// let iberia = f.location.geoWithin(box: GeoBox(minLat: 36, maxLat: 44, minLng: -10, maxLng: 4))
+/// let close = f.location.geoWithin(center: GeoPoint(lat: 38.7223, lng: -9.1393), radiusMeters: 5_000)
+/// ```
+///
+/// Both read the field's geo index where the query runs; a field with none
+/// there is refused `.queryIndexNotOnDevice` (or `.queryIndexNotOnServer`).
 public struct ModelGeoField<Model>: ModelFieldToken {
     public let name: String
     public init(_ name: String) { self.name = name }
 
     /// The field is present (`true`) or absent (`false`): `["$exists": ...]`.
     public func exists(_ present: Bool = true) -> ModelFilter<Model> { .on(name, "$exists", .bool(present)) }
+
+    /// The point lies inside `box`, edges included; a box whose `minLng` is
+    /// above its `maxLng` crosses 180°: `["$geoWithin": ["box": ...]]`.
+    public func geoWithin(box: GeoBox) -> ModelFilter<Model> { .on(name, "$geoWithin", .object(["box": box.json])) }
+
+    /// The point lies at most `radiusMeters` from `center` (haversine, on the
+    /// mean Earth radius): `["$geoWithin": ["center": ..., "radiusMeters": ...]]`.
+    public func geoWithin(center: GeoPoint, radiusMeters: Double) -> ModelFilter<Model> {
+        .on(name, "$geoWithin", .object(["center": center.json, "radiusMeters": .number(radiusMeters)]))
+    }
+}
+
+public extension ModelFilter {
+    /// The `k` records nearest `point` by `field`, each with `_distance` in
+    /// meters, ordered by distance then id: `["$geoNear": ...]`. It is a
+    /// query's whole filter (the other conditions go in `filter`) and takes no
+    /// sort; `k` defaults to 10, at most 10,000; `maxDistanceMeters` drops the
+    /// records farther away.
+    ///
+    /// ```swift
+    /// let nearest = ModelFilter<Place>.geoNear(Place.fields.location, point: GeoPoint(lat: 38.7223, lng: -9.1393), k: 5)
+    /// ```
+    static func geoNear(
+        _ field: ModelGeoField<Model>, point: GeoPoint, k: Int? = nil, maxDistanceMeters: Double? = nil, filter: ModelFilter? = nil
+    ) -> ModelFilter {
+        var near: [String: JSONValue] = ["field": .string(field.name), "point": point.json]
+        if let k { near["k"] = .number(Double(k)) }
+        if let maxDistanceMeters { near["maxDistanceMeters"] = .number(maxDistanceMeters) }
+        if let filter { near["filter"] = .object(filter.documentFilter) }
+        return ModelFilter(unchecked: ["$geoNear": .object(near)])
+    }
 }

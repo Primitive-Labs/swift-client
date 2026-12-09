@@ -103,6 +103,31 @@ public final class AuthController: @unchecked Sendable {
     /// `isInteractiveLogin`). Guarded by `lock`.
     private var blockNonInteractiveAuth = false
 
+    /// The token held now came from an explicit sign-in (`isSignIn`) or the
+    /// constructor (`bootstrapToken`), and no sign-out or clear has happened
+    /// since. The launch restore reads it when it finds a signed-out record:
+    /// only such a token outranks the record. Guarded by `lock`.
+    private var heldTokenIsExplicitSignIn = false
+
+    /// Bumped by every explicit sign-in and constructor token. The launch's
+    /// signed-out cleanup captures it when it decides to stay signed out and
+    /// skips deleting the refresh cookie if a sign-in has happened since:
+    /// that cookie would be the new session's. Guarded by `lock`.
+    private var explicitSignInGeneration: UInt64 = 0
+
+    /// The cookie storage the HTTP session sends the refresh cookie from.
+    /// `nil` means `HTTPCookieStorage.shared`, which is what the client's
+    /// sessions use. Guarded by `lock`.
+    private var refreshCookieStorage: HTTPCookieStorage?
+
+    /// Armed by `JsBaoClient` when it will run the launch restore, released
+    /// by that restore once it has checked for a signed-out record. While
+    /// armed, `refreshAccessToken` waits: a request answered 401 before the
+    /// check must not sign the client in from a cookie the user signed out
+    /// of. A controller used on its own never arms it. Both guarded by `lock`.
+    private var launchCheckPending = false
+    private var launchCheckWaiters: [CheckedContinuation<Void, Never>] = []
+
     // Refresh-retry backoff (#2022) — the port of the JS client's
     // `handleRefreshDeferred` / `scheduleRefreshRetry`
     // (src/client/internal/authController.ts). A network-failed refresh
@@ -154,7 +179,9 @@ public final class AuthController: @unchecked Sendable {
     // outstanding writes before the storage layer closes the SQLite
     // connection — without this, a fresh client opening the same DB file
     // races against the prior session's write and hits SQLITE_BUSY
-    // ("database is locked").
+    // ("database is locked"). The signed-out record's writes and removals
+    // ride the same chain, so they reach the store in the order the
+    // sign-outs and sign-ins that queued them happened.
     private var pendingPersistTask: Task<Void, Never>?
 
     // Offline access grant
@@ -366,6 +393,8 @@ public final class AuthController: @unchecked Sendable {
             jwtPayload = payload
             currentUserId = Self.extractUserId(from: payload)
             if currentUserId != previousUser { identityEpoch &+= 1 }
+            heldTokenIsExplicitSignIn = true
+            explicitSignInGeneration &+= 1
             return true
         }
         guard installed else {
@@ -396,9 +425,14 @@ public final class AuthController: @unchecked Sendable {
     /// one critical section the two orders are both safe — queue first and
     /// `awaitPendingPersistence()` drains it before the delete; lose the race
     /// and there is no token left to write.
+    ///
+    /// The constructor token is a sign-in, so the same critical section also
+    /// queues the removal of any signed-out record: the constructor's own
+    /// application ran before storage bound, where there was nothing to remove.
     public func persistCurrentToken() {
         lock.withLock {
             guard !blockNonInteractiveAuth, let token = currentToken else { return }
+            scheduleSignedOutRecordLocked(.remove)
             schedulePersistLocked(token)
         }
     }
@@ -554,6 +588,16 @@ public final class AuthController: @unchecked Sendable {
             }
             if token != nil, isSignIn {
                 blockNonInteractiveAuth = false
+                // In the same critical section as lifting the block, so the
+                // removal is queued before any sign-out that follows queues
+                // its write.
+                scheduleSignedOutRecordLocked(.remove)
+            }
+            if token == nil {
+                heldTokenIsExplicitSignIn = false
+            } else if isSignIn {
+                heldTokenIsExplicitSignIn = true
+                explicitSignInGeneration &+= 1
             }
             let previousUser = Self.extractUserId(from: jwtPayload)
             currentToken = token
@@ -688,6 +732,82 @@ public final class AuthController: @unchecked Sendable {
         }
     }
 
+    /// A write or removal of the signed-out record.
+    enum SignedOutRecordOperation: Sendable { case write, remove }
+
+    /// Queue a write or removal of the signed-out record on the persistence
+    /// chain, whatever `persistJwtInStorage` says: the record is what keeps a
+    /// relaunch signed out, and it holds no credential. A failure is logged;
+    /// it never stops the sign-out or sign-in that queued it.
+    ///
+    /// - Precondition: `lock` is held, inside the critical section of the
+    ///   state change that causes the operation.
+    private func scheduleSignedOutRecordLocked(_ operation: SignedOutRecordOperation) {
+        let previousWrite = pendingPersistTask
+        let store = offlineStore
+        let appId = appId
+        let namespace = persistConfig.storageKeyPrefix ?? "default"
+        pendingPersistTask = Task { [logger] in
+            await previousWrite?.value
+            do {
+                switch operation {
+                case .write:
+                    let record = SignedOutRecord(
+                        version: 1,
+                        signedOutAt: ISO8601DateFormatter().string(from: Date())
+                    )
+                    try await store.persistSignedOutRecord(appId: appId, namespace: namespace, record: record)
+                case .remove:
+                    try await store.clearSignedOutRecord(appId: appId, namespace: namespace)
+                }
+            } catch {
+                logger.warn("Failed to update the signed-out record:", error.localizedDescription)
+            }
+        }
+    }
+
+    /// The storage providers have just been bound. A sign-out or sign-in made
+    /// before then could not reach the store; the offline store kept the
+    /// latest such record operation, and this queues it on the persistence
+    /// chain, behind everything queued before and ahead of everything queued
+    /// after, so it lands in order. Called by `JsBaoClient` right after it
+    /// binds the providers, before the launch restore or the constructor
+    /// token's persist.
+    func storageDidBind() {
+        lock.withLock {
+            let previousWrite = pendingPersistTask
+            let store = offlineStore
+            let appId = appId
+            let namespace = persistConfig.storageKeyPrefix ?? "default"
+            pendingPersistTask = Task { [logger] in
+                await previousWrite?.value
+                do {
+                    try await store.applyDeferredSignedOutRecord(appId: appId, namespace: namespace)
+                } catch {
+                    logger.warn("Failed to store the signed-out record made before storage bound:", error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    /// Queue the deletion of the persisted JWT on the persistence chain, so a
+    /// sign-in that follows queues its own write after it and the deletion
+    /// cannot remove that sign-in's session.
+    ///
+    /// - Precondition: `lock` is held, inside the critical section of the
+    ///   state change that causes the deletion.
+    private func scheduleClearPersistedJwtLocked() {
+        let previousWrite = pendingPersistTask
+        pendingPersistTask = Task { [weak self, logger] in
+            await previousWrite?.value
+            do {
+                try await self?.clearPersistedJwt()
+            } catch {
+                logger.warn("Failed to clear the persisted JWT:", error.localizedDescription)
+            }
+        }
+    }
+
     /// Wait for every queued JWT persistence write to drain. Called from
     /// `JsBaoClient.destroy()` so the storage layer doesn't close the
     /// SQLite connection out from under a queued write, and by the sign-out
@@ -712,6 +832,7 @@ public final class AuthController: @unchecked Sendable {
     private var pendingRefresh: Task<RefreshOutcome, Never>?
 
     public func refreshAccessToken(cause: String? = nil) async -> RefreshOutcome {
+        await waitForLaunchCheck()
         // Coalesce: if another caller is already running a refresh,
         // await its outcome instead of starting a new round trip. The
         // check-and-register must be atomic so a burst of concurrent
@@ -1082,6 +1203,9 @@ public final class AuthController: @unchecked Sendable {
     /// the cancellation and schedule a replacement retry. Idempotent.
     public func destroy() {
         lock.withLock { destroyed = true }
+        // A client torn down before its launch restore ran must not leave a
+        // request waiting forever.
+        releaseLaunchCheck()
         resetRefreshBackoff("destroy")
     }
 
@@ -1815,7 +1939,20 @@ public final class AuthController: @unchecked Sendable {
         // this logout (see `blockNonInteractiveAuth`). Set before clearing
         // the token so a refresh resolving mid-logout is caught — and before
         // the server logout below, whose own 401 path can drive a refresh.
-        lock.withLock { blockNonInteractiveAuth = true }
+        //
+        // The signed-out record is queued in the same critical section and
+        // awaited before anything else: it is what keeps the next launch
+        // signed out if the process dies at any later step, or if the
+        // refresh cookie survives on the device. Queued behind any sign-in's
+        // removal of it, so that removal cannot land afterwards. Before
+        // storage binds, the offline store keeps the write and stores it at
+        // bind time (`storageDidBind`), ahead of the launch restore's check.
+        lock.withLock {
+            blockNonInteractiveAuth = true
+            heldTokenIsExplicitSignIn = false
+            scheduleSignedOutRecordLocked(.write)
+        }
+        await awaitPendingPersistence()
 
         // The signed-out user's analytics go out (or into their own row) while
         // their token and socket are still up (#6597).
@@ -1826,6 +1963,10 @@ public final class AuthController: @unchecked Sendable {
         // before the token is dropped so the request still carries the bearer
         // the server needs to identify the session.
         await postServerLogout()
+
+        // Whatever the server answered, or if it was never reached, the
+        // device's refresh cookie goes too.
+        removeRefreshCookies()
 
         let previous = getToken()
         applyToken(nil, previous: previous, cause: "logout", byLogout: true)
@@ -2041,11 +2182,20 @@ public final class AuthController: @unchecked Sendable {
     /// `runAuthBootstrap` refreshes whenever `this.token` is empty, and this is
     /// the port of that.
     ///
+    /// Before any of that, a signed-out record (written by `logout()`) wins:
+    /// the launch starts signed out, sends no refresh, deletes the persisted
+    /// token and the refresh cookie, and keeps non-interactive sign-in blocked
+    /// for the life of the process. Only a token from an explicit sign-in or
+    /// the constructor, applied before this check, outranks the record, and
+    /// then the record is removed.
+    ///
     /// Marks auth ready once the attempt completes, regardless of outcome.
     public func tryRestoreSession() async {
         defer { markAuthReady() }
 
         let namespace = persistConfig.storageKeyPrefix ?? "default"
+
+        if await honorSignedOutRecord(namespace: namespace) { return }
 
         if persistConfig.persistJwtInStorage,
            let record = try? await offlineStore.loadPersistedJwt(appId: appId, namespace: namespace) {
@@ -2081,6 +2231,98 @@ public final class AuthController: @unchecked Sendable {
             // online-again trigger) can try again.
             break
         }
+    }
+
+    /// Make refreshes wait for the launch restore's signed-out check. Called
+    /// by `JsBaoClient` at construction when no constructor token is given,
+    /// before anything can ask for a refresh.
+    func armLaunchCheck() {
+        lock.withLock { launchCheckPending = true }
+    }
+
+    /// Let every refresh waiting on the launch check go. Idempotent.
+    private func releaseLaunchCheck() {
+        let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            launchCheckPending = false
+            defer { launchCheckWaiters.removeAll() }
+            return launchCheckWaiters
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func waitForLaunchCheck() async {
+        guard lock.withLock({ launchCheckPending }) else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let pending = lock.withLock { () -> Bool in
+                guard launchCheckPending else { return false }
+                launchCheckWaiters.append(continuation)
+                return true
+            }
+            if !pending { continuation.resume() }
+        }
+    }
+
+    /// The launch's check for a signed-out record. Returns `true` when the
+    /// launch must stay signed out. Releases the refreshes waiting on the
+    /// check on every path, after the signed-out state is in place.
+    ///
+    /// Drains the persistence chain first, so a sign-out or sign-in queued
+    /// before the check has reached the store.
+    ///
+    /// A read that fails fails closed: a failed read does not show that no
+    /// sign-out was recorded, so the launch starts signed out with
+    /// non-interactive sign-in blocked, and only an explicit sign-in gets
+    /// back in. Because no sign-out is confirmed, the persisted token and the
+    /// refresh cookie are left in place: a later launch that can read the
+    /// store restores as usual.
+    ///
+    /// The cleanup after a confirmed record cannot undo a sign-in that lands
+    /// while it runs: the persisted token's deletion is queued on the
+    /// persistence chain in the same critical section as the decision, so a
+    /// later sign-in's write lands after it, and the refresh cookie is
+    /// deleted only if no explicit sign-in has happened since the decision.
+    private func honorSignedOutRecord(namespace: String) async -> Bool {
+        defer { releaseLaunchCheck() }
+        await awaitPendingPersistence()
+
+        enum RecordState { case absent, present, unreadable }
+        let state: RecordState
+        do {
+            let record = try await offlineStore.loadSignedOutRecord(appId: appId, namespace: namespace)
+            state = record == nil ? .absent : .present
+        } catch {
+            logger.warn("Failed to read the signed-out record; starting signed out:", error.localizedDescription)
+            state = .unreadable
+        }
+        if case .absent = state { return false }
+
+        enum Decision { case keepSignIn, signedOut(held: String?, generation: UInt64) }
+        let decision: Decision = lock.withLock {
+            if heldTokenIsExplicitSignIn, currentToken != nil {
+                scheduleSignedOutRecordLocked(.remove)
+                return .keepSignIn
+            }
+            blockNonInteractiveAuth = true
+            if case .present = state {
+                scheduleClearPersistedJwtLocked()
+            }
+            return .signedOut(held: currentToken, generation: explicitSignInGeneration)
+        }
+        guard case .signedOut(let held, let generation) = decision else {
+            logger.debug("Signed-out record superseded by a sign-in in this process")
+            return false
+        }
+
+        logger.debug("Signed out on this device; starting signed out")
+        if let held {
+            // Not a sign-in, so it does not outrank the user's sign-out.
+            applyToken(nil, previous: held, cause: "signedOut", requiring: .unchangedFrom(held))
+        }
+        if case .present = state {
+            removeRefreshCookies(unlessSignedInSince: generation)
+        }
+        await awaitPendingPersistence()
+        return true
     }
 
     // MARK: - Offline Access Grants
@@ -2405,6 +2647,42 @@ public final class AuthController: @unchecked Sendable {
             throw RefreshTokenMissingError()
         }
         return token
+    }
+
+    /// Point the refresh-cookie removal at the cookie storage the client's
+    /// HTTP session uses. `JsBaoClient` hands over its session's storage;
+    /// a controller used on its own uses `HTTPCookieStorage.shared`.
+    func setRefreshCookieStorage(_ storage: HTTPCookieStorage?) {
+        lock.withLock { refreshCookieStorage = storage }
+    }
+
+    /// Delete the app's `rt-{appId}` refresh cookie for its API path from the
+    /// cookie storage. Cookies of other apps, and the refresh proxy's own
+    /// cookie, are left alone.
+    ///
+    /// - Parameter generation: when given, nothing is deleted once an
+    ///   explicit sign-in has happened after the caller captured
+    ///   `explicitSignInGeneration`: the cookie is then the new session's.
+    func removeRefreshCookies(unlessSignedInSince generation: UInt64? = nil) {
+        let signedInSince = { [self] () -> Bool in
+            guard let generation else { return false }
+            return lock.withLock { explicitSignInGeneration != generation }
+        }
+        guard !signedInSince() else { return }
+        let storage = lock.withLock { refreshCookieStorage } ?? HTTPCookieStorage.shared
+        let base = apiUrl.hasSuffix("/") ? String(apiUrl.dropLast()) : apiUrl
+        guard let url = URL(string: "\(base)/app/\(appId)/api/auth/refresh"),
+              let host = url.host?.lowercased() else { return }
+        let name = "rt-\(appId)"
+        let path = url.path
+        for cookie in storage.cookies ?? [] where cookie.name == name {
+            var domain = cookie.domain.lowercased()
+            if domain.hasPrefix(".") { domain.removeFirst() }
+            guard host == domain || host.hasSuffix("." + domain) else { continue }
+            guard cookie.path.isEmpty || path.hasPrefix(cookie.path) else { continue }
+            guard !signedInSince() else { return }
+            storage.deleteCookie(cookie)
+        }
     }
 
     /// Best-effort `POST /auth/logout`, so the server drops the refresh

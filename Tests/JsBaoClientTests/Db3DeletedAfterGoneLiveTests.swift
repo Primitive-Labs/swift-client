@@ -54,9 +54,8 @@ final class Db3DeletedAfterGoneLiveTests: XCTestCase {
         _ = try await ctx.appRequest(
             method: "DELETE", appId: live.app.appId, path: "/documents/\(id)/permissions/\(member.userId)", body: nil, jwt: live.app.ownerJWT
         )
-        try await delay(Self.permissionCache)
-        try c.codegen.save(Self.note, id: RecordLogLiveApp.ulid(), values: ["title": .string("after the revocation")], in: id)
-        try await eventually(timeout: 20, description: "gone") { !gone.value.isEmpty }
+        // The revocation notice alone turns it gone, with no write (#6748).
+        try await eventually(timeout: 5, description: "gone") { !gone.value.isEmpty }
         XCTAssertEqual(gone.value, [Db3GoneEvent(id: id, reason: .permission)])
 
         // Deleted, then the member's next contact with the room.

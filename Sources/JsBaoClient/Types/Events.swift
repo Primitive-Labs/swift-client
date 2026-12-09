@@ -238,6 +238,10 @@ public enum JsBaoEvent: String, Sendable {
     /// An access request on a db3 was approved or denied. Payload:
     /// `Db3AccessRequestResolvedEvent`.
     case db3AccessRequestResolved = "db3:access-request-resolved"
+    // Appended (#6679), so no earlier case's ordinal moves.
+    /// A db3 copy that is not live is near its write deadline, or past it.
+    /// Payload: `Db3WriteDeadlineEvent`.
+    case db3WriteDeadline = "db3:write-deadline"
 }
 
 // MARK: - Event Payloads
@@ -542,6 +546,9 @@ public struct BlobUploadFailedEvent: Sendable {
     public let attempts: Int
     public let retainLocal: Bool?
     public let lastError: String?
+    /// The server's error `code` for the failure (for example
+    /// `SIGNED_UPLOAD_EXPIRED`), when it sent one; `nil` for a network failure.
+    public let lastErrorCode: String?
     public let willRetry: Bool
     public let nextAttemptAt: TimeInterval
     public let updatedAt: TimeInterval
@@ -556,6 +563,7 @@ public struct BlobUploadFailedEvent: Sendable {
         attempts: Int,
         retainLocal: Bool? = nil,
         lastError: String? = nil,
+        lastErrorCode: String? = nil,
         willRetry: Bool,
         nextAttemptAt: TimeInterval,
         updatedAt: TimeInterval
@@ -569,6 +577,7 @@ public struct BlobUploadFailedEvent: Sendable {
         self.attempts = attempts
         self.retainLocal = retainLocal
         self.lastError = lastError
+        self.lastErrorCode = lastErrorCode
         self.willRetry = willRetry
         self.nextAttemptAt = nextAttemptAt
         self.updatedAt = updatedAt

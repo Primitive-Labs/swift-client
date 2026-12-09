@@ -350,7 +350,7 @@ final class Db3LocalOnlyMemberIndexStoreHermeticTests: XCTestCase {
                        String(RecordLogSchema.storageVersion))
         XCTAssertGreaterThanOrEqual(RecordLogSchema.storageVersion, 6)
         XCTAssertEqual(try rows(provider, "SELECT name FROM pragma_table_info('record_log_indexes') ORDER BY cid").compactMap { $0["name"].stringValue },
-                       ["doc_id", "model", "fields", "kind", "is_unique", "room_name", "members", "text", "options", "vector"])
+                       ["doc_id", "model", "fields", "kind", "is_unique", "room_name", "members", "text", "options", "vector", "geo"]) // geo since #6589
         XCTAssertEqual(try rows(provider, "SELECT kind, members FROM record_log_indexes").map { "\($0["kind"].stringValue ?? "") \($0["members"].isNull)" },
                        ["scalar true"])
         let after = try reopened.storedState()

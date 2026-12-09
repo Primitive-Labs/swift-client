@@ -81,8 +81,10 @@ enum RecordLogLocalOnly {
         var text: RecordLogTextIndexOptions?
         /// A vector index's options with its field's encoding; `nil` for any other kind.
         var vector: RecordLogVectorOptions?
+        /// A geo index on the one field (#6589).
+        var geo = false
 
-        var kind: Db3IndexKind { vector != nil ? .vector : text != nil ? .text : members ? .members : .scalar }
+        var kind: Db3IndexKind { geo ? .geo : vector != nil ? .vector : text != nil ? .text : members ? .members : .scalar }
 
         var index: Db3Index {
             Db3Index(
@@ -148,6 +150,14 @@ enum RecordLogLocalOnly {
         for registration in registrations {
             let key = [registration.model] + registration.fields
             let origin = Db3IndexOrigin(kind: .named, unique: registration.unique)
+            if registration.kind == .geo {
+                // A geo index stands beside any index over its field, keyed apart as a vector index is (#6589).
+                byDefinition[["\u{0}geo"] + key] = Listing(
+                    name: registration.name, model: registration.model, fields: registration.fields, unique: false,
+                    origins: [Db3IndexOrigin(kind: .named, unique: false)], geo: true
+                )
+                continue
+            }
             if registration.kind == .vector, let vector = registration.vector {
                 // A vector index stands beside any index over its field, keyed apart as a text index is.
                 byDefinition[["\u{0}vector"] + key] = Listing(
@@ -272,6 +282,9 @@ enum RecordLogLocalOnly {
                 throw invalid("A vector index is { model, field, kind: \"vector\" }: it covers one vector field")
             }
         }
+        if kind == .geo, let fields = body.fields, fields.count != 1 {
+            throw invalid("A geo index is { model, field, kind: \"geo\" }: it covers one geo field")
+        }
         guard (body.field == nil) != (body.fields == nil) else { throw invalid("Give exactly one of field and fields") }
         let fields = body.field.map { [$0] } ?? body.fields ?? []
         guard !fields.isEmpty else { throw invalid("fields must be a non-empty array of field names") }
@@ -294,8 +307,8 @@ enum RecordLogLocalOnly {
                 details: ["on": .string(on.rawValue)]
             )
         }
-        // `geo` until the device builds geo indexes, and any kind this client does not know.
-        if ![Db3IndexKind.scalar, .members, .text, .vector].contains(kind) {
+        // A kind this client does not know.
+        if ![Db3IndexKind.scalar, .members, .text, .vector, .geo].contains(kind) {
             throw JsBaoError(
                 code: .db3IndexPlacementUnsupported,
                 message: "A \(kind.rawValue) index cannot be built on this device: \(RecordLogIndexes.skipKind(kind))",
@@ -340,7 +353,8 @@ enum RecordLogLocalOnly {
         if parsed.members { return try registerMembers(schemas, registrations, parsed) }
         if parsed.kind == .text { return try registerText(schemas, registrations, parsed) }
         if parsed.kind == .vector { return try registerVector(schemas, registrations, parsed) }
-        let list = listings(schemas, registrations).filter { $0.kind != .text && $0.kind != .vector }
+        if parsed.kind == .geo { return try registerGeo(schemas, registrations, parsed) }
+        let list = listings(schemas, registrations).filter { $0.kind != .text && $0.kind != .vector && $0.kind != .geo }
         let existing = list.first { $0.model == parsed.model && $0.fields == parsed.fields }
         // The field's member index is named before its kind is judged, so the
         // refusal says which registration holds it.
@@ -384,7 +398,9 @@ enum RecordLogLocalOnly {
         let registration = RecordLogLocalIndex(
             name: indexName, model: parsed.model, fields: parsed.fields, unique: parsed.unique, named: parsed.name ?? existingNamed
         )
-        let next = registrations.filter { !($0.model == parsed.model && $0.fields == parsed.fields && $0.kind != .text) } + [registration]
+        let next = registrations.filter {
+            !($0.model == parsed.model && $0.fields == parsed.fields && $0.kind != .text && $0.kind != .geo)
+        } + [registration]
         guard let index = indexList(schemas, next).first(where: { $0.name == indexName }) else {
             throw invalid("The registration names no index")
         }
@@ -404,7 +420,7 @@ enum RecordLogLocalOnly {
     ) throws -> (registrations: [RecordLogLocalIndex], index: Db3Index) {
         let field = parsed.fields[0]
         let list = listings(schemas, registrations)
-        if let existing = list.first(where: { $0.model == parsed.model && $0.fields == [field] && $0.kind != .text }) {
+        if let existing = list.first(where: { $0.model == parsed.model && $0.fields == [field] && $0.kind != .text && $0.kind != .geo }) {
             if existing.members { return (registrations, existing.index) }
             throw JsBaoError(
                 code: .db3IndexExists,
@@ -504,6 +520,43 @@ enum RecordLogLocalOnly {
             n += 1
         }
         let next = registrations + [RecordLogLocalIndex(name: name, model: parsed.model, fields: [field], unique: false, kind: .vector, vector: vector)]
+        guard let index = indexList(schemas, next).first(where: { $0.name == name }) else {
+            throw invalid("The registration names no index")
+        }
+        return (next, index)
+    }
+
+    /// Register a geo index on a local-only db3, by js-bao's rules
+    /// (`registerGeoIndex`, #6589): over a field the model's declaration gives
+    /// type `geo`, one per field, so the same field again answers the index as
+    /// it is. Its name is `idx_geo_<model>_<field>` lowercased, `_2`, `_3`, …
+    /// while another index holds it or one of its R*Tree shadow names, without
+    /// case; it is never unique and stands beside a scalar index over the same
+    /// field. A field the model does not declare `geo` (another type, no such
+    /// field, no declaration of the model) is `DB3_INDEX_INVALID`.
+    private static func registerGeo(
+        _ schemas: [PrimitiveSchema], _ registrations: [RecordLogLocalIndex], _ parsed: Registration
+    ) throws -> (registrations: [RecordLogLocalIndex], index: Db3Index) {
+        let field = parsed.fields[0]
+        let list = listings(schemas, registrations)
+        if let held = list.first(where: { $0.kind == .geo && $0.model == parsed.model && $0.fields == [field] }) {
+            return (registrations, held.index)
+        }
+        guard schemas.first(where: { $0.name == parsed.model })?.fields[field]?.type == .geo else {
+            throw invalid("\(parsed.model).\(field) is not a geo field: a geo index covers a field the model's declaration gives type \"geo\"")
+        }
+        let taken = Set((list.map(\.name) + registrations.map(\.name)).map { $0.lowercased() })
+        let free = { (candidate: String) in
+            !taken.contains(candidate) && RecordLogIndexes.geoShadowSuffixes.allSatisfy { !taken.contains("\(candidate)\($0)") }
+        }
+        let base = "idx_geo_\(parsed.model)_\(field)".lowercased()
+        var name = base
+        var n = 2
+        while !free(name) {
+            name = "\(base)_\(n)"
+            n += 1
+        }
+        let next = registrations + [RecordLogLocalIndex(name: name, model: parsed.model, fields: [field], unique: false, kind: .geo)]
         guard let index = indexList(schemas, next).first(where: { $0.name == name }) else {
             throw invalid("The registration names no index")
         }

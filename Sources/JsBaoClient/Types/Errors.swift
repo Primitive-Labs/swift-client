@@ -368,6 +368,10 @@ public struct JsBaoErrorCode: RawRepresentable, Sendable, Hashable, CustomString
     /// A server route refused a geo field outside a db3 type: an `HttpError`
     /// whose `serverCode` is this code.
     public static let geoFieldDb3Only = JsBaoErrorCode(rawValue: "GEO_FIELD_DB3_ONLY")
+    /// A share, grant or add would pass one of the app's sharing limits: an
+    /// `HttpError` (status 409) whose `serverCode` is this code. Its
+    /// `shareLimit` names the limit, its maximum and the current count.
+    public static let shareLimit = JsBaoErrorCode(rawValue: "SHARE_LIMIT")
 
     /// Every code this client names.
     static let named: Set<JsBaoErrorCode> = [
@@ -394,7 +398,7 @@ public struct JsBaoErrorCode: RawRepresentable, Sendable, Hashable, CustomString
         .queryIndexNotOnServer, .db3IndexDeclinedOnDevice, .db3IndexCannotServe, .db3IndexModelExists,
         .db3IndexGenerationStale, .db3IndexModelStale, .db3IndexModelNotFound, .db3IndexModelTooLarge,
         .db3IndexModelInvalid, .blobReadIdentityChanged, .db3GeoInvalid, .queryGeoBudgetExceeded,
-        .geoFieldDb3Only,
+        .geoFieldDb3Only, .shareLimit,
     ]
 }
 
@@ -554,6 +558,84 @@ public struct HttpError: Error, Sendable {
             ?? (dict["details"] as? [String: Any])?["error"] as? String
         return (code, message)
     }
+
+    /// Typed view of a sharing-limit refusal: the limit a share, grant or add
+    /// would pass, its maximum for the app and the current count. Set when
+    /// `serverCode` is `"SHARE_LIMIT"` and the body's `details` carry a string
+    /// `limit` and integer `max` and `count`; `nil` for every other error.
+    ///
+    /// ```swift
+    /// do {
+    ///     _ = try await client.db3.permissions(db3Id).set(.user(userId, permission: "reader"))
+    /// } catch let error as HttpError {
+    ///     guard let limit = error.shareLimit else { throw error }
+    ///     show("\(limit.limit): \(limit.count) of \(limit.max)")
+    /// }
+    /// ```
+    public var shareLimit: ShareLimitDetails? {
+        guard serverCode == JsBaoErrorCode.shareLimit.rawValue,
+              let body, let data = body.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(ShareLimitEnvelope.self, from: data)
+        else { return nil }
+        return envelope.details
+    }
+}
+
+/// The name of a sharing limit, as a `SHARE_LIMIT` refusal's `details.limit`
+/// spells it. The five limits are constants; a name this client does not know
+/// (a newer server's) is carried as itself, so a `switch` needs a `default`.
+public struct ShareLimitName: RawRepresentable, Sendable, Hashable, CustomStringConvertible {
+    /// The limit's name, as the server spells it.
+    public let rawValue: String
+
+    /// The limit named `rawValue`, named by this client or not.
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    /// The raw value.
+    public var description: String { rawValue }
+
+    /// Users a db3 is shared with directly (default 1,000).
+    public static let directSharesPerDb3 = ShareLimitName(rawValue: "directSharesPerDb3")
+    /// Groups granted a db3 directly (default 300).
+    public static let groupGrantsPerDb3 = ShareLimitName(rawValue: "groupGrantsPerDb3")
+    /// Collections a db3 is in (default 100).
+    public static let collectionsPerDb3 = ShareLimitName(rawValue: "collectionsPerDb3")
+    /// Groups granted a collection (default 10).
+    public static let groupsPerCollection = ShareLimitName(rawValue: "groupsPerCollection")
+    /// Groups and collections a user is a member of (default 2,000).
+    public static let membershipsPerUser = ShareLimitName(rawValue: "membershipsPerUser")
+}
+
+/// The details of a `SHARE_LIMIT` refusal (`HttpError.shareLimit`): which
+/// limit, its maximum for the app, and the count it was refused at.
+public struct ShareLimitDetails: Sendable, Equatable, Decodable {
+    /// The limit the write would pass.
+    public let limit: ShareLimitName
+    /// The limit's maximum for this app.
+    public let max: Int
+    /// The current count.
+    public let count: Int
+
+    /// Details naming `limit`, its `max` and the current `count`.
+    public init(limit: ShareLimitName, max: Int, count: Int) {
+        self.limit = limit
+        self.max = max
+        self.count = count
+    }
+
+    private enum CodingKeys: String, CodingKey { case limit, max, count }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        limit = ShareLimitName(rawValue: try container.decode(String.self, forKey: .limit))
+        max = try container.decode(Int.self, forKey: .max)
+        count = try container.decode(Int.self, forKey: .count)
+    }
+}
+
+/// The part of a refusal body `HttpError.shareLimit` reads.
+private struct ShareLimitEnvelope: Decodable {
+    let details: ShareLimitDetails
 }
 
 // MARK: - Client-side transport failures

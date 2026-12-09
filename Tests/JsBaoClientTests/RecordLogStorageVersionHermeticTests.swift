@@ -219,9 +219,11 @@ final class RecordLogStorageVersionHermeticTests: XCTestCase {
         }
         // The `staged` column a store gains at open (#4701), the local-only
         // columns of version 4 (#5155) and the head columns of version 7
-        // (#5221), and the clear marks of version 11 (#5994), are no record.
+        // (#5221), the clear marks of version 11 (#5994), and the write
+        // deadline of version 13 (#6679), are no record.
         let added: Set<String> = [
             "staged", "local_only", "local_indexes", "known_head", "known_head_at", "cleared_lsn", "cleared_models",
+            "write_until",
         ]
         out["record_log_state"] = out["record_log_state"]?.map { $0.filter { !added.contains($0.key) } }
         return out
@@ -506,9 +508,10 @@ final class RecordLogStorageVersionHermeticTests: XCTestCase {
         XCTAssertEqual(try version(provider), String(RecordLogSchema.storageVersion))
         let columns = try rows(provider, "SELECT name FROM pragma_table_info('record_log_state')").compactMap { $0["name"]?.stringValue }
         XCTAssertEqual(
-            Array(columns.suffix(7)),
-            ["staged", "local_only", "local_indexes", "known_head", "known_head_at", "cleared_lsn", "cleared_models"],
-            "no marker column: a row's encoding is its marker; version 4's local-only columns follow, then version 7's head, then version 11's clear marks"
+            Array(columns.suffix(8)),
+            ["staged", "local_only", "local_indexes", "known_head", "known_head_at", "cleared_lsn", "cleared_models", "write_until"],
+            "no marker column: a row's encoding is its marker; version 4's local-only columns follow, then version 7's head, "
+                + "then version 11's clear marks, then version 13's write deadline"
         )
         XCTAssertFalse(trace.statements.contains { $0.contains("UPDATE record_log_rows") }, "nothing to convert")
         XCTAssertEqual(lines.value, [], "nothing converted or dropped, nothing logged")
@@ -542,5 +545,45 @@ final class RecordLogStorageVersionHermeticTests: XCTestCase {
         try store(provider).initialize()
         try assertRetired(provider, version: newer)
         XCTAssertEqual(lines.value.count, 1, "the drop is logged once: \(lines.value)")
+    }
+
+    // MARK: - #6589 behavior 7: version 12 adds the geo pointer
+
+    func testAStoreAtVersion11OpensAt12WithTheGeoColumnAndEveryRowCacheEntryAndIndexKept() async throws {
+        XCTAssertGreaterThanOrEqual(RecordLogSchema.storageVersion, 12) // 13 since #6679's write deadline
+        let world = try await Db3DeviceIndexWorld.make("storage-12")
+        defer { world.remove() }
+        let store = try world.store("db3-a")
+        try world.seed("db3-a", "Place", [["id": "p1", "name": "a", "at": ["lat": 1, "lng": 2]], ["id": "p2", "name": "b"]])
+        try store.syncIndexes([
+            RecordLogIndexEntry(name: "idx_records_place_name", model: "Place", fields: ["name"], unique: false),
+            Db3TextIndexFixture.textEntry(["name"], model: "Place"),
+        ])
+        let state = try store.storedState()
+        let tuples = try store.indexTuples()
+        // Back to version 11: no `geo` column.
+        try world.exec("ALTER TABLE record_log_indexes DROP COLUMN geo")
+        try world.exec("UPDATE record_log_meta SET value = '11' WHERE key = 'storage_version'")
+        let cache = try world.rows("SELECT * FROM record_log_indexes ORDER BY kind").map(\.columns)
+        let objects = try world.objects()
+
+        let reopened = try world.reopen("db3-a")
+        XCTAssertEqual(try world.version(), String(RecordLogSchema.storageVersion))
+        let columns = try world.rows("SELECT name FROM pragma_table_info('record_log_indexes')").compactMap { $0["name"].stringValue }
+        XCTAssertEqual(columns.last, "geo")
+        XCTAssertEqual(try world.rows("SELECT * FROM record_log_indexes ORDER BY kind").map { $0.columns.filter { $0.key != "geo" } }, cache)
+        XCTAssertEqual(try world.rows("SELECT COUNT(*) AS n FROM record_log_indexes WHERE geo IS NOT NULL").first?["n"].intValue, 0)
+        XCTAssertEqual(try world.objects(), objects, "every index and table kept")
+        XCTAssertEqual(try reopened.storedState().rows, state.rows)
+        XCTAssertEqual(try reopened.indexTuples(), tuples)
+        XCTAssertEqual(try reopened.countView("Place", ["name": "a"]), 1)
+        XCTAssertEqual(try world.drift(), [])
+
+        // A fresh store is created at 12 with the column.
+        let fresh = try await Db3DeviceIndexWorld.make("storage-12-fresh")
+        defer { fresh.remove() }
+        try fresh.store("db3-b")
+        XCTAssertEqual(try fresh.version(), String(RecordLogSchema.storageVersion))
+        XCTAssertTrue(try fresh.rows("SELECT name FROM pragma_table_info('record_log_indexes')").contains { $0["name"].stringValue == "geo" })
     }
 }

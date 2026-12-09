@@ -402,6 +402,19 @@ directory, removed on `destroy`: a db3 does not sync on `.memory` storage).
 | `db3Rows` | JS, Swift | `documentId`, `model` | `{rows}`: every row of the model in the local copy |
 | `db3TimedOpen` | JS | `documentId` | `{openMs}`: a cold open (the local copy dropped first), timed by the JS client |
 
+The Android client's query tests (`Db3QueryCrossLanguageLiveTests`,
+`Db3QueryE2ESchemaLiveTests`) read a db3 through each client's typed models
+as well. Register the models before `start`: both clients take their models
+when the client is built.
+
+| Op | Participant | Request | Answer |
+|---|---|---|---|
+| `db3Register` | JS, Swift | `toml`: a schema, loaded by the client's own TOML loader | `{models}`: the registered model names; refused after `start` |
+| `db3Query` | JS, Swift | `documentId`, `model`, `filter`, `options` (`limit`; `sort` as `{field: 1 \| -1}` for JS, `[[field, 1 \| -1], …]` for Swift), `include` (the room's include specs) | `{rows}`: one page of the registered model's rows, `_related` attached; JS also answers `nextCursor`, `hasMore` and `ms` (its own time) |
+| `db3Count` | JS, Swift | `documentId`, `model`, `filter` | `{count}`; JS also answers `ms` |
+| `db3Aggregate` | JS, Swift | `documentId`, `model`, `options` (the room's aggregate options) | `{rows}`; JS also answers `ms` |
+| `loadSchema` | JS | `toml`, `strict` | `{schemas}`: js-bao's `loadSchemaFromTomlString` answer, each `{name, fields, options}`; needs no `start` |
+
 ### What the driver compares
 
 After each scenario (all connected; Kotlin offline; Kotlin offline across a

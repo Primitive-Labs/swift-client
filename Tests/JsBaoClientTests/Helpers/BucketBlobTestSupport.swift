@@ -102,6 +102,18 @@ enum BucketBlobTest {
         BlobBucketsAPI(transport: transport, blobManager: manager).blobs(bucket)
     }
 
+    /// The bytes the server holds for a bucket blob, read by one raw
+    /// `GET …/download` on `client`'s transport: never a local copy, so a
+    /// live test can look at the server beside the object it tests.
+    static func serverBytes(_ client: JsBaoClient, bucket: String, blobId: String) async throws -> Data {
+        let path = "/blob-buckets/\(URLEncoding.encodeComponent(bucket))/blobs/\(URLEncoding.encodeComponent(blobId))/download"
+        let (body, status) = try await client.gatedTransport.requestData(method: .get, path: path)
+        guard (200..<300).contains(status) else {
+            throw HttpError.fromBytes(status: status, message: "Blob download failed", body: body)
+        }
+        return body
+    }
+
     /// The bucket PUTs `transport` saw.
     static func puts(_ transport: RecordingTransport) -> [RecordedRequest] {
         transport.calls.filter { $0.method == .put }

@@ -13,8 +13,26 @@ import XCTest
 /// client.
 ///
 /// Server-free: every call runs over a `RecordingTransport`, so what is
-/// asserted is exactly the bytes the route sends.
+/// asserted is exactly the bytes the route sends. Since #6254 the bucket
+/// cases go through the bucket object (`blobBuckets.blobs(_:)`): its upload
+/// over the transport, and its read over `BlobGateURLProtocol`, the session
+/// the blob manager downloads with.
 final class ErrorCodeBlobPathsHermeticTests: XCTestCase {
+
+    override func setUp() {
+        super.setUp()
+        BlobGateURLProtocol.reset()
+    }
+
+    /// A bucket object whose read is answered `status` with `body`.
+    private func bucketReadAnswered(_ status: Int, body: String) -> BucketBlobContext {
+        BlobGateURLProtocol.respond { _ in
+            BlobGateURLProtocol.Answer(status: status, headers: ["Content-Type": "application/json"], body: Data(body.utf8))
+        }
+        let transport = BucketBlobTest.transport()
+        let manager = BucketBlobTest.manager(transport, identity: LockedBox(BucketBlobTest.identity("u-a")), session: makeBlobGateSession())
+        return BucketBlobTest.blobs(transport, manager, "avatars")
+    }
 
     private func envelope(
         _ error: String,
@@ -34,15 +52,10 @@ final class ErrorCodeBlobPathsHermeticTests: XCTestCase {
     // MARK: - Bucket blobs
 
     func testBucketDownloadRefusalCarriesTheServerCode() async throws {
-        let api = BlobBucketsAPI(
-            transport: transport(
-                status: 403,
-                json: envelope("Access denied to this bucket", 403, "BLOB_ACCESS_DENIED")
-            )
-        )
+        let blobs = bucketReadAnswered(403, body: envelope("Access denied to this bucket", 403, "BLOB_ACCESS_DENIED"))
 
         do {
-            _ = try await api.download(bucketIdOrKey: "avatars", blobId: "b1")
+            _ = try await blobs.read(blobId: "b1")
             XCTFail("a refused download must throw")
         } catch let error as HttpError {
             XCTAssertEqual(error.status, 403)
@@ -56,18 +69,17 @@ final class ErrorCodeBlobPathsHermeticTests: XCTestCase {
     }
 
     func testBucketUploadRefusalCarriesTheServerCode() async throws {
-        let api = BlobBucketsAPI(
+        let blobs = BlobBucketsAPI(
             transport: transport(
                 status: 413,
                 json: envelope("Blob exceeds the maximum size", 413, "PAYLOAD_TOO_LARGE")
             )
-        )
+        ).blobs("avatars")
 
         do {
-            _ = try await api.upload(
-                bucketIdOrKey: "avatars",
+            _ = try await blobs.upload(
                 data: Data([1, 2, 3]),
-                filename: "a.png"
+                options: BucketBlobUploadOptions(filename: "a.png")
             )
             XCTFail("a refused upload must throw")
         } catch let error as HttpError {
@@ -106,10 +118,10 @@ final class ErrorCodeBlobPathsHermeticTests: XCTestCase {
 
     func testANonJsonBodyLeavesTheCodeNil() async throws {
         // An older server, or an intermediary that answered on its own.
-        let api = BlobBucketsAPI(transport: transport(status: 502, json: "upstream is down"))
+        let blobs = bucketReadAnswered(502, body: "upstream is down")
 
         do {
-            _ = try await api.download(bucketIdOrKey: "avatars", blobId: "b1")
+            _ = try await blobs.read(blobId: "b1")
             XCTFail("a refused download must throw")
         } catch let error as HttpError {
             XCTAssertEqual(error.status, 502)

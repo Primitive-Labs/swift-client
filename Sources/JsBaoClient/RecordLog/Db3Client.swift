@@ -22,6 +22,7 @@ extension JsBaoClient {
                 return self.wsManager.isSocketOpen && self.networkingAllowed()
             },
             destroyed: { [weak self] in self?.isDestroyedForDb3 ?? true },
+            writeDeadlineLead: { [weak self] in self?.offlineWriteDeadlineLead },
             resolveFormat: { [weak self] id in await self?.db3FormatOf(id) },
             storageRefusal: { [weak self] id in await self?.db3StorageRefusal(id) },
             formatRefusal: { [weak self] id in self?.recordLogState.formatRefusal(id) },

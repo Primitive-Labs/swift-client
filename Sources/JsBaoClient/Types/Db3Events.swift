@@ -130,6 +130,30 @@ public struct Db3Drift: Sendable, Equatable {
     }
 }
 
+/// When a device's copy of a db3 may start having its offline writes refused,
+/// as ``Db3State/offlineWrites`` and ``Db3StoredEntry/offlineWrites`` report it.
+///
+/// ```swift
+/// if let offline = try await client.db3.state(db3Id).offlineWrites {
+///     print(offline.expired ? "reconnect to write again" : "writes accepted until \(offline.deadline)")
+/// }
+/// ```
+public struct Db3OfflineWrites: Sendable, Equatable {
+    /// The time, on this device's clock, after which the server may refuse
+    /// the copy's offline writes. The server sets it, early by at least the
+    /// round trip of the request it answered and ten minutes.
+    public let deadline: Date
+    /// Whether the deadline has passed. A new write to the copy then fails
+    /// with `DOCUMENT_OFFLINE_WINDOW_EXPIRED` until it is live again, unless
+    /// the client was created with `offlineWriteDeadline: .report`.
+    public let expired: Bool
+
+    public init(deadline: Date, expired: Bool) {
+        self.deadline = deadline
+        self.expired = expired
+    }
+}
+
 /// The most drift a device read accepts (`QueryOptions.maxDrift`): a copy more
 /// than `entries` behind, or whose position was last heard more than `age`
 /// seconds ago, is refused `DB3_DRIFT_EXCEEDED`. `Db3MaxDrift()` refuses only a
@@ -207,11 +231,19 @@ public struct Db3State: Sendable, Equatable {
     /// devices); `nil` on a copy not bound here and on a `gone` db3.
     /// `Db3StateEvent` fires when a status changes.
     public let indexes: [Db3LocalIndex]?
+    /// When the copy's offline writes may start being refused, while it is
+    /// not live: the deadline the server last gave this device, kept with the
+    /// copy so it is reported offline and after a restart, and whether it has
+    /// passed. `nil` while the db3 is `live`, on a db3 that lives only on this
+    /// device or was created here and never synced, on a `gone` db3, and on a
+    /// copy the server never gave a deadline. `Db3StateEvent` fires when
+    /// `expired` turns; `Db3WriteDeadlineEvent` announces it.
+    public let offlineWrites: Db3OfflineWrites?
 
     public init(
         id: String, resident: Bool, subscribed: Bool, phase: Db3Phase, progress: Db3Progress?, cursor: Int, rows: Int,
         lastSyncAt: Date?, pendingWrites: Int, permission: Db3Permission?, error: Db3StateError?, pendingCreate: Bool = false,
-        localOnly: Bool = false, drift: Db3Drift? = nil, indexes: [Db3LocalIndex]? = nil
+        localOnly: Bool = false, drift: Db3Drift? = nil, indexes: [Db3LocalIndex]? = nil, offlineWrites: Db3OfflineWrites? = nil
     ) {
         self.id = id
         self.resident = resident
@@ -228,6 +260,7 @@ public struct Db3State: Sendable, Equatable {
         self.localOnly = localOnly
         self.drift = drift
         self.indexes = indexes
+        self.offlineWrites = offlineWrites
     }
 }
 
@@ -322,6 +355,29 @@ public struct Db3WriteRefusedEvent: Sendable {
         writes = event.writes
         conflictingRecord = event.conflictingRecord
         current = event.current
+    }
+}
+
+/// Payload for `.db3WriteDeadline`: a db3 copy that is not live is near its
+/// write deadline (`.approaching`, once the time left reaches the client's
+/// lead, 24 hours by default) or past it (`.expired`). Each fires once per
+/// deadline; a new deadline, set when the copy syncs again, arms both again.
+public struct Db3WriteDeadlineEvent: Sendable, Equatable {
+    /// How near the deadline is.
+    public enum Phase: String, Sendable, Equatable, CaseIterable {
+        case approaching
+        case expired
+    }
+
+    public let id: String
+    /// The time after which the server may refuse the copy's offline writes, on this device's clock.
+    public let deadline: Date
+    public let phase: Phase
+
+    public init(id: String, deadline: Date, phase: Phase) {
+        self.id = id
+        self.deadline = deadline
+        self.phase = phase
     }
 }
 
@@ -535,6 +591,10 @@ extension Db3RowsEvent: JsBaoEventPayload {
 
 extension Db3WriteRefusedEvent: JsBaoEventPayload {
     public static var eventKey: JsBaoEvent { .db3WriteRefused }
+}
+
+extension Db3WriteDeadlineEvent: JsBaoEventPayload {
+    public static var eventKey: JsBaoEvent { .db3WriteDeadline }
 }
 
 extension Db3AccessRequestCreatedEvent: JsBaoEventPayload {

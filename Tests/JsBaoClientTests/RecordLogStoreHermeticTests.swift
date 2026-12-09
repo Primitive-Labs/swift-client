@@ -112,6 +112,8 @@ final class RecordLogStoreHermeticTests: XCTestCase {
             "known_head INTEGER", "known_head_at INTEGER",
             // Since #5994 (storage version 11): the highest model clear applied, and each cleared model's.
             "cleared_lsn INTEGER", "cleared_models TEXT",
+            // Since #6679 (storage version 13): the copy's write deadline.
+            "write_until INTEGER",
         ])
         XCTAssertEqual(try columns(provider, "record_log_writers"), [
             "doc_id TEXT", "client_id TEXT", "writer TEXT", "next_seq INTEGER", "resumed_at INTEGER",
@@ -139,6 +141,8 @@ final class RecordLogStoreHermeticTests: XCTestCase {
             "text TEXT", "options TEXT",
             // Since #5230 (storage version 9): a vector index's vec1 flat table.
             "vector TEXT",
+            // Since #6589 (storage version 12): a geo index's R*Tree.
+            "geo TEXT",
         ])
         XCTAssertEqual(try columns(provider, "record_log_meta"), ["key TEXT", "value TEXT"])
         XCTAssertEqual(try columns(provider, "record_log_load_keys"), ["doc_id TEXT", "attempt TEXT", "_type TEXT", "_id TEXT"])

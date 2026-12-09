@@ -18,6 +18,9 @@ public actor OfflineStore {
     private var authStorageProvider: StorageProvider?
     private var currentNamespace: String?
     private var isInitialized = false
+    /// Set by `closeStorage`, and never cleared: a closed store binds no
+    /// provider and opens no file again (see `closeStorage`).
+    private var isClosed = false
 
     // Store names matching JS constants
     /// The store every user's document metadata shared before per-user
@@ -43,11 +46,17 @@ public actor OfflineStore {
 
     // MARK: - Provider Setup
 
+    /// Bind the provider for metadata and the other general stores. Ignored
+    /// once the store is closed.
     public func setStorageProvider(_ provider: StorageProvider) {
+        guard !isClosed else { return }
         self.storageProvider = provider
     }
 
+    /// Bind the provider for the JWT and the other auth records. Ignored once
+    /// the store is closed.
     public func setAuthStorageProvider(_ provider: StorageProvider) {
+        guard !isClosed else { return }
         self.authStorageProvider = provider
     }
 
@@ -79,6 +88,8 @@ public actor OfflineStore {
 
         try await provider.initialize(namespace: namespace)
 
+        // A close that ran while the provider was opening has the last word.
+        guard !isClosed else { return }
         currentNamespace = namespace
         isInitialized = true
     }
@@ -461,6 +472,99 @@ public actor OfflineStore {
         try await provider.delete(store: Self.storeAuth, key: "session")
     }
 
+    // MARK: - Signed-out record
+
+    /// The key of the record that says the user signed out on this device.
+    /// The app id and the storage prefix are in the key itself: a SQLite
+    /// provider opened on a fixed path ignores the namespace passed to
+    /// `initialize`, so the namespace alone would not keep two prefixes of one
+    /// app apart.
+    static func signedOutRecordKey(appId: String, namespace: String) -> String {
+        "signed-out:\(appId):\(namespace)"
+    }
+
+    /// The auth provider, bound for the record. Initialized only when it is
+    /// not ready yet, as the version policy's is: initializing a ready memory
+    /// provider empties it.
+    private func readyRecordProvider(appId: String, namespace: String) async throws -> StorageProvider? {
+        guard let provider = authStorageProvider ?? storageProvider else { return nil }
+        if !provider.isReady() {
+            try await provider.initialize(namespace: "auth:\(appId):\(namespace)")
+        }
+        return provider
+    }
+
+    /// A write or removal of the signed-out record asked for before any
+    /// provider was bound.
+    private enum DeferredSignedOutRecordOperation {
+        case write(SignedOutRecord)
+        case remove
+    }
+
+    /// Signed-out record operations asked for before a provider was bound,
+    /// by record key. Only the latest for a key is kept: the operations reach
+    /// this actor in the order the sign-outs and sign-ins that caused them
+    /// happened, so the latest is the state to store. Applied by
+    /// `applyDeferredSignedOutRecord` once a provider is bound, and consulted
+    /// by `loadSignedOutRecord` until then, so a sign-out made before storage
+    /// bound is neither lost nor missed by the launch check.
+    private var deferredSignedOutRecords: [String: DeferredSignedOutRecordOperation] = [:]
+
+    func loadSignedOutRecord(appId: String, namespace: String) async throws -> SignedOutRecord? {
+        let key = Self.signedOutRecordKey(appId: appId, namespace: namespace)
+        if let deferred = deferredSignedOutRecords[key] {
+            switch deferred {
+            case .write(let record): return record
+            case .remove: return nil
+            }
+        }
+        guard let provider = try await readyRecordProvider(appId: appId, namespace: namespace) else { return nil }
+        let record: StorageRecord<SignedOutRecord>? = try await provider.get(store: Self.storeAuth, key: key)
+        return record?.value
+    }
+
+    func persistSignedOutRecord(appId: String, namespace: String, record: SignedOutRecord) async throws {
+        try await applySignedOutRecord(.write(record), appId: appId, namespace: namespace)
+    }
+
+    func clearSignedOutRecord(appId: String, namespace: String) async throws {
+        try await applySignedOutRecord(.remove, appId: appId, namespace: namespace)
+    }
+
+    /// Store an operation asked for before storage bound. Called on the auth
+    /// controller's persistence chain once the providers are bound, so it
+    /// lands before any record operation queued after it. A no-op when
+    /// nothing is deferred or nothing is bound yet.
+    func applyDeferredSignedOutRecord(appId: String, namespace: String) async throws {
+        let key = Self.signedOutRecordKey(appId: appId, namespace: namespace)
+        guard authStorageProvider ?? storageProvider != nil,
+              let deferred = deferredSignedOutRecords[key] else { return }
+        try await applySignedOutRecord(deferred, appId: appId, namespace: namespace)
+    }
+
+    /// Write or remove the record, or keep the operation for later when no
+    /// provider is bound. The deferred entry is set or consumed before the
+    /// first suspension, so a later operation always supersedes it.
+    private func applySignedOutRecord(
+        _ operation: DeferredSignedOutRecordOperation,
+        appId: String,
+        namespace: String
+    ) async throws {
+        let key = Self.signedOutRecordKey(appId: appId, namespace: namespace)
+        guard authStorageProvider ?? storageProvider != nil else {
+            deferredSignedOutRecords[key] = operation
+            return
+        }
+        deferredSignedOutRecords[key] = nil
+        guard let provider = try await readyRecordProvider(appId: appId, namespace: namespace) else { return }
+        switch operation {
+        case .write(let record):
+            try await provider.put(store: Self.storeAuth, key: key, value: record, metadata: nil)
+        case .remove:
+            try await provider.delete(store: Self.storeAuth, key: key)
+        }
+    }
+
     // MARK: - Client version policy
 
     /// The store and key of the app's last fetched version policy: beside the
@@ -499,6 +603,14 @@ public actor OfflineStore {
 
     // MARK: - Lifecycle
 
+    /// Close both providers, for good.
+    ///
+    /// The store lets go of its providers too, so work still in flight when
+    /// the client is destroyed (a db3 commit's failure record, a JWT write)
+    /// finds no provider and writes nothing. Before, it found the closed
+    /// provider, whose `initialize` opened the SQLite file again, and the
+    /// next client on the same file met that second connection as
+    /// `database is locked`.
     public func closeStorage() async {
         // Read the two providers and reset the init state in one uninterrupted
         // isolated step — no `await` between them, so a concurrent
@@ -507,6 +619,9 @@ public actor OfflineStore {
         // was doing exactly that job.)
         let provider = storageProvider
         let authProvider = authStorageProvider
+        isClosed = true
+        storageProvider = nil
+        authStorageProvider = nil
         isInitialized = false
         currentNamespace = nil
 
@@ -710,6 +825,15 @@ public struct PersistedJwtRecord: Codable, Sendable {
     public var version: Int?
 }
 
+/// The device's record that the user signed out. It holds no credential:
+/// while it is present, a launch starts signed out and does not try the
+/// refresh cookie. Only an explicit sign-in removes it.
+struct SignedOutRecord: Codable, Sendable {
+    var version: Int
+    /// ISO 8601 time of the sign-out.
+    var signedOutAt: String
+}
+
 /// One queued upload as the client keeps it across launches: the JS client's
 /// `UploadRecord` (`src/client/internal/blobManager.ts`), field for field, so
 /// both clients describe an upload the same way. Times are ms since the
@@ -736,6 +860,9 @@ struct PersistedUploadRecord: Codable, Sendable, Equatable {
     var destination: UploadDestination?
     /// A bucket upload's tags; absent on every other upload.
     var tags: [String]?
+    /// A db3 upload slot's token, sent as `X-Blob-Upload-Token`; absent on
+    /// every other upload, and on every record written before slots.
+    var uploadToken: String?
 
     init(
         queueId: String, documentId: String, blobId: String, filename: String, contentType: String,
@@ -766,6 +893,7 @@ struct PersistedUploadRecord: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case queueId, documentId, blobId, filename, contentType, sha256Base64, disposition, retainLocal
         case numBytes, status, attempts, nextAttemptAt, createdAt, updatedAt, lastError, lastErrorCode, destination, tags
+        case uploadToken
     }
 
     /// Tolerant, as JS `hydrateUploadsForIdentity` is: unknown keys are
@@ -791,6 +919,7 @@ struct PersistedUploadRecord: Codable, Sendable, Equatable {
         lastErrorCode = try c.decodeIfPresent(String.self, forKey: .lastErrorCode)
         destination = try? c.decodeIfPresent(UploadDestination.self, forKey: .destination)
         tags = try? c.decodeIfPresent([String].self, forKey: .tags)
+        uploadToken = try? c.decodeIfPresent(String.self, forKey: .uploadToken)
     }
 }
 

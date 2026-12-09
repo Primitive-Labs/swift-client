@@ -10,7 +10,8 @@ import XCTest
 ///   and a model-free put are refused `WRITE_ACCESS_DENIED` through
 ///   `Db3WriteRefusedEvent`; `evict` needs force. Restored as reader, the next
 ///   subscribe opens and the queued write comes back `WRITE_ACCESS_DENIED`.
-/// - 25: revoked while live, an entry sent after it turns the handle `gone`;
+/// - 25: revoked while live, the subscription's reconnect turns the handle
+///   `gone`, keeping the write queued before it;
 ///   restored read-write, the queued write lands; forced, the eviction goes.
 /// - 26: a reconnect's reconciliation and an authoritative metadata sync of
 ///   each document keep a revoked db3, its rows and its queued write; a
@@ -165,16 +166,21 @@ final class Db3GoneLiveTests: XCTestCase {
     func testARevocationWhileLiveTurnsTheHandleGoneAndReadWriteLandsTheQueuedWrite() async throws {
         let m = try await memberWith(["one"])
         let c = m.client
+        // A write queued offline before the revocation: the live subscription's
+        // reconnect is refused. (Online, the revocation notice alone turns the
+        // handle gone and a save after it is refused on the device, #6748.)
+        c.setNetworkMode(.offline)
+        try save(c, m.id, "queued before the revocation")
         try await revoke(m.id, m.userId)
         try await delay(Self.permissionCache)
         let gone = ThreadSafeBox<[Db3GoneEvent]>([])
         let heardGone = c.eventEmitter.subscribe(Db3GoneEvent.self) { event in gone.mutate { $0.append(event) } }
-        try save(c, m.id, "sent after the revocation")
+        c.setNetworkMode(.online)
         try await eventually(timeout: 20, description: "the state to be gone") { m.handle.state.phase == .gone }
         try await eventually(description: "the numbers read") { m.handle.state.pendingWrites == 1 }
         XCTAssertEqual(gone.value, [Db3GoneEvent(id: m.id)])
         XCTAssertEqual(m.handle.state.permission, .refused)
-        XCTAssertEqual(try titles(c), ["one", "sent after the revocation"])
+        XCTAssertEqual(try titles(c), ["one", "queued before the revocation"])
         try await newWritesRefused(c, m.id)
         do {
             let got = await db3Outcome { try await c.db3.evict(m.id) }
@@ -190,7 +196,7 @@ final class Db3GoneLiveTests: XCTestCase {
         XCTAssertEqual(restored.state.phase, .live)
         XCTAssertNotEqual(restored.state.permission, .refused)
         let room = try await roomTitles(m.id)
-        XCTAssertEqual(room, ["one", "sent after the revocation"])
+        XCTAssertEqual(room, ["one", "queued before the revocation"])
 
         // Forced, the eviction goes.
         restored.dispose()

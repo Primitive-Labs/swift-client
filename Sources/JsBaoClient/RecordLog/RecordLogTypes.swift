@@ -699,9 +699,16 @@ enum RecordLogHandBackCode {
 /// (#5994): a room relays it as one result item and sends the clears kept
 /// above the cursor on `record.opened` and on a catch-up page only to a client
 /// declaring 5 or above (an older one is released and caught up through the
-/// whole table). A room whose minimum is above it refuses the open
-/// `DB3_CLIENT_OUTDATED`; a room at a higher version is compatible.
-let recordLogWireVersion = 5
+/// whole table), 6 since the room's write window (#6679): a room sends
+/// `writesUntil` on `record.opened`, answers `record.window` and prompts with
+/// `record.windowDue` only to a client declaring 6 or above. A room whose
+/// minimum is above it refuses the open `DB3_CLIENT_OUTDATED`; a room at a
+/// higher version is compatible.
+let recordLogWireVersion = 6
+
+/// The wire version from which a room answers `record.window` and prompts
+/// with `record.windowDue` (#6679): the session asks only a room that echoed it.
+let recordLogWindowWireVersion = 6
 
 /// What a frame from the room said of its head: `head`, the room's
 /// last accepted log number when it built the frame, and `receivedAt`, when
@@ -721,6 +728,49 @@ struct RecordLogHeard: Sendable, Equatable {
 struct RecordLogKnownHead: Sendable, Equatable {
     var head: Int
     var at: Int64
+}
+
+/// The room's write window as it sends it (`writesUntil`): an entry stamped
+/// with `k >= lsn` and `e >= epoch` that the room receives before `until`
+/// (the room's clock, epoch ms) is not refused for the offline window. `now`
+/// is the room's clock when it computed the claim. js-bao's
+/// `RecordLogWriteWindowClaim`.
+struct RecordLogWriteWindowClaim: Sendable, Equatable {
+    var until: Int64
+    var now: Int64
+    var lsn: Int
+    var epoch: Int
+
+    init(until: Int64, now: Int64, lsn: Int, epoch: Int) {
+        self.until = until
+        self.now = now
+        self.lsn = lsn
+        self.epoch = epoch
+    }
+
+    /// A `writesUntil` as the device takes it: every field a whole number,
+    /// `lsn` and `epoch` not negative, and `until` after `now`; anything
+    /// else is `nil` and ignored (js-bao's `recordLogWriteWindowClaimOf`).
+    init?(json: JSONValue?) {
+        guard let object = json?.objectValue,
+              let until = object["until"]?.wholeNumber, let now = object["now"]?.wholeNumber,
+              let lsn = object["lsn"]?.wholeNumber, let epoch = object["epoch"]?.wholeNumber,
+              lsn >= 0, epoch >= 0, until > now
+        else { return nil }
+        self.init(until: Int64(until), now: Int64(now), lsn: lsn, epoch: epoch)
+    }
+}
+
+/// A claim as the device offers it to its store: with `sentAt`, the
+/// device's wall-clock time (epoch ms) when it sent the request the claim
+/// answers. The room cannot have computed the claim before then, so the
+/// deadline `sentAt + (until - now)` is never later than the room's `until`.
+struct RecordLogWriteWindowOffer: Sendable, Equatable {
+    var claim: RecordLogWriteWindowClaim
+    var sentAt: Int64
+
+    /// The device deadline the offer gives: `sentAt + (until - now)`.
+    var deadline: Int64 { sentAt + (claim.until - claim.now) }
 }
 
 /// One document's sync state as a read captured it, in the read's

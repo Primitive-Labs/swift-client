@@ -58,9 +58,9 @@ final class Db3StorageVersion6HermeticTests: XCTestCase {
         try world.store("db3-local").syncIndexes([Self.tags])
     }
 
-    /// Version 6's columns, and `vector` that version 9 adds (#5230).
+    /// Version 6's columns, `vector` that version 9 adds (#5230), and `geo` that version 12 adds (#6589).
     private static let version6Columns = [
-        "doc_id 1", "model 2", "fields 3", "kind 4", "is_unique 0", "room_name 0", "members 0", "text 0", "options 0", "vector 0",
+        "doc_id 1", "model 2", "fields 3", "kind 4", "is_unique 0", "room_name 0", "members 0", "text 0", "options 0", "vector 0", "geo 0",
     ]
 
     func testTheVersionIs6() {

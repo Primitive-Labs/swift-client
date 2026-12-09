@@ -142,3 +142,40 @@ enum GeoRule {
         return nil
     }
 }
+
+/// A box in WGS84 degrees, as `$geoWithin` reads one: the records whose point
+/// has `minLat <= lat <= maxLat` and `minLng <= lng <= maxLng`, edges
+/// included. With `minLng > maxLng` the box crosses the 180° meridian and holds
+/// `lng >= minLng` or `lng <= maxLng`.
+///
+/// ```swift
+/// let iberia = GeoBox(minLat: 36, maxLat: 44, minLng: -10, maxLng: 4)
+/// let filter: DocumentFilter = ["at": ["$geoWithin": ["box": iberia.json]]]
+/// ```
+///
+/// Building a box does not check it; a query does, and refuses one whose
+/// coordinates are out of range, or whose `minLat` is above `maxLat`, with
+/// `.db3GeoInvalid` naming the model and field.
+public struct GeoBox: Codable, Hashable, Sendable {
+    /// The southern edge, degrees from -90 to 90.
+    public var minLat: Double
+    /// The northern edge, degrees from -90 to 90.
+    public var maxLat: Double
+    /// The western edge, degrees from -180 to 180.
+    public var minLng: Double
+    /// The eastern edge, degrees from -180 to 180; below `minLng` the box crosses 180°.
+    public var maxLng: Double
+
+    /// A box with the given edges, in degrees.
+    public init(minLat: Double, maxLat: Double, minLng: Double, maxLng: Double) {
+        self.minLat = minLat
+        self.maxLat = maxLat
+        self.minLng = minLng
+        self.maxLng = maxLng
+    }
+
+    /// The box as `$geoWithin.box` writes it: `{ minLat, maxLat, minLng, maxLng }`.
+    public var json: JSONValue {
+        .object(["minLat": .number(minLat), "maxLat": .number(maxLat), "minLng": .number(minLng), "maxLng": .number(maxLng)])
+    }
+}

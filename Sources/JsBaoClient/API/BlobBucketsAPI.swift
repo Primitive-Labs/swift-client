@@ -3,24 +3,28 @@ import Foundation
 // MARK: - BlobBucketsAPI
 
 /// Mirrors the JS `BlobBucketsAPI` — app-level blob storage namespaces
-/// with configurable TTL tiers and access policies. Distinct from
+/// with configurable TTL tiers and access presets. Distinct from
 /// per-document blobs on `client.document(id).blobs()`, which are tied
 /// to a single Y-CRDT document.
 ///
-/// Bucket-level methods (CRUD + list) go through the typed JSON request
-/// path. Upload and download bypass JSON and use `Transport.requestData`
-/// so binary bodies/responses round-trip byte-for-byte without base64
-/// detours.
+/// Bucket administration (create, list, get, update, delete) goes through
+/// the typed JSON request path. A bucket's blobs are uploaded, read,
+/// listed, deleted and shared through the object `blobs(_:)` returns, and
+/// `uploadSigned(url:data:contentType:)` sends a file to a signed upload URL.
 public final class BlobBucketsAPI: @unchecked Sendable {
     private let transport: any Transport
     private let blobManager: BlobManager
+    /// The sender behind `uploadSigned(url:data:contentType:)`.
+    let signedUploads: SignedUploadSender
 
     /// Designated initializer — the typed transport spine. The blob objects
     /// it hands out (`blobs(_:)`) use an upload queue and local copies of
     /// their own; the client's `blobBuckets` shares the client's.
     public init(transport: any Transport) {
         self.transport = transport
-        self.blobManager = BlobManager(logger: createLogger(level: .error, scope: "blob-buckets"), transport: transport)
+        let blobManager = BlobManager(logger: createLogger(level: .error, scope: "blob-buckets"), transport: transport)
+        self.blobManager = blobManager
+        self.signedUploads = SignedUploadSender(transport: transport, blobManager: blobManager)
     }
 
     /// Over the client's blob manager, so a bucket's uploads join the
@@ -28,6 +32,7 @@ public final class BlobBucketsAPI: @unchecked Sendable {
     init(transport: any Transport, blobManager: BlobManager) {
         self.transport = transport
         self.blobManager = blobManager
+        self.signedUploads = SignedUploadSender(transport: transport, blobManager: blobManager)
     }
 
     // MARK: - Bucket blob object
@@ -44,6 +49,38 @@ public final class BlobBucketsAPI: @unchecked Sendable {
     /// - Stability: beta
     public func blobs(_ bucketIdOrKey: String) -> BucketBlobContext {
         BucketBlobContext(bucket: bucketIdOrKey, transport: transport, blobManager: blobManager)
+    }
+
+    // MARK: - Signed upload
+
+    /// Upload one file to a bucket's signed upload URL, which a server
+    /// function minted with `ctx.api.blobBuckets.signedUploadUrl`. The URL is
+    /// the only credential: the request carries no `Authorization` header, so
+    /// a client with no session uploads the same way a signed-in one does. A
+    /// URL accepts one upload, of its media type and size, before it expires,
+    /// and stores it under the blob id the mint answered.
+    ///
+    /// Sent at once and never queued: with networking not allowed it throws
+    /// `JsBaoError` `.offline` and sends nothing, so the URL can be used once
+    /// the client is online. A db3's upload URL, or a string that is not an
+    /// absolute http(s) URL, throws `.invalidArgument` before anything is
+    /// sent; send a db3's URL with `client.db3.uploadSigned`. A refusal throws
+    /// `HttpError` with the server's status and `serverCode`
+    /// (`SIGNED_UPLOAD_ALREADY_USED`, `SIGNED_UPLOAD_EXPIRED`,
+    /// `SIGNED_UPLOAD_TYPE_MISMATCH`, …); a request that never reaches the
+    /// server throws `JsBaoNetworkError`.
+    ///
+    /// ```swift
+    /// let result = try await client.blobBuckets.uploadSigned(url: minted.url, data: png)
+    /// print(result.blobId, result.bucketId)
+    /// ```
+    /// - Parameters:
+    ///   - url: The `url` the mint answered.
+    ///   - data: The file's bytes.
+    ///   - contentType: The `Content-Type` to send, if not the URL's own.
+    /// - Stability: beta
+    public func uploadSigned(url: String, data: Data, contentType: String? = nil) async throws -> BucketSignedUploadResult {
+        try await signedUploads.upload(url: url, data: data, contentType: contentType, requireBucket: true)
     }
 
     // MARK: - Bucket CRUD
@@ -94,173 +131,4 @@ public final class BlobBucketsAPI: @unchecked Sendable {
         let escaped = URLEncoding.encodeComponent(bucketIdOrKey)
         return try await transport.request(method: .delete, path: "/blob-buckets/\(escaped)")
     }
-
-    // MARK: - Blob upload / list / metadata / download / delete
-
-    /// Upload a blob into a bucket under `blobId`, or a ULID the client
-    /// mints, with the bytes' size and SHA-256 (the db3 blob contract).
-    /// Uploading the same bytes under an id again stores nothing new and
-    /// answers `bytesTransferred == 0`; other bytes under the id throw 409, and
-    /// an id that is not a ULID throws 400.
-    ///
-    /// - Parameters:
-    ///   - bucketIdOrKey: target bucket.
-    ///   - data: blob bytes.
-    ///   - filename: original filename for `Content-Disposition`.
-    ///   - contentType: MIME type; defaults to `application/octet-stream`.
-    ///   - tags: optional array of tag strings.
-    ///   - blobId: the blob's id, a ULID; minted when `nil`.
-    /// - Stability: production
-    public func upload(
-        bucketIdOrKey: String,
-        data: Data,
-        filename: String,
-        contentType: String = "application/octet-stream",
-        tags: [String]? = nil,
-        blobId: String? = nil
-    ) async throws -> BucketBlobInfo {
-        let escaped = URLEncoding.encodeComponent(bucketIdOrKey)
-        let escapedBlob = URLEncoding.encodeComponent(blobId ?? ULID.generate())
-        let path = "/blob-buckets/\(escaped)/blobs/\(escapedBlob)"
-
-        let encodedFilename = URLEncoding.encodeComponent(filename)
-        var headers: [String: String] = [
-            "Content-Type": contentType,
-            "X-Blob-Filename": encodedFilename,
-            "X-Blob-Size": String(data.count),
-            "X-Blob-Sha256": hashSHA256Base64(data),
-        ]
-        if let tags, !tags.isEmpty,
-           let tagsData = try? JSONCoding.encodeData(tags),
-           let tagsJSON = String(data: tagsData, encoding: .utf8) {
-            headers["X-Blob-Tags"] = tagsJSON
-        }
-        let (body, status) = try await transport.requestData(
-            method: .put,
-            path: path,
-            body: data,
-            options: RequestOptions(customHeaders: headers)
-        )
-        guard (200..<300).contains(status) else {
-            throw HttpError.fromBytes(status: status, message: "Blob upload failed", body: body)
-        }
-        return try JSONCoding.decodeData(BucketBlobInfo.self, from: body)
-    }
-
-    /// List blobs in a bucket. Cursor-paginated per R2; response shape:
-    /// `{ "items": [...], "hasMore": Bool, "nextCursor"?: String }`.
-    /// - Stability: production
-    public func list(
-        bucketIdOrKey: String,
-        cursor: String? = nil,
-        limit: Int? = nil
-    ) async throws -> BucketBlobListResult {
-        let escaped = URLEncoding.encodeComponent(bucketIdOrKey)
-        var query = URLQuery()
-        query.appendIfPresent("cursor", cursor)
-        if let limit { query.append("limit", limit) }
-        return try await transport.request(
-            method: .get,
-            path: "/blob-buckets/\(escaped)/blobs\(query.queryString)"
-        )
-    }
-
-    /// Fetch a blob's metadata without downloading its bytes.
-    /// - Stability: production
-    public func getMetadata(
-        bucketIdOrKey: String,
-        blobId: String
-    ) async throws -> BucketBlobInfo {
-        let escaped = URLEncoding.encodeComponent(bucketIdOrKey)
-        let escapedBlob = URLEncoding.encodeComponent(blobId)
-        return try await transport.request(
-            method: .get,
-            path: "/blob-buckets/\(escaped)/blobs/\(escapedBlob)"
-        )
-    }
-
-    /// Download a blob's raw bytes.
-    /// - Stability: production
-    public func download(
-        bucketIdOrKey: String,
-        blobId: String
-    ) async throws -> Data {
-        let escaped = URLEncoding.encodeComponent(bucketIdOrKey)
-        let escapedBlob = URLEncoding.encodeComponent(blobId)
-        let path = "/blob-buckets/\(escaped)/blobs/\(escapedBlob)/download"
-        let (body, status) = try await transport.requestData(method: .get, path: path)
-        guard (200..<300).contains(status) else {
-            throw HttpError.fromBytes(status: status, message: "Blob download failed", body: body)
-        }
-        return body
-    }
-
-    /// Delete a single blob from a bucket (`DELETE .../blobs/:blobId`).
-    /// Returns `{ deleted: Bool }`. Unchanged, back-compatible.
-    /// - Stability: production
-    public func delete(
-        bucketIdOrKey: String,
-        blobId: String
-    ) async throws -> BlobDeletedResult {
-        let escaped = URLEncoding.encodeComponent(bucketIdOrKey)
-        let escapedBlob = URLEncoding.encodeComponent(blobId)
-        return try await transport.request(
-            method: .delete,
-            path: "/blob-buckets/\(escaped)/blobs/\(escapedBlob)"
-        )
-    }
-
-    /// Batch-delete blobs from a bucket. Routes to
-    /// `POST .../blobs/delete` with body `{ blobIds }` and returns
-    /// `{ deleted, blobIds, bucketId }`. Mirrors the JS array overload of
-    /// `blobBuckets.delete(bucket, blobIds)`.
-    ///
-    /// All-or-nothing access screening: if the bucket's `delete` rule denies
-    /// any id the whole batch fails (403, nothing deleted). `deleted` counts
-    /// ids processed (input length, duplicates included), not ids that existed.
-    /// The server caps a batch at 500 ids; an empty array is a 200 no-op
-    /// (`{ deleted: 0, blobIds: [] }`, no R2 operation).
-    ///
-    /// A missing id is screened against the `delete` rule with
-    /// `blobCreatedBy == null`, exactly like the single-blob path — so a
-    /// missing id and an existing-but-unauthorized id are indistinguishable
-    /// (no existence oracle).
-    /// - Stability: production
-    public func delete(
-        bucketIdOrKey: String,
-        blobIds: [String]
-    ) async throws -> BatchBlobDeleteResult {
-        let escaped = URLEncoding.encodeComponent(bucketIdOrKey)
-        return try await transport.request(
-            method: .post,
-            path: "/blob-buckets/\(escaped)/blobs/delete",
-            body: ["blobIds": blobIds]
-        )
-    }
-
-    /// Get a time-limited signed URL for unauthenticated download.
-    /// Response carries `url`, `token`, `expiresAt`, `expiresInSeconds`.
-    /// - Stability: production
-    public func getSignedUrl(
-        bucketIdOrKey: String,
-        blobId: String,
-        expiresInSeconds: Int? = nil
-    ) async throws -> BlobSignedUrlResult {
-        let escaped = URLEncoding.encodeComponent(bucketIdOrKey)
-        let escapedBlob = URLEncoding.encodeComponent(blobId)
-        return try await transport.request(
-            method: .post,
-            path: "/blob-buckets/\(escaped)/blobs/\(escapedBlob)/signed-url",
-            body: SignedUrlBody(expiresInSeconds: expiresInSeconds)
-        )
-    }
 }
-
-// MARK: - Wire shims
-
-/// `{ expiresInSeconds? }` — the key is omitted when the caller did not
-/// supply it, matching the previous conditionally-populated dictionary.
-private struct SignedUrlBody: Encodable, Sendable {
-    let expiresInSeconds: Int?
-}
-

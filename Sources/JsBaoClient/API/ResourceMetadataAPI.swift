@@ -2,47 +2,41 @@ import Foundation
 
 // MARK: - ResourceMetadataAPI
 
-/// Deprecated: resource metadata is deprecated, with every method on this
-/// type. Use user properties for per-user data, and a db3 database keyed by
-/// the group or collection id for group or collection data, instead. Every
-/// call keeps answering as before.
+/// Deprecated: resource metadata is deprecated. For users, groups and
+/// collections it was removed: use user properties for per-user data, and a
+/// db3 database keyed by the group or collection id for group or collection
+/// data, instead. Database metadata stays, through the `…ForDatabase` methods.
 ///
-/// Sub-API for reading and writing typed resource metadata
+/// Sub-API for reading and writing typed database metadata
 /// (`client.resourceMetadata.*`). Mirrors the JS client's
 /// `ResourceMetadataAPI` (`src/client/api/resourceMetadataApi.ts`)
 /// method-for-method over the same REST endpoints.
 ///
-/// Metadata is grouped into named **categories** defined by an app admin (via
-/// TOML sync or the admin-gated `metadata-categories` route). This namespace
-/// covers **values only** — there is deliberately no client surface for
-/// creating or listing category definitions.
+/// Metadata is grouped into named **categories** defined by an app admin.
+/// This namespace covers **values only**.
 ///
 /// Reads are gated per category by its `readRule` and writes by its
 /// `writeRule`, with an app-level owner/admin bypass; a resource-level
 /// permission never bypasses. A denial surfaces as an `HttpError` with status
-/// 403 on the single read/write calls (`get`/`set`/`list`/`delete`), and as a
-/// per-item `ok: false` entry inside the batch. `resolve` is the exception: a
-/// denial there is reported as a miss, not a 403 — see its doc below.
+/// 403.
 ///
 /// ```swift
-/// _ = try await client.resourceMetadata.set(
-///     resourceType: "user",
-///     resourceId: userId,
-///     category: "profile",
-///     data: ["tier": "pro", "displayName": "Ada"]
+/// _ = try await client.resourceMetadata.setForDatabase(
+///     databaseId: databaseId,
+///     category: "settings",
+///     data: ["tier": "pro"]
 /// )
 ///
-/// let profile = try await client.resourceMetadata.get(
-///     resourceType: "user", resourceId: userId, category: "profile"
+/// let settings = try await client.resourceMetadata.getForDatabase(
+///     databaseId: databaseId, category: "settings"
 /// )
-/// if profile.exists, case .string(let tier)? = profile.data["tier"] {
+/// if settings.exists, case .string(let tier)? = settings.data["tier"] {
 ///     print(tier)  // "pro"
 /// }
 /// ```
 ///
 /// Reads are point-in-time: metadata changes are not pushed to clients, so poll
-/// on whatever interval the use case's freshness needs. State that must react
-/// in real time belongs in a document.
+/// on whatever interval the use case's freshness needs.
 public final class ResourceMetadataAPI: @unchecked Sendable {
     private let transport: any Transport
 
@@ -82,6 +76,7 @@ public final class ResourceMetadataAPI: @unchecked Sendable {
         "/resources/\(escape(resourceType))/\(escape(resourceId))/metadata/\(escape(category))"
     }
 
+    #if PRIMITIVE_SOFT_DELETED_APIS
     // MARK: - Single read / write
 
     /// Read one resource's metadata for one category.
@@ -91,6 +86,7 @@ public final class ResourceMetadataAPI: @unchecked Sendable {
     /// defined for the resource type, and 403 when the category's `readRule`
     /// denies the caller.
     /// - Stability: experimental
+    /// - SoftDeleted: 2026-12-04
     @available(*, deprecated, message: "Use user properties for per-user data, and a db3 database keyed by the group or collection id for group or collection data, instead. (api-surface-stability)")
     public func get(
         resourceType: String,
@@ -109,6 +105,7 @@ public final class ResourceMetadataAPI: @unchecked Sendable {
     /// data is validated against the category's schema, and the category's
     /// `writeRule` gates the write (403 on denial).
     /// - Stability: experimental
+    /// - SoftDeleted: 2026-12-04
     @available(*, deprecated, message: "Use user properties for per-user data, and a db3 database keyed by the group or collection id for group or collection data, instead. (api-surface-stability)")
     public func set(
         resourceType: String,
@@ -133,6 +130,7 @@ public final class ResourceMetadataAPI: @unchecked Sendable {
     /// Otherwise this is a partial-success call: per-item 403/404 problems come
     /// back as structured `ok: false` entries and do **not** throw.
     /// - Stability: experimental
+    /// - SoftDeleted: 2026-12-04
     @available(*, deprecated, message: "Use user properties for per-user data, and a db3 database keyed by the group or collection id for group or collection data, instead. (api-surface-stability)")
     public func getBatch(
         requests: [ResourceMetadataBatchRequestItem]
@@ -175,6 +173,7 @@ public final class ResourceMetadataAPI: @unchecked Sendable {
     /// }
     /// ```
     /// - Stability: experimental
+    /// - SoftDeleted: 2026-12-04
     @available(*, deprecated, message: "Use user properties for per-user data, and a db3 database keyed by the group or collection id for group or collection data, instead. (api-surface-stability)")
     public func resolve(
         resourceType: String,
@@ -203,6 +202,7 @@ public final class ResourceMetadataAPI: @unchecked Sendable {
     /// metadata comes back with an empty `categories` array rather than an
     /// error.
     /// - Stability: experimental
+    /// - SoftDeleted: 2026-12-04
     @available(*, deprecated, message: "Use user properties for per-user data, and a db3 database keyed by the group or collection id for group or collection data, instead. (api-surface-stability)")
     public func list(
         resourceType: String,
@@ -220,6 +220,7 @@ public final class ResourceMetadataAPI: @unchecked Sendable {
     /// deleting an item that does not exist succeeds with `deleted == false`
     /// rather than failing with 404.
     /// - Stability: experimental
+    /// - SoftDeleted: 2026-12-04
     @available(*, deprecated, message: "Use user properties for per-user data, and a db3 database keyed by the group or collection id for group or collection data, instead. (api-surface-stability)")
     public func delete(
         resourceType: String,
@@ -230,6 +231,69 @@ public final class ResourceMetadataAPI: @unchecked Sendable {
             method: .delete,
             path: categoryPath(resourceType, resourceId, category)
         )
+    }
+    #endif
+
+    // MARK: - Database metadata
+
+    private func databaseCategoryPath(_ databaseId: String, _ category: String) -> String {
+        "/resources/database/\(escape(databaseId))/metadata/\(escape(category))"
+    }
+
+    /// Read one database's metadata for one category.
+    ///
+    /// Succeeds with `exists == false` and empty `data` when nothing has been
+    /// written yet. Throws `HttpError` with status 404 when the category is not
+    /// defined for databases, and 403 when the category's `readRule` denies the
+    /// caller.
+    /// - Stability: experimental
+    @available(*, deprecated, message: "Use user properties for per-user data, and a db3 database keyed by the group or collection id for group or collection data, instead. (api-surface-stability)")
+    public func getForDatabase(
+        databaseId: String,
+        category: String
+    ) async throws -> ResourceMetadataReadResult {
+        try await transport.request(method: .get, path: databaseCategoryPath(databaseId, category))
+    }
+
+    /// Write (full replace) one database's metadata for one category.
+    ///
+    /// The data is validated against the category's schema, and the category's
+    /// `writeRule` gates the write (403 on denial).
+    /// - Stability: experimental
+    @available(*, deprecated, message: "Use user properties for per-user data, and a db3 database keyed by the group or collection id for group or collection data, instead. (api-surface-stability)")
+    public func setForDatabase(
+        databaseId: String,
+        category: String,
+        data: [String: JSONValue]
+    ) async throws -> ResourceMetadataWriteResult {
+        try await transport.request(
+            method: .put,
+            path: databaseCategoryPath(databaseId, category),
+            body: ResourceMetadataWriteRequest(data: data)
+        )
+    }
+
+    /// List every stored metadata category on one database.
+    ///
+    /// Only categories the caller may read are returned; a database with no
+    /// metadata comes back with an empty `categories` array.
+    /// - Stability: experimental
+    @available(*, deprecated, message: "Use user properties for per-user data, and a db3 database keyed by the group or collection id for group or collection data, instead. (api-surface-stability)")
+    public func listForDatabase(databaseId: String) async throws -> ResourceMetadataListResult {
+        try await transport.request(method: .get, path: "/resources/database/\(escape(databaseId))/metadata")
+    }
+
+    /// Delete one database's metadata for one category.
+    ///
+    /// The category's `writeRule` gates the delete (403 on denial). Idempotent:
+    /// deleting an item that does not exist succeeds with `deleted == false`.
+    /// - Stability: experimental
+    @available(*, deprecated, message: "Use user properties for per-user data, and a db3 database keyed by the group or collection id for group or collection data, instead. (api-surface-stability)")
+    public func deleteForDatabase(
+        databaseId: String,
+        category: String
+    ) async throws -> ResourceMetadataDeleteResult {
+        try await transport.request(method: .delete, path: databaseCategoryPath(databaseId, category))
     }
     #endif
 }

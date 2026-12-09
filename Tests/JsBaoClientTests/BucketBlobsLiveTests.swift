@@ -57,7 +57,7 @@ final class BucketBlobsLiveTests: XCTestCase {
         )
         XCTAssertEqual(uploaded.bytesTransferred, bytes.count)
         XCTAssertEqual(uploaded.numBytes, bytes.count)
-        let page = try await owner.blobBuckets.list(bucketIdOrKey: info.bucketId, limit: 100)
+        let page = try await owner.blobBuckets.blobs(info.bucketId).list(limit: 100)
         XCTAssertEqual(page.items.first { $0.blobId == uploaded.blobId }?.tags, ["a", "b"])
         // 4
         let file = try await blobs.uploadFile(data: Data("file".utf8), options: BucketBlobUploadOptions(filename: "f.txt"))
@@ -77,7 +77,7 @@ final class BucketBlobsLiveTests: XCTestCase {
         XCTAssertEqual(conflict.0, 409)
         let queuedAfterConflict = await blobs.uploadsAsync()
         XCTAssertTrue(queuedAfterConflict.isEmpty, "a 409 queues nothing")
-        let stored = try await owner.blobBuckets.list(bucketIdOrKey: info.bucketId, limit: 100)
+        let stored = try await owner.blobBuckets.blobs(info.bucketId).list(limit: 100)
         XCTAssertEqual(stored.items.filter { $0.blobId == chosen }.count, 1, "one object stored")
 
         // 5: three blobs page as two and one; get answers the ten fields.
@@ -164,7 +164,7 @@ final class BucketBlobsLiveTests: XCTestCase {
         let batch = try await blobs.deleteBatch(blobIds: [p1.blobId, p2.blobId])
         XCTAssertEqual(batch.deleted, 2)
         XCTAssertEqual(batch.bucketId, info.bucketId)
-        let remaining = try await owner.blobBuckets.list(bucketIdOrKey: info.bucketId, limit: 100).items.map(\.blobId)
+        let remaining = try await owner.blobBuckets.blobs(info.bucketId).list(limit: 100).items.map(\.blobId)
         XCTAssertFalse(remaining.contains(p1.blobId))
         XCTAssertFalse(remaining.contains(p2.blobId))
         client.setNetworkMode(.offline)

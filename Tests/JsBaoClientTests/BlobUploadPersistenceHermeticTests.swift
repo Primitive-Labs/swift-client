@@ -698,6 +698,7 @@ final class BlobUploadPersistenceHermeticTests: XCTestCase {
         let (client1, first, blobId) = try await queuedByFirstClient(path)
         let events = OrderedBlobEvents(client1)
         defer { events.cancel() }
+        let provider = await client1.offlineStore.getStorageProvider()
         await client1.destroy()
         first.hold(nil)
         first.release(SessionUploadServer.created(first.heldRequests[0]))
@@ -707,8 +708,8 @@ final class BlobUploadPersistenceHermeticTests: XCTestCase {
         XCTAssertEqual(rows.record(blobId)?.status, "uploading")
         XCTAssertEqual(rows.bytes["doc-1::\(blobId)"], Self.bytes)
         XCTAssertEqual(events.labels(blobId), [], "nothing is emitted")
-        let reopened = await client1.offlineStore.getStorageProvider()?.isReady()
-        XCTAssertEqual(reopened, false, "no write reopened the closed database")
+        XCTAssertNotNil(provider)
+        XCTAssertEqual(provider?.isReady(), false, "no write reopened the closed database")
         let queued = await client1.blobManager.hasQueuedUpload(blobId)
         XCTAssertTrue(queued, "the queue is unchanged")
     }
@@ -721,13 +722,14 @@ final class BlobUploadPersistenceHermeticTests: XCTestCase {
         let upload = Task { try await client1.documents.blobs(documentId: "doc-1").upload(data: Self.bytes) }
         try await eventually(timeout: 5, description: "the first PUT is held") { first.heldRequests.count == 1 }
         let blobId = P.blobId(of: first.heldRequests[0])
+        let provider = await client1.offlineStore.getStorageProvider()
         await client1.destroy()
         first.hold(nil)
         first.release(SessionUploadServer.created(first.heldRequests[0]))
         _ = try? await within(5, "the upload call") { try await upload.value }
         let rows = try await UploadRows.read(path)
         XCTAssertEqual(rows.record(blobId)?.status, "uploading", "restores pending next launch")
-        let reopened = await client1.offlineStore.getStorageProvider()?.isReady()
-        XCTAssertEqual(reopened, false)
+        XCTAssertNotNil(provider)
+        XCTAssertEqual(provider?.isReady(), false, "no write reopened the closed database")
     }
 }

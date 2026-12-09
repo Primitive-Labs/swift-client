@@ -463,6 +463,7 @@ let allJsBaoEventPayloadTypes: [any JsBaoEventPayload.Type] = [
     Db3ReadyEvent.self,
     Db3RowsEvent.self,
     Db3WriteRefusedEvent.self,
+    Db3WriteDeadlineEvent.self,
     Db3EvictedEvent.self,
     Db3GoneEvent.self,
     Db3ErrorEvent.self,

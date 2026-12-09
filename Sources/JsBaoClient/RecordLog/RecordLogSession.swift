@@ -133,8 +133,9 @@ struct RecordLogSessionTimings: Sendable {
 /// again. The room may hold that id's subscription, and deliver what it queued
 /// on it, for as long.
 ///
-/// `@unchecked Sendable`: both mutable properties, `_opened` and `_stale`, are
-/// read and written only under `lock`, a leaf lock held for the access alone.
+/// `@unchecked Sendable`: its mutable properties, `_opened`, `_stale` and
+/// `_openSentAt`, are read and written only under `lock`, a leaf lock held for
+/// the access alone.
 final class RecordLogWriterHistory: @unchecked Sendable {
     /// A restored store's writer was re-minted while the room still owed
     /// answers to entries sent ahead under its old id.
@@ -150,6 +151,7 @@ final class RecordLogWriterHistory: @unchecked Sendable {
     private let lock = NSLock()
     private var _opened = Set<String>()
     private var _stale: Stale?
+    private var _openSentAt: Int64?
 
     /// The writers a `record.open` was sent for since the room last answered
     /// the own writer's. A first open sends ahead only when none is another
@@ -164,6 +166,17 @@ final class RecordLogWriterHistory: @unchecked Sendable {
     var stale: Stale? {
         get { lock.withLock { _stale } }
         set { lock.withLock { _stale = newValue } }
+    }
+
+    /// When the earliest `record.open` of the document not yet answered on
+    /// the current socket was handed to it (the host's clock, epoch ms), or
+    /// `nil` (#6679). A `record.opened`'s write window claim is anchored on
+    /// it. It outlives a session released, restarted, or closed and opened
+    /// again on the same socket, since a reply to an open such a session sent
+    /// may still arrive there; it is cleared only when the socket is lost.
+    var openSentAt: Int64? {
+        get { lock.withLock { _openSentAt } }
+        set { lock.withLock { _openSentAt = newValue } }
     }
 }
 
@@ -381,6 +394,22 @@ actor RecordLogSession {
     private var ahead: SentAhead?
     /// `record.open` frames sent on this connection; only its first may send frames ahead.
     private var openedOnConnection = 0
+    /// See ``RecordLogWriterHistory/openSentAt``: kept with the document's history, not the session (#6679).
+    private var openSentAt: Int64? {
+        get { history.openSentAt }
+        set { history.openSentAt = newValue }
+    }
+    /// The wire version the room echoed on this connection's last `record.opened`; 0 before one, or when it echoed none.
+    private var roomWire = 0
+    /// The next `ask` a `record.window` carries; never reused within the
+    /// session, so a reply on a new connection to an old ask matches nothing.
+    private var nextAsk = 1
+    /// The `record.window` of this connection not yet answered, with when it was sent, or `nil` (#6679).
+    private var windowAsk: (ask: Int, sentAt: Int64)?
+    /// The last write window claim this connection was given, with its
+    /// request's send time, and whether the store took it; one not taken is
+    /// offered again once the copy may have reached its positions (#6679).
+    private var lastClaim: (offer: RecordLogWriteWindowOffer, taken: Bool)?
     /// Set while the frames sent ahead are flushed: the sender may send before the open completes.
     private var sendingAhead = false
     /// What the document's earlier sessions on this connection id left.
@@ -450,6 +479,10 @@ actor RecordLogSession {
     private var failedReceipts = 0
     /// A load ended aborted or failed during a catch-up: open again once it completes.
     private var reopenAfterCatchUp = false
+    /// An access change asked for a re-handshake while the client could not
+    /// use the network on a socket that stayed open (#6748): it is made at the
+    /// next ``kick()``. A socket loss clears it, since the next open asks anyway.
+    private var restartOwed = false
     /// Counts opens; a wait for another client's replacement opens again only if none was sent since.
     private var opens = 0
     private var replacementTimer: Task<Void, Never>?
@@ -793,6 +826,7 @@ actor RecordLogSession {
         openedOnConnection += 1
         history.opened.insert(current.writer)
         declaredThisOpen = []
+        if openSentAt == nil { openSentAt = host.now() }
         send(.object(open))
         guard sendAhead else { return }
         ahead = SentAhead()
@@ -860,6 +894,7 @@ actor RecordLogSession {
         barrier = true
         openedOnConnection += 1
         history.opened.insert(stale.writer)
+        if openSentAt == nil { openSentAt = host.now() }
         send(.object([
             "type": "record.open",
             "writer": .string(stale.writer),
@@ -894,6 +929,19 @@ actor RecordLogSession {
     /// The socket closed: everything in flight is gone, and the next open starts over.
     func disconnected() {
         guard phase != .closed else { return }
+        stop(socketLost: true)
+        // No reply to an open sent on the lost socket can come (#6679).
+        openSentAt = nil
+    }
+
+    /// The conversation stops: the session goes idle and drops what was in
+    /// flight. On a socket that stays open (`socketLost` false: a re-handshake,
+    /// the room's access refusal) the connection's opens still count, so the
+    /// next open sends nothing ahead of `record.opened`: answers to frames the
+    /// stopped conversation sent may still arrive, and could not be told
+    /// apart from answers to frames sent ahead again (#6748).
+    private func stop(socketLost: Bool) {
+        guard phase != .closed else { return }
         generation += 1
         phase = .idle
         current = nil
@@ -905,7 +953,13 @@ actor RecordLogSession {
         // The next open catches up from the cursor past what they carried.
         offlineFrames = []
         ahead = nil
-        openedOnConnection = 0
+        // The earliest unanswered open's send time is kept here: only
+        // ``disconnected()``, a socket loss, clears it (#6679). On a socket
+        // that stays open an earlier open's reply may still come.
+        if socketLost { openedOnConnection = 0 }
+        roomWire = 0
+        windowAsk = nil
+        lastClaim = nil
         // A re-minted writer's wait outlives the socket: what the old id's
         // subscription queued may be delivered on the next one.
         staleTimer?.cancel()
@@ -925,6 +979,7 @@ actor RecordLogSession {
         queuedLoads = []
         loadInProgress = nil
         reopenAfterCatchUp = false
+        restartOwed = false
         clearGap()
         reportStatus()
     }
@@ -941,14 +996,40 @@ actor RecordLogSession {
     /// from the store's cursor. The caller tells the room it unsubscribed.
     func release() {
         guard phase != .closed else { return }
-        disconnected()
+        // As on a disconnect, but the socket stays open: a reply to an open
+        // sent before may still arrive, so the earliest unanswered open's send
+        // time is kept and a later `record.opened` is anchored no later than
+        // it (#6679).
+        stop(socketLost: true)
         // No answer is coming on this conversation: a caller waiting for one is told.
         binding.releaseAcknowledgementWaiters()
     }
 
+    /// Open the conversation again from the store's cursor (a re-handshake on
+    /// an access change): the session goes idle as on a disconnect and starts
+    /// at once, so the room answers for the user's current access. Unlike
+    /// ``release()``, a confirmed write waiting for the room keeps waiting:
+    /// its entry is sent again on the reopened conversation, which answers it.
+    /// A session with no conversation (idle or closed) is left alone: its
+    /// next open asks the room anyway. Offline on a socket that stays open,
+    /// the frames heard meanwhile wait, and so does the re-handshake: it is
+    /// made once the network may be used again (see ``kick()``). Mirrors
+    /// js-bao's `restart`.
+    func restart() {
+        guard phase != .closed, phase != .idle else { return }
+        guard connected() else {
+            restartOwed = true
+            return
+        }
+        stop(socketLost: false)
+        start()
+    }
+
     /// The document closed: stop, and stop hearing its commits.
     func close() {
-        disconnected()
+        // As on a disconnect, keeping the earliest unanswered open's send
+        // time: the document may open again on the same socket (#6679).
+        stop(socketLost: true)
         phase = .closed
         ownSender = nil
         if let commitToken { binding.removeCommitListener(commitToken) }
@@ -962,9 +1043,15 @@ actor RecordLogSession {
     }
 
     /// The socket may carry frames again: what the room sent meanwhile
-    /// applies, and queued entries leave at the next tick.
+    /// applies, a re-handshake an access change asked for meanwhile is made,
+    /// and queued entries leave at the next tick.
     func kick() {
         applyOfflineFrames()
+        if restartOwed, phase != .closed, phase != .idle, connected() {
+            // Its entries are sent again on the reopened conversation.
+            restart()
+            return
+        }
         ownSender?.kick()
     }
 
@@ -1072,6 +1159,10 @@ actor RecordLogSession {
             attempt("record.epoch") {
                 try binding.setState(notice: (current, frame["next"]?.wholeNumber ?? current + 1, frame["entries"]?.wholeNumber))
             }
+            // A rotation moves the write window on: ask for a new claim (#6679).
+            askWindow()
+        case "record.windowDue": askWindow()
+        case "record.windowed": attempt("record.windowed") { try windowed(frame) }
         case "record.declared":
             host.declared(documentId)
             let refused = (frame["refused"]?.arrayValue ?? []).compactMap(\.stringValue)
@@ -1137,7 +1228,50 @@ actor RecordLogSession {
         }
     }
 
+    /// Ask the room for a new write window claim (#6679): sent only to a room
+    /// that echoed wire version 6 or above on this connection, while the
+    /// document is subscribed and no other ask is unanswered. Its send time
+    /// is what the reply's claim is anchored on.
+    private func askWindow() {
+        guard roomWire >= recordLogWindowWireVersion, windowAsk == nil else { return }
+        guard phase != .idle, phase != .opening, phase != .closed, connected() else { return }
+        let ask = nextAsk
+        nextAsk += 1
+        windowAsk = (ask, host.now())
+        send(.object(["type": "record.window", "ask": .number(Double(ask))]))
+    }
+
+    /// The room's reply to a `record.window`: its claim is offered with the
+    /// matching ask's send time. A reply to no ask of this connection (never
+    /// sent, answered already, or sent on an earlier one) is ignored.
+    private func windowed(_ frame: [String: JSONValue]) throws {
+        guard let asked = windowAsk, frame["ask"]?.wholeNumber == asked.ask else {
+            logger?.debug("[record-log]", documentId, "— record.windowed for an ask this connection has not out; ignored")
+            return
+        }
+        windowAsk = nil
+        // No claim: the room promises nothing now, and the stored deadline stays.
+        guard let claim = RecordLogWriteWindowClaim(json: frame["writesUntil"]) else { return }
+        let offer = RecordLogWriteWindowOffer(claim: claim, sentAt: asked.sentAt)
+        let marks = try binding.setState(writeWindow: offer)
+        lastClaim = (offer, marks.writeUntil == offer.deadline)
+    }
+
+    /// Offer the connection's last claim again when the store does not hold it
+    /// (#6679): it was not taken, or a full replacement taken since cleared it.
+    private func offerClaimAgain() throws {
+        guard let last = lastClaim else { return }
+        // The store is read, not the binding's mirror: a full replacement
+        // clears the deadline without refreshing the mirror.
+        if last.taken, try binding.store.storedWriteUntil() == last.offer.deadline { return }
+        let marks = try binding.setState(writeWindow: last.offer)
+        lastClaim = (last.offer, marks.writeUntil == last.offer.deadline)
+    }
+
     private func opened(_ frame: [String: JSONValue]) throws {
+        // Whatever the reply, it answers the earliest open still out (#6679).
+        let openSentAt = self.openSentAt
+        self.openSentAt = nil
         if history.stale != nil {
             // The old id opened again: everything its stream carried before is in.
             if barrier && phase == .opening { return try endStale() }
@@ -1150,6 +1284,11 @@ actor RecordLogSession {
         }
         takenRetryMs = timings.writerTakenRetryMs
         roomStreams = frame["streams"]?.boolValue == true
+        roomWire = frame["wireVersion"]?.wholeNumber ?? 0
+        // Its write window, to a client at wire version 6, anchored on the open's send time (#6679).
+        let writeWindow = openSentAt.flatMap { sentAt in
+            RecordLogWriteWindowClaim(json: frame["writesUntil"]).map { RecordLogWriteWindowOffer(claim: $0, sentAt: sentAt) }
+        }
         if let version = frame["wireVersion"]?.wholeNumber {
             logger?.debug("[record-log]", documentId, "— the room speaks wire version", version, "; this client", recordLogWireVersion)
         }
@@ -1173,8 +1312,10 @@ actor RecordLogSession {
             // The room says whether the db3 is typed, and by what (#5020).
             type: said,
             // Its head, to a client at wire version 3 (#5221).
-            heard: Self.heard(frame, at: receivedAt)
+            heard: Self.heard(frame, at: receivedAt),
+            writeWindow: writeWindow
         )
+        if let writeWindow { lastClaim = (writeWindow, marks.writeUntil == writeWindow.deadline) }
         lastSeq = frame["lastSeq"]?.wholeNumber ?? 0
         if !current.orphan && lastSeq >= marks.nextSeq {
             // The room judged numbers this writer never minted: the store is an
@@ -1548,6 +1689,8 @@ actor RecordLogSession {
             logUnderivable(underivable)
             reopenAfterCatchUp = true
         }
+        // The copy reached the room's log number: the open's claim may be taken now (#6679).
+        try offerClaimAgain()
         // The watermark is read before the entries. A commit runs outside this
         // actor and writes its entry to the store before its number reaches
         // the marks, so every number at or below `minted` is in `pending`
@@ -1736,6 +1879,8 @@ actor RecordLogSession {
         settleAcknowledged(reply.acknowledged)
         binding.noteSettled(reply)
         watchGap(cursor: reply.cursor, items: items)
+        // Entries answered and the cursor moved: a claim not taken may be now (#6679).
+        try offerClaimAgain()
         return reply.underivable
     }
 
@@ -1804,6 +1949,8 @@ actor RecordLogSession {
         }
         sender?.acknowledged(refusal.seq)
         answered([refusal.seq] + reply.handedBack.map(\.seq))
+        // A hand-back answers entries too: a claim not taken may be now (#6679).
+        try offerClaimAgain()
         let handed = reply.handedBack.filter { !$0.isVoid }
         guard !handed.isEmpty else {
             logger?.debug("[record-log]", documentId, "— refusal of", refusal.seq, "(\(refusal.code)) withdrew nothing new")
@@ -1967,7 +2114,7 @@ actor RecordLogSession {
                 + why
                 + " the document stays readable here, its unsent writes are kept, and nothing more is sent"
         )
-        disconnected()
+        stop(socketLost: false)
         try binding.setState(permission: .some(RecordLogPermission.refused))
         host.syncFailed(documentId, reason)
     }
@@ -1979,13 +2126,20 @@ actor RecordLogSession {
     private func endForType(_ name: String) {
         logger?.debug("[record-log]", documentId, "— its type", name, "is not one this client opens; the session ends (DB3_TYPE_UNKNOWN_TO_CLIENT)")
         typeRefused = true
-        disconnected()
+        // As on a disconnect; the socket stays open (#6679).
+        stop(socketLost: true)
         host.syncFailed(documentId, JsBaoErrorCode.db3TypeUnknownToClient.rawValue)
     }
 
     private func error(_ frame: [String: JSONValue]) throws {
         let code = frame["code"]?.stringValue ?? ""
         let messageType = frame["messageType"]?.stringValue
+        if messageType == "record.window" {
+            // The ask is answered: the next prompt asks again (#6679).
+            logger?.debug("[record-log]", documentId, "— record.window answered", code, ":", frame["message"]?.stringValue ?? "")
+            windowAsk = nil
+            return
+        }
         if code == "DB3_DECLARATION_REFUSED_TYPED" && messageType == "record.declare" {
             // A typed db3's type is its declaration: the room declared nothing
             // and judges every write by the type. The declaration is answered,
@@ -2007,7 +2161,13 @@ actor RecordLogSession {
             "[record-log]", documentId, "—", frame["messageType"]?.stringValue ?? "record frame", "answered", code,
             ":", frame["message"]?.stringValue ?? ""
         )
-        if Self.isAccessRefusal(frame) { return try accessRefused(frame) }
+        if Self.isAccessRefusal(frame) {
+            // An open that sent nothing ahead is answered on `record.open`
+            // first: another frame's refusal now answers a conversation that
+            // stopped before it (#6748), and this open's own answer follows.
+            if phase == .opening, ahead == nil, history.stale == nil, let messageType, messageType != "record.open" { return }
+            return try accessRefused(frame)
+        }
         if history.stale != nil && barrier {
             // The room would not open the old id again: no subscription of it on
             // this connection is left to queue answers on.

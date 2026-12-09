@@ -44,7 +44,7 @@ final class Db3IndexUnknownKindHermeticTests: XCTestCase {
         XCTAssertEqual(members.on, .server)
     }
 
-    // MARK: - Behavior 10
+    // MARK: - Behavior 10 (#6589: the device builds geo since)
 
     /// The room's list as it reaches the device: a scalar entry, a geo entry and an entry of a kind no client knows.
     private static let roomList: [JSONValue] = [
@@ -68,11 +68,14 @@ final class Db3IndexUnknownKindHermeticTests: XCTestCase {
         XCTAssertEqual(entries.map(\.kind.rawValue), ["scalar", "geo", "hologram"])
         try store.syncIndexes(entries)
 
-        XCTAssertEqual(try world.objects(), try scalarOnly.objects(), "the scalar index only")
-        XCTAssertEqual(try store.localIndexes().map(\.name), ["idx_records_place_title"])
+        // The scalar index and the geo index (#6589); nothing for the kind no client knows.
+        let geo = Db3GeoStoreFixture.objectsOf(Db3GeoStoreFixture.table(Self.doc))
+        XCTAssertEqual(
+            Set(try world.objects().map { $0.split(separator: " ").prefix(2).joined(separator: " ") }),
+            Set(try scalarOnly.objects().map { $0.split(separator: " ").prefix(2).joined(separator: " ") } + geo)
+        )
+        XCTAssertEqual(try store.localIndexes().map(\.name), ["idx_geo_place_at", "idx_records_place_title"])
         XCTAssertEqual(try store.localIndexSkips(), [
-            Db3SkippedIndex(name: "idx_geo_place_at", model: "Place", fields: ["at"], kind: .geo, on: .both,
-                            reason: "this client builds no index of kind geo"),
             Db3SkippedIndex(name: "idx_holo_place_at", model: "Place", fields: ["at"], kind: Db3IndexKind(rawValue: "hologram"), on: .device,
                             reason: "this client builds no index of kind hologram"),
         ])
@@ -104,16 +107,16 @@ final class Db3IndexUnknownKindHermeticTests: XCTestCase {
         }
     }
 
-    // MARK: - Behavior 11
+    // MARK: - Behavior 11 (#6589: a geo index registers over a declared geo field since)
 
-    func testAGeoIndexOnALocalOnlyDb3IsRefusedAndNothingIsRecorded() async throws {
+    func testAnIndexOfAKindNoClientBuildsOnALocalOnlyDb3IsRefusedAndNothingIsRecorded() async throws {
         let client = try await localOnly.client(directory: localOnly.directory())
         let transport = RecordingTransport(status: 500, json: "{}")
         let info = try await localOnly.createLocalOnly(client, transport: transport)
         let db3 = Db3API(lifecycle: client._db3Lifecycle, transport: transport, client: client)
         _ = try localOnly.notes(client, info.id)
         let before = try await db3.indexes.list(info.id)
-        for kind in [Db3IndexKind.geo, Db3IndexKind(rawValue: "hologram")] {
+        for kind in [Db3IndexKind(rawValue: "hologram")] {
             let refused = await db3LocalOnlyThrown {
                 _ = try await db3.indexes.register(info.id, Db3IndexRegistration(model: "Note", field: "title", kind: kind))
             }
@@ -121,6 +124,12 @@ final class Db3IndexUnknownKindHermeticTests: XCTestCase {
             XCTAssertEqual(refused?.details?["kind"], .string(kind.rawValue))
             XCTAssertTrue(refused?.message.contains(kind.rawValue) == true, refused?.message ?? "")
         }
+        // A geo index over a field the model declares a string is refused as js-bao refuses it.
+        let geo = await db3LocalOnlyThrown {
+            _ = try await db3.indexes.register(info.id, Db3IndexRegistration(model: "Note", field: "title", kind: .geo))
+        }
+        XCTAssertEqual(geo?.code, .db3IndexInvalid)
+        XCTAssertEqual(geo?.message, #"Note.title is not a geo field: a geo index covers a field the model's declaration gives type "geo""#)
         let after = try await db3.indexes.list(info.id)
         XCTAssertEqual(after, before, "nothing is recorded")
     }

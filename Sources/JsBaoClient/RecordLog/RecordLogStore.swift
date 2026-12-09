@@ -76,6 +76,10 @@ struct RecordLogStoredState: Equatable, Sendable {
     var knownHead: Int? = nil
     /// When ``knownHead`` was heard (epoch ms), or `nil`.
     var knownHeadAt: Int64? = nil
+    /// The copy's write deadline: epoch ms in the device's clock after which
+    /// the server may refuse its offline writes, or `nil` before a claim of
+    /// the room's write window is taken.
+    var writeUntil: Int64? = nil
 
     struct Writer: Equatable, Sendable {
         var writer: String
@@ -165,9 +169,12 @@ struct RecordLogMarks: Equatable, Sendable {
     var knownHead: Int? = nil
     /// When ``knownHead`` was heard (epoch ms), or `nil`.
     var knownHeadAt: Int64? = nil
+    /// The copy's write deadline: see ``RecordLogStoredState/writeUntil``.
+    var writeUntil: Int64? = nil
 
     static func == (a: RecordLogMarks, b: RecordLogMarks) -> Bool {
-        a.typed == b.typed && a.models == b.models && a.knownHead == b.knownHead && a.knownHeadAt == b.knownHeadAt && a.db3Type == b.db3Type && a.declarations == b.declarations
+        a.typed == b.typed && a.models == b.models && a.knownHead == b.knownHead && a.knownHeadAt == b.knownHeadAt
+            && a.writeUntil == b.writeUntil && a.db3Type == b.db3Type && a.declarations == b.declarations
             && a.vectors == b.vectors && a.vectorsKnown == b.vectorsKnown
             && a.enums == b.enums && a.enumsKnown == b.enumsKnown
             && a.cleared == b.cleared && a.clearedKnown == b.clearedKnown
@@ -392,8 +399,9 @@ struct RecordLogLocalIndex: Equatable, Sendable {
     var named: String?
     /// A member index on the one field: its members kept in a table of their own on the device.
     var members: Bool
-    /// What the index is: `.text` for a text index; stored as `kind`
-    /// only then, a member index keeping `members: true`.
+    /// What the index is: stored as `kind` for a text, vector or geo index
+    /// only, a member index keeping `members: true`; a registration stored
+    /// without it reads as before.
     var kind: Db3IndexKind
     /// A text index's options, filled in; stored as `text`.
     var text: RecordLogTextIndexOptions?
@@ -406,7 +414,7 @@ struct RecordLogLocalIndex: Equatable, Sendable {
         ]
         if let named { object["named"] = .string(named) }
         if members { object["members"] = .bool(true) }
-        if kind == .text || kind == .vector { object["kind"] = .string(kind.rawValue) }
+        if kind == .text || kind == .vector || kind == .geo { object["kind"] = .string(kind.rawValue) }
         if let vector { object["vector"] = vector.json }
         if let text {
             object["text"] = .object([
@@ -676,6 +684,26 @@ final class SqlRecordLogTables: RecordLogReceiptTables, RecordLogBatchRowTables,
             "UPDATE record_log_state SET known_head = ?, known_head_at = ? WHERE doc_id = ?",
             [.integer(Int64(head)), .integer(at), doc]
         )
+    }
+
+    func writeUntil() throws -> Int64? {
+        try state()?["write_until"].intValue.map { Int64($0) }
+    }
+
+    func setWriteUntil(_ until: Int64?) throws {
+        try ensureState()
+        try sql.exec("UPDATE record_log_state SET write_until = ? WHERE doc_id = ?", [until.map { .integer($0) } ?? .null, doc])
+    }
+
+    func lowestUnanswered() throws -> (k: Int, e: Int)? {
+        guard let row = try sql.first(
+            """
+            SELECT MIN(CAST(json_extract(entry, '$.k') AS INTEGER)) AS k, MIN(e) AS e
+              FROM record_log_pending WHERE doc_id = ? AND acked IS NULL
+            """,
+            [doc]
+        ), let e = row["e"].intValue else { return nil }
+        return (row["k"].intValue ?? 0, e)
     }
 
     func epochs() throws -> RecordLogEpochs {
@@ -1577,6 +1605,15 @@ final class RecordLogStore: @unchecked Sendable {
         try onConnection { sql in try group.read { try body(sql) } }
     }
 
+    /// Build the geo entries a client from before device geo indexes
+    /// skipped for this db3 (#6589): with such a skip row, one reconcile from
+    /// the cached list, which promotes it and builds it under the device's
+    /// policy, with no connection. A store with none reads one row of its skips.
+    func promoteSkippedGeo() throws {
+        guard try reading({ try RecordLogIndexes.holdsSkippedGeo($0, documentId: documentId) }) else { return }
+        try syncIndexes(nil)
+    }
+
     /// The db3's type entry as stored (#6025), one read: a typed local-only
     /// db3's binding compares it with the one its marks were read from, to
     /// learn of declarations another client of the store installed.
@@ -1603,6 +1640,15 @@ final class RecordLogStore: @unchecked Sendable {
     /// writes and the `$near`'s statement after, so an index list the test
     /// applies here lands where one applied by another task may.
     var vectorEntryReadForTest: (() throws -> Void)?
+
+    /// A test's turn between a geo read's judgement (its index lookups,
+    /// candidate counts and `$geoNear` widening) and its first row statement
+    /// (#6589): a write another connection makes here lands outside the
+    /// read's snapshot, as one another task makes may.
+    var geoJudgedForTest: (() throws -> Void)?
+
+    /// The candidate budget a test reads geo operators under; `nil` reads ``RecordLogGeoSearch/candidateBudget``.
+    var geoCandidateBudgetForTest: Int?
 
     // MARK: - Live
 
@@ -1903,7 +1949,8 @@ final class RecordLogStore: @unchecked Sendable {
                 lastCatchUpAt: state?["last_catch_up_at"].intValue.map { Int64($0) }, staged: try tables.staged(),
                 localOnly: state?["local_only"].intValue == 1,
                 knownHead: state?["known_head"].intValue,
-                knownHeadAt: state?["known_head"].intValue == nil ? nil : state?["known_head_at"].intValue.map { Int64($0) }
+                knownHeadAt: state?["known_head"].intValue == nil ? nil : state?["known_head_at"].intValue.map { Int64($0) },
+                writeUntil: state?["write_until"].intValue.map { Int64($0) }
             )
         }
     }
@@ -2028,6 +2075,12 @@ final class RecordLogStore: @unchecked Sendable {
         try reading { sql in try marksOn(sql) }
     }
 
+    /// The copy's stored write deadline (#6679), read on its own: a full
+    /// replacement clears it without changing a binding's mirrored marks.
+    func storedWriteUntil() throws -> Int64? {
+        try reading { _ in try tables.writeUntil() }
+    }
+
     private func marksOn(_ sql: RecordLogSql) throws -> RecordLogMarks {
         let epochs = try tables.epochs()
         let state = try sql.first("SELECT * FROM record_log_state WHERE doc_id = ?", [doc])
@@ -2074,7 +2127,8 @@ final class RecordLogStore: @unchecked Sendable {
             localTypeUnreadable: local?.unreadable ?? false,
             models: try modelsHeld(sql),
             knownHead: state?["known_head"].intValue,
-            knownHeadAt: state?["known_head"].intValue == nil ? nil : state?["known_head_at"].intValue.map { Int64($0) }
+            knownHeadAt: state?["known_head"].intValue == nil ? nil : state?["known_head_at"].intValue.map { Int64($0) },
+            writeUntil: state?["write_until"].intValue.map { Int64($0) }
         )
     }
 
@@ -2747,8 +2801,13 @@ final class RecordLogStore: @unchecked Sendable {
     /// rolled back, these entries included — a `JsBaoError(.unavailable)`
     /// naming the document, with `details.reason` `"commit-failed"`.
     ///
+    /// With `windowAt` (the write's time, set by a client that enforces the
+    /// write deadline on a copy that is not live), a commit at or past the
+    /// copy's write deadline is refused whole before anything lands (#6679).
+    ///
     /// - Throws: `JsBaoError(.documentEpochBudget)` when both epochs this client
-    ///   may write into are full; nothing of the save lands. A db3 that lives
+    ///   may write into are full, `JsBaoError(.documentOfflineWindowExpired)`
+    ///   at or past the write deadline; nothing of the save lands. A db3 that lives
     ///   only on this device commits through ``commitLocally(_:writer:writes:ts:held:localBuild:)``
     ///   and throws what it throws; in a store holding a member index it then
     ///   gathers statistics once the view has grown past its mark,
@@ -2759,7 +2818,7 @@ final class RecordLogStore: @unchecked Sendable {
     /// that diverged from the installed ones has its writes refused.
     func commitEntries(
         writer: String, writes: [RecordLogWrite],
-        ts: Int64? = nil, listener: RecordLogGroupCommit.Listener? = nil, localBuild: RecordLogLocalType? = nil
+        ts: Int64? = nil, windowAt: Int64? = nil, listener: RecordLogGroupCommit.Listener? = nil, localBuild: RecordLogLocalType? = nil
     ) throws -> RecordLogCommitReply {
         let documentId = documentId
         let heard: RecordLogGroupCommit.Listener? = listener.map { listener in
@@ -2786,6 +2845,7 @@ final class RecordLogStore: @unchecked Sendable {
             }
             return try tables.countingEpochs {
                 let rules = rules(writer)
+                if let windowAt { try rules.windowCheck(documentId: documentId, at: windowAt) }
                 var entries: [RecordLogPendingEntry] = []
                 var refreshed: [RecordLogRecordKey] = []
                 for write in writes {
@@ -3520,7 +3580,7 @@ final class RecordLogStore: @unchecked Sendable {
     func setState(
         writer: String, notice: (current: Int, next: Int?, entries: Int?)? = nil,
         constraints: [RecordLogConstraint]? = nil, permission: String?? = nil, type: RecordLogTypeUpdate? = nil,
-        localOnly: Bool? = nil, heard: RecordLogHeard? = nil
+        localOnly: Bool? = nil, heard: RecordLogHeard? = nil, writeWindow: RecordLogWriteWindowOffer? = nil
     ) throws -> RecordLogMarks {
         try command { sql in
             if let notice { try rules(writer).notice(current: notice.current, next: notice.next, entries: notice.entries) }
@@ -3530,6 +3590,8 @@ final class RecordLogStore: @unchecked Sendable {
             if let localOnly { try tables.setLocalOnly(localOnly) }
             // A `record.opened`'s head (#5221); a command no frame carried records none.
             if let heard { try rules(writer).noteHead(heard) }
+            // A claim of the room's write window (#6679), offered after the rest applied.
+            if let writeWindow { try rules(writer).noteWriteWindow(writeWindow) }
             return try marksOn(sql)
         }
     }
@@ -3979,6 +4041,10 @@ final class RecordLogStore: @unchecked Sendable {
             let dropped = try sql.first(
                 "SELECT COUNT(*) AS n FROM record_log_pending WHERE void = 0 AND acked IS NULL AND doc_id NOT IN \(kept)"
             )?["n"].intValue ?? 0
+            // The geo indexes of the db3s reset go with them, before their rows (#6589).
+            for row in try sql.rows("SELECT DISTINCT doc_id FROM record_log_indexes WHERE kind = 'geo' AND doc_id NOT IN \(kept)") {
+                if let documentId = row["doc_id"].stringValue { try RecordLogIndexes.dropGeoTables(sql, documentId: documentId) }
+            }
             for table in RecordLogSchema.clientTables where table != "record_log_state" {
                 try sql.exec("DELETE FROM \(table) WHERE doc_id NOT IN \(kept)")
             }

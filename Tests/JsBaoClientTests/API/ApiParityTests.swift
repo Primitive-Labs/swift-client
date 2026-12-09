@@ -260,47 +260,50 @@ final class ApiParityTests: XCTestCase {
         XCTAssertTrue(body?["description"] is NSNull)
     }
 
+    // #6254 — the flat bucket blob calls are gone; these paths are the bucket
+    // object's (`blobs(_:)`), built over the same recording transport.
+
     func test_blobBuckets_list_buildsQS() async throws {
         let r = CallRecorder()
-        let api = BlobBucketsAPI(transport: r)
-        _ = try await api.list(bucketIdOrKey: "k", cursor: "c", limit: 10)
-        XCTAssertEqual(r.path, "/blob-buckets/k/blobs?cursor=c&limit=10")
+        let blobs = BlobBucketsAPI(transport: r).blobs("k")
+        _ = try await blobs.list(limit: 10, cursor: "c")
+        XCTAssertEqual(r.method, "GET")
+        XCTAssertEqual(r.path, "/blob-buckets/k/blobs?limit=10&cursor=c")
     }
 
-    func test_blobBuckets_getMetadata_path() async throws {
+    func test_blobBuckets_get_path() async throws {
         let r = CallRecorder()
-        let api = BlobBucketsAPI(transport: r)
+        let blobs = BlobBucketsAPI(transport: r).blobs("k")
         r.response = [
             "blobId": "b1", "bucketId": "k", "numBytes": 12, "tags": [String](),
         ]
-        _ = try await api.getMetadata(bucketIdOrKey: "k", blobId: "b1")
+        _ = try await blobs.get(blobId: "b1")
         // #6244 — the metadata is the bare blob path, as a db3 blob's is.
+        XCTAssertEqual(r.method, "GET")
         XCTAssertEqual(r.path, "/blob-buckets/k/blobs/b1")
     }
 
     func test_blobBuckets_delete_DELETE() async throws {
         let r = CallRecorder()
-        let api = BlobBucketsAPI(transport: r)
+        let blobs = BlobBucketsAPI(transport: r).blobs("k")
         r.response = ["deleted": true]
-        _ = try await api.delete(bucketIdOrKey: "k", blobId: "b1")
+        let result = try await blobs.delete(blobId: "b1")
         XCTAssertEqual(r.method, "DELETE")
         XCTAssertEqual(r.path, "/blob-buckets/k/blobs/b1")
+        XCTAssertTrue(result.deleted)
     }
 
-    // Batch delete overload (#1494 / parity with #1455). POSTs to
-    // `.../blobs/delete` with `{ blobIds }`, decodes `{ deleted, blobIds,
-    // bucketId }`.
+    // Batch delete (#1494 / parity with #1455). POSTs to `.../blobs/delete`
+    // with `{ blobIds }`, decodes `{ deleted, blobIds, bucketId }`.
     func test_blobBuckets_deleteBatch_POST() async throws {
         let r = CallRecorder()
-        let api = BlobBucketsAPI(transport: r)
+        let blobs = BlobBucketsAPI(transport: r).blobs("k")
         r.response = [
             "deleted": 3,
             "blobIds": ["b1", "b2", "b3"],
             "bucketId": "k",
         ]
-        let result = try await api.delete(
-            bucketIdOrKey: "k", blobIds: ["b1", "b2", "b3"]
-        )
+        let result = try await blobs.deleteBatch(blobIds: ["b1", "b2", "b3"])
         XCTAssertEqual(r.method, "POST")
         XCTAssertEqual(r.path, "/blob-buckets/k/blobs/delete")
         // Body carries the ids under `blobIds`, in order.
@@ -316,9 +319,9 @@ final class ApiParityTests: XCTestCase {
     // path), matching how the single-blob and other bucket paths escape it.
     func test_blobBuckets_deleteBatch_encodesBucket() async throws {
         let r = CallRecorder()
-        let api = BlobBucketsAPI(transport: r)
+        let blobs = BlobBucketsAPI(transport: r).blobs("a b")
         r.response = ["deleted": 1, "blobIds": ["b1"], "bucketId": "a b"]
-        _ = try await api.delete(bucketIdOrKey: "a b", blobIds: ["b1"])
+        _ = try await blobs.deleteBatch(blobIds: ["b1"])
         XCTAssertEqual(r.path, "/blob-buckets/a%20b/blobs/delete")
     }
 
@@ -326,9 +329,9 @@ final class ApiParityTests: XCTestCase {
     // 200 no-op returning `{ deleted: 0, blobIds: [] }`).
     func test_blobBuckets_deleteBatch_emptyArray() async throws {
         let r = CallRecorder()
-        let api = BlobBucketsAPI(transport: r)
+        let blobs = BlobBucketsAPI(transport: r).blobs("k")
         r.response = ["deleted": 0, "blobIds": [String](), "bucketId": "k"]
-        let result = try await api.delete(bucketIdOrKey: "k", blobIds: [])
+        let result = try await blobs.deleteBatch(blobIds: [])
         XCTAssertEqual(r.method, "POST")
         XCTAssertEqual(r.path, "/blob-buckets/k/blobs/delete")
         let body = r.body as? [String: Any]
@@ -337,16 +340,18 @@ final class ApiParityTests: XCTestCase {
         XCTAssertEqual(result.blobIds, [])
     }
 
-    func test_blobBuckets_signedUrl_POSTwithExpires() async throws {
+    func test_blobBuckets_signedUrls_POSTwithExpires() async throws {
         let r = CallRecorder()
-        let api = BlobBucketsAPI(transport: r)
+        let blobs = BlobBucketsAPI(transport: r).blobs("k")
         r.response = [
-            "url": "https://example.com/signed", "token": "tok",
-            "expiresAt": 1735689600, "expiresInSeconds": 60,
+            "items": [["blobId": "b1", "url": "https://example.com/signed", "token": "tok"]],
+            "missing": [String](), "expiresAt": 1735689600, "expiresInSeconds": 60,
         ]
-        _ = try await api.getSignedUrl(bucketIdOrKey: "k", blobId: "b1", expiresInSeconds: 60)
-        XCTAssertEqual(r.path, "/blob-buckets/k/blobs/b1/signed-url")
+        _ = try await blobs.getSignedUrls(blobIds: ["b1"], expiresInSeconds: 60)
+        XCTAssertEqual(r.method, "POST")
+        XCTAssertEqual(r.path, "/blob-buckets/k/blobs/signed-urls")
         let body = r.body as? [String: Any]
+        XCTAssertEqual(body?["blobIds"] as? [String], ["b1"])
         XCTAssertEqual(body?["expiresInSeconds"] as? Int, 60)
     }
 

@@ -68,6 +68,10 @@ public struct Db3StoredEntry: Sendable, Equatable {
     /// that lives only on this device.
     /// - Stability: beta
     public internal(set) var type: String? = nil
+    /// When the copy's offline writes may start being refused, under the
+    /// rules of ``Db3State/offlineWrites``; `nil` when no deadline applies.
+    /// - Stability: beta
+    public internal(set) var offlineWrites: Db3OfflineWrites? = nil
 
     public init(
         id: String, rows: Int, cursor: Int, pendingWrites: Int, lastSyncAt: Date?, resident: Bool, localOnly: Bool = false,
@@ -90,6 +94,8 @@ public enum Db3SubscriptionEvent: Sendable {
     case ready(Db3ReadyEvent)
     case rows(Db3RowsEvent)
     case writeRefused(Db3WriteRefusedEvent)
+    /// The copy is near its write deadline, or past it (`Db3WriteDeadlineEvent`).
+    case writeDeadline(Db3WriteDeadlineEvent)
     case evicted(Db3EvictedEvent)
     case gone(Db3GoneEvent)
     case error(Db3ErrorEvent)
@@ -170,7 +176,10 @@ public final class Db3Subscription: @unchecked Sendable {
     /// Returns when the db3 is first `live` after this subscribe. Throws
     /// `DB3_READY_TIMEOUT` (no progress within `readyTimeout`),
     /// `DB3_ACCESS_REFUSED` (the room refused access), `DB3_DISPOSED` (the
-    /// subscription ended first) or `NOT_A_DB3` (the id is not a db3). A
+    /// subscription ended first) or `NOT_A_DB3` (the id is not a db3). For a
+    /// db3 created on this device whose create the server refused, it throws
+    /// the refusal's code at once (`DB3_CREATE_ROLE_REQUIRED`, for one), with
+    /// the db3 in `details["db3Id"]`. A
     /// `DB3_DISPOSED` error says why in `details["reason"]`: `disposed`
     /// (`dispose()`), `destroyed` (the client was destroyed), `closed` (a
     /// document door closed the db3), `evicted` (its local copy was removed)
@@ -313,6 +322,8 @@ public final class Db3API: @unchecked Sendable {
     /// The client's upload queue and local blob copies, which `blobs(_:)`
     /// reaches the db3's blobs through.
     private let blobManager: BlobManager
+    /// The sender behind `uploadSigned(url:data:contentType:)`.
+    let signedUploads: SignedUploadSender
 
     /// `blobManager` is the client's; without one, `blobs(_:)` uses a
     /// manager of this transport alone, with no storage.
@@ -320,7 +331,9 @@ public final class Db3API: @unchecked Sendable {
         self.lifecycle = lifecycle
         self.transport = transport
         self.client = client
-        self.blobManager = blobManager ?? BlobManager(logger: createLogger(level: .error, scope: "db3"), transport: transport)
+        let blobManager = blobManager ?? BlobManager(logger: createLogger(level: .error, scope: "db3"), transport: transport)
+        self.blobManager = blobManager
+        self.signedUploads = SignedUploadSender(transport: transport, blobManager: blobManager)
         let awaitCreate: @Sendable (String) async throws -> Void = { [weak client] db3Id in
             try await client?.awaitPendingDb3Create(db3Id)
         }
@@ -1359,6 +1372,34 @@ public final class Db3API: @unchecked Sendable {
         }
     }
 
+    /// Upload one file to a db3's signed upload URL, which a server function
+    /// minted with `ctx.api.db3.blobs.signedUploadUrl`. The URL is the only
+    /// credential: the request carries no `Authorization` header, so a client
+    /// with no session uploads the same way a signed-in one does. A URL
+    /// accepts one upload, of its media type and size, before it expires.
+    ///
+    /// Sent at once and never queued: with networking not allowed it throws
+    /// `JsBaoError` `.offline` and sends nothing, so the URL can be used once
+    /// the client is online. A string that is not an absolute http(s) URL
+    /// throws `.invalidArgument` before anything is sent. A refusal throws
+    /// `HttpError` with the server's status and `serverCode`
+    /// (`SIGNED_UPLOAD_ALREADY_USED`, `SIGNED_UPLOAD_EXPIRED`,
+    /// `SIGNED_UPLOAD_TARGET_GONE`, …); a request that never reaches the
+    /// server throws `JsBaoNetworkError`.
+    ///
+    /// ```swift
+    /// let result = try await client.db3.uploadSigned(url: minted.url, data: pdf)
+    /// print(result.blobId)
+    /// ```
+    /// - Parameters:
+    ///   - url: The `url` the mint answered.
+    ///   - data: The file's bytes.
+    ///   - contentType: The `Content-Type` to send, if not the URL's own.
+    /// - Stability: beta
+    public func uploadSigned(url: String, data: Data, contentType: String? = nil) async throws -> Db3SignedUploadResult {
+        try await signedUploads.upload(url: url, data: data, contentType: contentType, requireBucket: false)
+    }
+
     /// Remove or restore the owner row of a db3 a user holds, while they stay
     /// its custodian. An app owner or admin only.
     ///
@@ -1732,10 +1773,25 @@ public struct Db3LocalIndex: Sendable, Equatable {
     /// not built.
     /// - Stability: beta
     public let mode: Db3LocalIndexMode?
+    /// A built geo index's rows of its model this device holds that it
+    /// leaves out: `null`, absent, and values that are not a point, 0
+    /// included, counted when the status is read. `nil` on a geo index that
+    /// is not built and on every other kind.
+    /// - Stability: beta
+    public let skipped: Int?
 
     public init(
         name: String, model: String, fields: [String], kind: Db3IndexKind, on: Db3IndexPlacement, status: Db3LocalIndexStatus,
         reason: String? = nil, mode: Db3LocalIndexMode? = nil
+    ) {
+        self.init(name: name, model: model, fields: fields, kind: kind, on: on, status: status, reason: reason, mode: mode, skipped: nil)
+    }
+
+    /// A status with the rows a built geo index leaves out (`skipped`).
+    /// - Stability: beta
+    public init(
+        name: String, model: String, fields: [String], kind: Db3IndexKind, on: Db3IndexPlacement, status: Db3LocalIndexStatus,
+        reason: String? = nil, mode: Db3LocalIndexMode? = nil, skipped: Int?
     ) {
         self.name = name
         self.model = model
@@ -1745,6 +1801,7 @@ public struct Db3LocalIndex: Sendable, Equatable {
         self.status = status
         self.reason = reason
         self.mode = mode
+        self.skipped = skipped
     }
 }
 

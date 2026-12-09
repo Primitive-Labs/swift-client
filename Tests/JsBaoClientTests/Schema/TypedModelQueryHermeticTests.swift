@@ -41,6 +41,7 @@ final class TypedModelQueryHermeticTests: XCTestCase {
             (f.createdAt.gte("2026-01-01"), ["createdAt": ["$gte": "2026-01-01"]]),
             (f.id.in(["t1"]), ["id": ["$in": ["t1"]]]),
             (f.tags.contains("red"), ["tags": ["$contains": "red"]]),
+            (f.tags.notContains("red"), ["tags": ["$notContains": "red"]]),
             (f.tags.all(["red", "blue"]), ["tags": ["$all": ["red", "blue"]]]),
             (f.tags.size(2), ["tags": ["$size": 2]]),
             (f.tags.size(.gt(1)), ["tags": ["$size": ["$gt": 1]]]),

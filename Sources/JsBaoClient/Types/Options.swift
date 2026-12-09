@@ -48,6 +48,15 @@ public struct JsBaoClientOptions: Sendable {
     /// 31 lowercase letters, digits or hyphens. An illegal value stops
     /// construction.
     public let platform: String?
+    /// What a write to a db3 copy that is not live does once the copy's
+    /// write deadline (``Db3State/offlineWrites``) has passed: `.enforce`
+    /// (the default) fails it with `DOCUMENT_OFFLINE_WINDOW_EXPIRED` before
+    /// anything changes on the device; `.report` applies it as before, for
+    /// the server to judge at reconnect. The state and event report either way.
+    public let offlineWriteDeadline: Db3OfflineWriteDeadline
+    /// How long before a copy's write deadline `Db3WriteDeadlineEvent`
+    /// announces it `approaching`, in seconds: 24 hours by default.
+    public let offlineWriteDeadlineLead: TimeInterval
 
     public init(
         apiUrl: String,
@@ -68,7 +77,9 @@ public struct JsBaoClientOptions: Sendable {
         analyticsAutoEvents: AnalyticsAutoEventsConfig = AnalyticsAutoEventsConfig(),
         deviceIndexes: Db3DeviceIndexes = .all,
         appVersion: String? = nil,
-        platform: String? = nil
+        platform: String? = nil,
+        offlineWriteDeadline: Db3OfflineWriteDeadline = .enforce,
+        offlineWriteDeadlineLead: TimeInterval = 24 * 60 * 60
     ) {
         self.apiUrl = apiUrl
         self.wsUrl = wsUrl
@@ -89,7 +100,18 @@ public struct JsBaoClientOptions: Sendable {
         self.deviceIndexes = deviceIndexes
         self.appVersion = appVersion
         self.platform = platform
+        self.offlineWriteDeadline = offlineWriteDeadline
+        self.offlineWriteDeadlineLead = offlineWriteDeadlineLead
     }
+}
+
+/// What a write to a db3 copy that is not live does once its write deadline
+/// has passed (``JsBaoClientOptions/offlineWriteDeadline``).
+public enum Db3OfflineWriteDeadline: String, Sendable, Equatable {
+    /// Fail the write with `DOCUMENT_OFFLINE_WINDOW_EXPIRED` before anything changes on the device.
+    case enforce
+    /// Apply the write as before; the server judges it at reconnect.
+    case report
 }
 
 // MARK: - Analytics Auto-Events Config (#963)

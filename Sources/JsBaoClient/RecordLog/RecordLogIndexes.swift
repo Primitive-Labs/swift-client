@@ -908,10 +908,13 @@ enum RecordLogIndexes {
 
     /// Every cached row with its device's verdict and its db3's local-only
     /// mark, `filter` narrowing them (`i.` the cache).
-    static func cachedRows(_ sql: RecordLogSql, _ filter: String = "", _ bindings: [Format2SqlValue] = []) throws -> [Format2SqlRow] {
+    ///
+    /// - Parameter geo: Read the cache's `geo` pointer too (#6589); left out
+    ///   otherwise, so a read that needs no geo index runs the statement it ran before.
+    static func cachedRows(_ sql: RecordLogSql, _ filter: String = "", _ bindings: [Format2SqlValue] = [], geo: Bool = false) throws -> [Format2SqlRow] {
         try sql.rows(
             """
-            SELECT i.doc_id, i.model, i.fields, i.kind, i.is_unique, i.room_name, i.members, i.text, i.vector, i.options, p.verdict, s.local_only
+            SELECT i.doc_id, i.model, i.fields, i.kind, i.is_unique, i.room_name, i.members, i.text, i.vector, i.options\(geo ? ", i.geo" : ""), p.verdict, s.local_only
               FROM record_log_indexes i
               LEFT JOIN record_log_index_policy p ON p.doc_id = i.doc_id AND p.model = i.model AND p.fields = i.fields AND p.kind = i.kind
               LEFT JOIN record_log_state s ON s.doc_id = i.doc_id
@@ -974,7 +977,12 @@ enum RecordLogIndexes {
         var dropped = 0
         var rebuilding: [String: String] = [:]
         try transaction { sql in
-            if let entries { try replace(sql, documentId: documentId, entries, logger: logger) }
+            if let entries {
+                try replace(sql, documentId: documentId, entries, logger: logger)
+            } else {
+                // A store an earlier client left with geo entries skipped builds them now (#6589).
+                try promoteSkippedGeo(sql, documentId: documentId, logger: logger)
+            }
             (dropped, rebuilding) = try dropUnwanted(sql, deviceIndexes)
         }
         let built = try buildWanted(deviceIndexes: deviceIndexes, rebuilding: rebuilding, logger: logger, transaction: transaction)
@@ -993,7 +1001,7 @@ enum RecordLogIndexes {
     /// field (warned about); a vector entry over other than one field; a text
     /// entry whose options do not parse (warned about); an entry on `id` alone;
     /// a member entry over other than one field.
-    private static func skipReason(_ entry: RecordLogIndexEntry, localOnly: Bool, documentId: String, logger: Logger?) -> String? {
+    static func skipReason(_ entry: RecordLogIndexEntry, localOnly: Bool, documentId: String, logger: Logger?) -> String? {
         // A synced db3's store builds the entries placed on devices (#5220, #5223).
         if !localOnly && entry.on == .server { return skipServerOnly }
         if let refusal = unusable(entry) {
@@ -1001,6 +1009,10 @@ enum RecordLogIndexes {
             return refusal
         }
         switch entry.kind {
+        case .geo:
+            if entry.fields.count == 1 { return nil }
+            logger?.warn("[record-log] \(documentId): geo index '\(entry.name)' skipped: a geo index covers one field; geo queries on it are refused.")
+            return "a geo index covers one field"
         case .vector:
             return entry.fields.count == 1 ? nil : "a vector index covers one field"
         case .text:
@@ -1016,7 +1028,7 @@ enum RecordLogIndexes {
             if entry.kind == .members && entry.fields.count != 1 { return "a member index covers one field" }
             return nil
         default:
-            // `geo` until the device builds geo indexes, and any kind this client does not know.
+            // A kind this client does not know.
             return skipKind(entry.kind)
         }
     }
@@ -1040,13 +1052,14 @@ enum RecordLogIndexes {
     private static func replace(_ sql: RecordLogSql, documentId: String, _ entries: [RecordLogIndexEntry], logger: Logger?) throws {
         let localOnly = try sql.first("SELECT local_only FROM record_log_state WHERE doc_id = ?", [.text(documentId)])?["local_only"].intValue == 1
         // What each entry's row held before: its table (kept while the device holds it) and why it was not built.
-        var previous: [String: (members: String?, text: String?, vector: String?, unbuilt: String?, options: [String: JSONValue])] = [:]
+        var previous: [String: (members: String?, text: String?, vector: String?, geo: String?, unbuilt: String?, options: [String: JSONValue])] = [:]
         for row in try sql.rows(
-            "SELECT model, fields, kind, members, text, vector, options FROM record_log_indexes WHERE doc_id = ?", [.text(documentId)]
+            "SELECT model, fields, kind, members, text, vector, geo, options FROM record_log_indexes WHERE doc_id = ?", [.text(documentId)]
         ) {
             let options = optionsOf(row)
             previous[identity(row["model"].stringValue ?? "", row["fields"].stringValue ?? "", row["kind"].stringValue ?? "")] = (
-                row["members"].stringValue, row["text"].stringValue, row["vector"].stringValue, options["unbuilt"]?.stringValue, options
+                row["members"].stringValue, row["text"].stringValue, row["vector"].stringValue, row["geo"].stringValue,
+                options["unbuilt"]?.stringValue, options
             )
         }
         try sql.exec("DELETE FROM record_log_indexes WHERE doc_id = ?", [.text(documentId)])
@@ -1064,6 +1077,12 @@ enum RecordLogIndexes {
             let fields = Format2SqlValue.text(fieldsText)
             let before = previous[identity(entry.model, fieldsText, entry.kind.rawValue)]
             switch entry.kind {
+            case .geo:
+                // Its table kept from the row before, as is why it is not built (#6589).
+                try cacheGeoRow(
+                    sql, documentId: documentId, name: entry.name, model: entry.model, fields: entry.fields, on: localOnly ? .device : entry.on,
+                    geo: before?.geo, unbuilt: before?.unbuilt
+                )
             case .vector:
                 // The listing's facts, replaced; the device's state, kept (#5230).
                 let vector = RecordLogVectorOptions(cached: entry.vector)
@@ -1280,6 +1299,9 @@ enum RecordLogIndexes {
             if !rebuilt.contains(table) { dropped += 1 }
         }
         dropped += try dropUnwantedVectors(sql, deviceIndexes)
+        let geos = try dropUnwantedGeos(sql, deviceIndexes)
+        dropped += geos.dropped
+        rebuilding.merge(geos.rebuilding) { first, _ in first }
         return (dropped, rebuilding)
     }
 
@@ -1294,6 +1316,7 @@ enum RecordLogIndexes {
         case "members": return "membership queries on its field scan, every query answers."
         case "text": return "$search on it is refused, every other query answers."
         case "vector": return "$near on it is refused, every other query answers."
+        case "geo": return "$geoWithin and $geoNear on it are refused, every other query answers."
         default: return "queries on its fields scan, every query answers."
         }
     }
@@ -1323,6 +1346,7 @@ enum RecordLogIndexes {
         case members(Format2SqlRow)
         case text(Format2SqlRow)
         case vector(Format2SqlRow)
+        case geo(Format2SqlRow)
     }
 
     /// The build half of a reconcile: each index to build that the
@@ -1347,6 +1371,7 @@ enum RecordLogIndexes {
             for row in try cachedRows(sql, "WHERE i.kind = 'vector' AND i.vector IS NULL") where disposition(row, deviceIndexes) == .build {
                 builds.append(.vector(row))
             }
+            for row in try geoBuilds(sql, deviceIndexes) { builds.append(.geo(row)) }
         }
         var created = 0
         var members = 0
@@ -1464,6 +1489,8 @@ enum RecordLogIndexes {
                 }
             case .vector(let row):
                 if try buildVector(row, logger: logger, transaction: transaction) { created += 1 }
+            case .geo(let row):
+                if buildGeo(row, rebuilding: rebuilding, logger: logger, transaction: transaction) { created += 1 }
             }
         }
         return (created, members)
@@ -1569,8 +1596,8 @@ extension RecordLogIndexes {
         func taken(_ name: String) throws -> Bool {
             try sql.first("SELECT 1 AS hit FROM sqlite_master WHERE name = ? COLLATE NOCASE", [.text(name)]) != nil
                 || sql.first(
-                    "SELECT 1 AS hit FROM record_log_indexes WHERE members = ? COLLATE NOCASE OR text = ? COLLATE NOCASE OR vector = ? COLLATE NOCASE",
-                    [.text(name), .text(name), .text(name)]
+                    "SELECT 1 AS hit FROM record_log_indexes WHERE members = ? COLLATE NOCASE OR text = ? COLLATE NOCASE OR vector = ? COLLATE NOCASE OR geo = ? COLLATE NOCASE",
+                    [.text(name), .text(name), .text(name), .text(name)]
                 ) != nil
                 || previous.values.contains { $0.lowercased() == name.lowercased() }
         }
@@ -1642,6 +1669,7 @@ extension RecordLogIndexes {
                 if let table = row["vector"].stringValue { try dropVectorTables(sql, table) }
             }
         }
+        if columns.contains("geo") { try dropGeoTables(sql, documentId: documentId) }
     }
 
     /// The table a member index on `model.field` is kept in on this device,
@@ -1902,6 +1930,8 @@ extension RecordLogIndexes {
         var texts: Set<String>
         /// A flat table with its triggers, and each ANN table beside one.
         var vectors: Set<String>
+        /// An R*Tree with its three triggers.
+        var geos: Set<String>
     }
 
     private static func held(_ sql: RecordLogSql) throws -> Held {
@@ -1917,12 +1947,12 @@ extension RecordLogIndexes {
         }
         return Held(
             definitions: try heldDefinitions(sql), memberTables: Set(try familyNames(sql, "table")),
-            memberTriggers: Set(try familyNames(sql, "trigger")), texts: Set(texts), vectors: vectors
+            memberTriggers: Set(try familyNames(sql, "trigger")), texts: Set(texts), vectors: vectors, geos: try heldGeos(sql)
         )
     }
 
     /// How `row`'s index stands on this device, given what the store holds.
-    private static func status(_ row: Format2SqlRow, _ deviceIndexes: Db3DeviceIndexes, held: Held) -> Db3LocalIndex {
+    private static func status(_ row: Format2SqlRow, _ deviceIndexes: Db3DeviceIndexes, held: Held, sql: RecordLogSql) throws -> Db3LocalIndex {
         let kind = row["kind"].stringValue.map(Db3IndexKind.init(rawValue:)) ?? .scalar
         let model = row["model"].stringValue ?? ""
         let fields = fieldsOf(row)
@@ -1941,7 +1971,15 @@ extension RecordLogIndexes {
         case .members: built = row["members"].stringValue.map { memberTableHeld(held.memberTables, held.memberTriggers, $0) } ?? false
         case .text: built = unbuilt == nil && (row["text"].stringValue.map { held.texts.contains($0) } ?? false)
         case .vector: built = unbuilt == nil && (row["vector"].stringValue.map { held.vectors.contains($0) } ?? false)
+        case .geo: built = unbuilt == nil && (row["geo"].stringValue.map { held.geos.contains($0) } ?? false)
         default: built = false
+        }
+        if built, kind == .geo, let table = row["geo"].stringValue {
+            // The rows of its model this device holds that it leaves out, counted now (#6589).
+            return Db3LocalIndex(
+                name: row["room_name"].stringValue ?? "", model: model, fields: fields, kind: kind, on: placement(row), status: .built, reason: nil,
+                mode: nil, skipped: try geoSkipped(sql, table: table, documentId: row["doc_id"].stringValue ?? "", model: model)
+            )
         }
         if built, kind == .vector, let flat = row["vector"].stringValue {
             // How it answers `$near` now (#5230): from its ANN table once a model's fill finished.
@@ -1966,9 +2004,9 @@ extension RecordLogIndexes {
     /// reconcile.
     static func statuses(_ sql: RecordLogSql, documentId: String, deviceIndexes: Db3DeviceIndexes) throws -> [Db3LocalIndex] {
         let held = try held(sql)
-        return try cachedRows(sql, "WHERE i.doc_id = ?", [.text(documentId)])
+        return try cachedRows(sql, "WHERE i.doc_id = ?", [.text(documentId)], geo: true)
             .filter { placement($0) != .server }
-            .map { status($0, deviceIndexes, held: held) }
+            .map { try status($0, deviceIndexes, held: held, sql: sql) }
             .sorted { Array($0.name.utf8).lexicographicallyPrecedes(Array($1.name.utf8)) }
     }
 
@@ -1994,7 +2032,7 @@ extension RecordLogIndexes {
     /// `.db3IndexNotFound` (`details.index`), a db3 that lives only here
     /// `.db3LocalOnly` (its indexes are registered and dropped on the device).
     private static func placedRow(_ sql: RecordLogSql, documentId: String, name: String) throws -> Format2SqlRow {
-        guard let row = try cachedRows(sql, "WHERE i.doc_id = ? AND i.room_name = ?", [.text(documentId), .text(name)]).first else {
+        guard let row = try cachedRows(sql, "WHERE i.doc_id = ? AND i.room_name = ?", [.text(documentId), .text(name)], geo: true).first else {
             throw JsBaoError(
                 code: .db3IndexNotFound,
                 message: "\(documentId) has no index named \(name) placed on this device: client.db3.indexes.local(db3Id) lists the indexes placed here",
@@ -2018,13 +2056,14 @@ extension RecordLogIndexes {
     static func namedIndex(
         _ sql: RecordLogSql, documentId: String, name: String, deviceIndexes: Db3DeviceIndexes
     ) throws -> (status: Db3LocalIndex, object: String?)? {
-        guard let row = try cachedRows(sql, "WHERE i.doc_id = ? AND i.room_name = ?", [.text(documentId), .text(name)]).first else { return nil }
+        guard let row = try cachedRows(sql, "WHERE i.doc_id = ? AND i.room_name = ?", [.text(documentId), .text(name)], geo: true).first else { return nil }
         let held = try held(sql)
-        let status = status(row, deviceIndexes, held: held)
+        let status = try status(row, deviceIndexes, held: held, sql: sql)
         guard status.status == .built else { return (status, nil) }
         switch status.kind {
         case .scalar: return (status, held.definitions[definition("record_log_view", status.model, status.fields)])
         case .members: return (status, row["members"].stringValue)
+        case .geo: return (status, row["geo"].stringValue)
         default: return (status, nil)
         }
     }
@@ -2037,12 +2076,12 @@ extension RecordLogIndexes {
     static func registryNames(_ sql: RecordLogSql, documentId: String) throws -> [String: String] {
         let held = try heldDefinitions(sql)
         var names: [String: String] = [:]
-        for row in try cachedRows(sql, "WHERE i.doc_id = ?", [.text(documentId)]) {
+        for row in try cachedRows(sql, "WHERE i.doc_id = ?", [.text(documentId)], geo: true) {
             let name = row["room_name"].stringValue ?? ""
             if row["kind"].stringValue == "scalar", let object = held[definition("record_log_view", row["model"].stringValue ?? "", fieldsOf(row))] {
                 names[object] = name
             }
-            for column in ["members", "text", "vector"] {
+            for column in ["members", "text", "vector", "geo"] {
                 guard let table = row[column].stringValue else { continue }
                 names[table] = name
                 if column == "vector" { names[RecordLogVectorIndex.annTable(table)] = name }
@@ -2061,7 +2100,7 @@ extension RecordLogIndexes {
 
     /// The status of `name` in `documentId`'s list.
     static func status(_ sql: RecordLogSql, documentId: String, name: String, deviceIndexes: Db3DeviceIndexes) throws -> Db3LocalIndex {
-        status(try placedRow(sql, documentId: documentId, name: name), deviceIndexes, held: try held(sql))
+        try status(try placedRow(sql, documentId: documentId, name: name), deviceIndexes, held: try held(sql), sql: sql)
     }
 
     /// The verdict this device holds for `name` (`declined`, `accepted` or none),
