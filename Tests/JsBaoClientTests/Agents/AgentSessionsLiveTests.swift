@@ -631,18 +631,20 @@ final class AgentSessionsLiveTests: XCTestCase {
         let watching = try await h.open(viewerC, s)
         let view = try await h.open(partC, s)
 
+        // Each sync wait below allows 90 s: on a dev server shared with other suites a row
+        // can take longer than 30 s to reach a view, and the test asserts order, not latency.
         // Edge 31: another author's row carries the same client message id.
         let shared = "shared-\(h.stamp)"
         let theirs = try await ownerC.agents.sessions.send(
             sessionId: s.sessionId, body: AgentSessionSendBody(text: "Owner first.", clientMessageId: shared)
         )
-        try await h.poll(timeout: 30, "their row syncs") { view.syncedMessages.contains { $0.messageId == theirs.messageId } }
+        try await h.poll(timeout: 90, "their row syncs") { view.syncedMessages.contains { $0.messageId == theirs.messageId } }
         try await h.settled(s)
         let snapshots = Recorder<(pending: Int, synced: Set<String>)>()
         view.onChange { [view] in snapshots.append((view.pendingMessages.count, Set(view.syncedMessages.map(\.messageId)))) }
         let mine = try await view.send(text: "Mine, same id.", clientMessageId: shared)
         XCTAssertNotEqual(mine.messageId, theirs.messageId)
-        try await h.poll(timeout: 30, "my row replaces my entry") {
+        try await h.poll(timeout: 90, "my row replaces my entry") {
             view.pendingMessages.isEmpty && view.syncedMessages.contains { $0.messageId == mine.messageId }
         }
         for snapshot in snapshots.all where snapshot.pending == 0 {
@@ -651,7 +653,7 @@ final class AgentSessionsLiveTests: XCTestCase {
         try await h.settled(s)
 
         // Edge 32: the viewer's view saw the turn's rows, and its socket stayed up.
-        try await h.poll(timeout: 30, "the viewer sees the reply") {
+        try await h.poll(timeout: 90, "the viewer sees the reply") {
             watching.syncedMessages.contains { $0.message.authorKind == .agent && $0.message.turnId == mine.turnId }
         }
         XCTAssertTrue(viewerC.isConnected, "no write refusal closed the viewer's socket")

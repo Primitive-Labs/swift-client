@@ -69,6 +69,9 @@ final class RoleSurfacesHermeticTests: XCTestCase {
 
     // MARK: - Behavior 2: the group's lists by id
 
+    /// Also pins the group document and database listings, deprecated with
+    /// their families (#7044).
+    @available(*, deprecated)
     func testListsAddressTheGroupById() async throws {
         let (api, transport) = groups("""
         {"items":[{"userId":"u1","role":"owner","addedAt":"2026-01-01T00:00:00Z","addedBy":"u1"},

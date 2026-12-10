@@ -46,6 +46,8 @@ final class CollectionsListDb3LiveTests: XCTestCase {
         return db3.id
     }
 
+    /// Calls a member deprecated with the collection documents routes (#7044).
+    @available(*, deprecated)
     func testListsTheCollectionsDb3sPagesByCursorAndHidesTheCollectionFromANonMember() async throws {
         let member = try await ctx.createTestUser(appId: live.app.appId)
         let outsider = try await ctx.createTestUser(appId: live.app.appId)

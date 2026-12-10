@@ -213,6 +213,13 @@ public final class JsBaoClient: @unchecked Sendable {
     /// Challenge-driven refreshes spent on the current connection.
     /// Guarded by `lock`; reset when the socket opens.
     private var wsAuthChallengeRefreshes = 0
+    /// Why the connection was last turned off, named in a
+    /// `CONNECTION_DISABLED` error rather than guessed (#6953). Guarded by
+    /// `lock`; nil while the client wants a connection.
+    private var connectionOffReason: ConnectionOffReason?
+    /// The `auth-failed` reason the WebSocket auth recovery emitted last, so
+    /// the stop that follows it can name it. Guarded by `lock`.
+    private var lastWsAuthFailureReason: String?
     private var networkModeStorage: NetworkMode = .auto
     /// System reachability, driven by the optional `ConnectivityMonitor`
     /// (Phase 2). Separate from `networkMode` (user intent): the monitor
@@ -1036,6 +1043,9 @@ public final class JsBaoClient: @unchecked Sendable {
     /// Connect to the WebSocket server
     /// - Stability: production
     public func connect() async throws {
+        // The stored off-reason is left alone: `connect()` does not turn a
+        // connection that is off back on (the manager aborts while
+        // `shouldConnect` is false), so the reason still describes the state.
         try await connect(origin: .caller)
     }
 
@@ -1059,13 +1069,27 @@ public final class JsBaoClient: @unchecked Sendable {
     /// Disconnect from the WebSocket server
     /// - Stability: production
     public func disconnect() async {
+        await disconnect(reason: .turnedOffByApp)
+    }
+
+    /// Disconnect and record why, so a later `CONNECTION_DISABLED` names it.
+    private func disconnect(reason: ConnectionOffReason) async {
+        lock.withLock { connectionOffReason = reason }
         await wsManager.disconnect()
     }
 
     /// Set whether the client should maintain a WebSocket connection
     /// - Stability: production
     public func setShouldConnect(_ shouldConnect: Bool) async {
+        lock.withLock { connectionOffReason = shouldConnect ? nil : .turnedOffByApp }
         await wsManager.setDesiredConnection(shouldConnect: shouldConnect, origin: .caller)
+    }
+
+    /// Turn the connection off on the client's own account (not the app's),
+    /// recording why so a later `CONNECTION_DISABLED` names it (#6953).
+    private func turnConnectionOff(_ reason: ConnectionOffReason) async {
+        lock.withLock { connectionOffReason = reason }
+        await wsManager.setDesiredConnection(shouldConnect: false)
     }
 
     /// Force reconnect the WebSocket, returning once the reconnect has been
@@ -2498,7 +2522,7 @@ public final class JsBaoClient: @unchecked Sendable {
         // controller awaits inside `logout` — before `AuthLogoutCompleteEvent`
         // and before any `waitForDisconnect` teardown (#2874).
         try await authController.logout(options: options)
-        await disconnect()
+        await disconnect(reason: .signedOut)
     }
 
     /// Every document the logout has to close: the ones the document
@@ -3092,7 +3116,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// - Stability: production
     public func goOffline() async {
         setNetworkMode(.offline)
-        await disconnect()
+        await disconnect(reason: .offline)
     }
 
     /// Set network mode. The optional `reason` is included in the
@@ -3177,7 +3201,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// This is mode→socket reconciliation only — it NEVER writes `networkMode`
     /// (the monitor never mutates mode, Fork A). It mirrors `applyReachability`'s
     /// decide-under-lock / act-outside discipline and reuses the SAME restore
-    /// (`runOnlineAuthHandoff`) and pause (`setShouldConnect(false)`) paths the
+    /// (`runOnlineAuthHandoff`) and pause (`pauseSocketForReachabilityLoss`) paths the
     /// monitor uses, so both routes stay consistent.
     private func reconcileAutoSocket() {
         enum Action { case restore, pause }
@@ -3219,7 +3243,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// disallowed (`.offline`, or `.auto` and still unreachable).
     internal func pauseSocketForReachabilityLoss() async {
         guard !networkingAllowed() else { return }
-        await setShouldConnect(false)
+        await turnConnectionOff(.offline)
     }
 
     // MARK: - Connectivity monitoring (#1987, Phase 2)
@@ -3434,16 +3458,16 @@ public final class JsBaoClient: @unchecked Sendable {
                 // Fork A = A — mode-at-decision-point (not a coalescing-unsafe
                 // flag): revert to `.offline` ONLY when the current mode is the
                 // explicit `.online`. A reachability-driven restore runs in
-                // `.auto`, where we pause the socket (`setShouldConnect(false)`)
+                // `.auto`, where we pause the socket (`turnConnectionOff(.offline)`)
                 // WITHOUT mutating the mode — the monitor never writes mode.
                 if networkMode == .online {
                     applyNetworkMode(
                         .offline,
                         options: SetNetworkModeOptions(reason: "onlineAuthRequired")
                     )
-                    await disconnect()
+                    await disconnect(reason: .offline)
                 } else {
-                    await setShouldConnect(false)
+                    await turnConnectionOff(.offline)
                 }
                 return
             }
@@ -4092,14 +4116,19 @@ public final class JsBaoClient: @unchecked Sendable {
         // logout leaves behind. A connection that is merely still coming up
         // (`isConnecting`) is fine; that is what the wait below is for.
         let wantsConnection = await wsManager.desiredConnection
-        let canAttemptConnect = authController.getToken() != nil && wantsConnection
+        let hasToken = authController.getToken() != nil
+        let canAttemptConnect = hasToken && wantsConnection
         if !wsManager.isConnected && !wsManager.isConnecting && !canAttemptConnect {
             logger.warn("[availability] fast-fail CONNECTION_DISABLED", documentId)
+            // Name the real reason (#6953): only a client with no token is
+            // signed out; one an auth failure stopped still holds its token.
+            let reason: ConnectionOffReason = hasToken
+                ? (lock.withLock { connectionOffReason } ?? .turnedOffByApp)
+                : .signedOut
             throw JsBaoError(
                 code: .connectionDisabled,
-                message: "Cannot sync document: WebSocket connection is disabled. "
-                    + "This may indicate an authentication failure or the client was logged out.",
-                details: ["documentId": .string(documentId)]
+                message: reason.disabledMessage,
+                details: reason.errorDetails(documentId: documentId)
             )
         }
     }
@@ -6812,7 +6841,7 @@ public final class JsBaoClient: @unchecked Sendable {
         // The sign-in rules read `links.appBaseURL` at call time.
         authController.appBaseURLProvider = { [weak self] in self?.links.appBaseURL }
         // logout(waitForDisconnect:) tears down networking via this hook.
-        authController.onLogoutDisconnect = { [weak self] in await self?.disconnect() }
+        authController.onLogoutDisconnect = { [weak self] in await self?.disconnect(reason: .signedOut) }
         // The signed-out user's buffered analytics are sent under their
         // session, or persisted under their key (dropped on a wiping logout),
         // before the token goes (#6597). Bounded: a stalled send cannot hang
@@ -9179,10 +9208,13 @@ extension JsBaoClient: WsAuthRecoveryHost {
     }
 
     func wsAuthRecoveryStopConnecting() async {
-        await wsManager.setDesiredConnection(shouldConnect: false)
+        // The policy reports the failure before it stops, so the reason it
+        // emitted is the reason the connection is off; the token is kept.
+        await turnConnectionOff(.authFailed(lastWsAuthFailureReason ?? "ws_auth_failed"))
     }
 
     func wsAuthRecoveryEmitAuthFailed(reason: String, code: Int?, statusText: String?) {
+        lock.withLock { lastWsAuthFailureReason = reason }
         let detail = [code.map { "code \($0)" }, statusText]
             .compactMap { $0 }
             .joined(separator: ": ")

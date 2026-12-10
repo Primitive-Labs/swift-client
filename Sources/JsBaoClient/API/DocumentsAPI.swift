@@ -1828,19 +1828,33 @@ public final class DocumentBlobContext: @unchecked Sendable {
     ///     `attachment`. Mirrors JS `BlobReadOptions.disposition`; threaded into
     ///     the cache key and download URL so an `inline` and an `attachment`
     ///     read don't collide in cache.
+    ///   - retainLocal: keep the downloaded bytes for the next read. With
+    ///     `false`, a download keeps no copy; a copy already kept is still
+    ///     used and is not removed. Mirrors JS
+    ///     `BlobReadOptions.retainLocal`.
     /// - Stability: production
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
-    public func read(blobId: String, force: Bool = false, disposition: BlobDisposition? = nil) async throws -> Data {
+    public func read(
+        blobId: String, force: Bool = false, disposition: BlobDisposition? = nil, retainLocal: Bool = true
+    ) async throws -> Data {
         try await refuseIfLocalOnly()
-        return try await blobManager.read(documentId: documentId, blobId: blobId, force: force, disposition: disposition)
+        return try await blobManager.read(
+            family: .documents, documentId: documentId, blobId: blobId, force: force, disposition: disposition,
+            retainLocal: retainLocal
+        )
     }
 
     /// Read a blob and decode it as a UTF-8 `String`. Mirrors JS `read(blobId, { as: "text" })`.
     /// - Stability: production
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
-    public func read(blobId: String, as type: String.Type, force: Bool = false, disposition: BlobDisposition? = nil) async throws -> String {
+    public func read(
+        blobId: String, as type: String.Type, force: Bool = false, disposition: BlobDisposition? = nil, retainLocal: Bool = true
+    ) async throws -> String {
         try await refuseIfLocalOnly()
-        let data = try await blobManager.read(documentId: documentId, blobId: blobId, force: force, disposition: disposition)
+        let data = try await blobManager.read(
+            family: .documents, documentId: documentId, blobId: blobId, force: force, disposition: disposition,
+            retainLocal: retainLocal
+        )
         guard let string = String(data: data, encoding: .utf8) else {
             throw JsBaoError(code: .invalidArgument, message: "Blob \(blobId) is not valid UTF-8 text")
         }
@@ -1851,10 +1865,31 @@ public final class DocumentBlobContext: @unchecked Sendable {
     /// raw `read(blobId:)`; mirrors a typed JSON read over the JS `read` bytes.
     /// - Stability: production
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
-    public func read<T: Decodable>(blobId: String, as type: T.Type, force: Bool = false, disposition: BlobDisposition? = nil) async throws -> T {
+    public func read<T: Decodable>(
+        blobId: String, as type: T.Type, force: Bool = false, disposition: BlobDisposition? = nil, retainLocal: Bool = true
+    ) async throws -> T {
         try await refuseIfLocalOnly()
-        let data = try await blobManager.read(documentId: documentId, blobId: blobId, force: force, disposition: disposition)
+        let data = try await blobManager.read(
+            family: .documents, documentId: documentId, blobId: blobId, force: force, disposition: disposition,
+            retainLocal: retainLocal
+        )
         return try JSONCoding.decoder.decode(T.self, from: data)
+    }
+
+    /// Remove the device's copies of the named blobs (every disposition).
+    /// Sends no request, works offline, and leaves the blobs on the server;
+    /// the copy of a blob whose upload to this document is queued or in
+    /// flight stays. Mirrors JS `evict`.
+    /// - Parameter blobIds: The blobs whose copies go.
+    /// - Returns: How many of the named ids had a copy removed.
+    /// - Throws: `.invalidArgument` when a blob id is exactly `.` or `..`,
+    ///   before anything is removed.
+    /// - Stability: beta
+    @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3.blobs(_:).evict(blobIds:)). It keeps answering until a later removal project. (api-surface-stability)")
+    @discardableResult
+    public func evict(blobIds: [String]) async throws -> BlobEvictResult {
+        for blobId in blobIds { _ = try URLEncoding.pathSegment(blobId, name: "blobId") }
+        return BlobEvictResult(evicted: await blobManager.evict(family: .documents, container: documentId, blobIds: blobIds))
     }
 
     /// Pre-download one or more blobs into the local cache without returning

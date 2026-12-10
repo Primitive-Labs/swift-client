@@ -78,7 +78,7 @@ public final class Db3BlobContext: Sendable {
     /// (`bytesTransferred == numBytes`); offline or when the server cannot be
     /// reached, once it is queued (`bytesTransferred == 0`).
     /// - Parameters:
-    ///   - data: The bytes (at most 10 MB).
+    ///   - data: The bytes (at most 100 MB).
     ///   - options: The filename, content type, disposition and `retainLocal`.
     /// - Throws: `HttpError` for a refusal: 403 for a caller who may not
     ///   write the db3, 409 `NOT_A_DB3` for a document that is not a db3.
@@ -89,14 +89,77 @@ public final class Db3BlobContext: Sendable {
         return try await blobManager.uploadFromSource(documentId: db3Id, source: data, options: options, family: .db3)
     }
 
+    /// Upload the one blob of an upload slot a server function minted naming
+    /// the signed-in member as `uploader`. The upload is queued under the
+    /// slot's blob id, stored with the slot's content type and filename, and
+    /// sent with its token, so a member with read-only access or none can
+    /// make it. It answers, queues, retries and is restored as `upload(data:options:)`
+    /// does; a slot the server refuses (expired, already used) ends it, and
+    /// the failed event carries the server's `lastErrorCode`.
+    ///
+    /// ```swift
+    /// let slot = try JSONDecoder().decode(Db3SignedUploadSlot.self, from: mintAnswer)
+    /// let result = try await client.db3.blobs(db3Id).upload(data: photo, signedUpload: slot)
+    /// // result.blobId == slot.blobId
+    /// ```
+    /// - Parameters:
+    ///   - data: The bytes (at most the slot's size).
+    ///   - options: The disposition and `retainLocal`; the slot's content type and filename replace the options'.
+    ///   - signedUpload: An upload slot minted for the signed-in member.
+    /// - Throws: `HttpError` for a refusal: 403 `SIGNED_UPLOAD_EXPIRED` for an
+    ///   expired slot, 409 `SIGNED_UPLOAD_ALREADY_USED` for a used one;
+    ///   `JsBaoError` `.invalidArgument` before anything is stored for a slot
+    ///   whose token is empty, whose blob id is not a ULID, or whose blob id
+    ///   is held on this device for another target or other bytes.
+    /// - Stability: beta
+    public func upload(
+        data: Data, options: BlobUploadSourceOptions = BlobUploadSourceOptions(), signedUpload: Db3SignedUploadSlot
+    ) async throws -> BlobUploadResult {
+        try refuseDotSegments()
+        guard !signedUpload.token.isEmpty, !signedUpload.blobId.isEmpty else {
+            throw JsBaoError(
+                code: .invalidArgument,
+                message: "signedUpload needs the token and blobId the mint answered",
+                details: ["parameter": .string(signedUpload.token.isEmpty ? "signedUpload.token" : "signedUpload.blobId")]
+            )
+        }
+        try await refuseIfLocalOnly()
+        let slotOptions = BlobUploadSourceOptions(
+            filename: signedUpload.filename ?? options.filename,
+            contentType: signedUpload.contentType ?? options.contentType,
+            sha256Base64: options.sha256Base64,
+            disposition: options.disposition,
+            retainLocal: options.retainLocal
+        )
+        return try await blobManager.uploadFromSource(
+            documentId: db3Id, source: data, options: slotOptions, family: .db3,
+            blobId: signedUpload.blobId, uploadToken: signedUpload.token
+        )
+    }
+
     /// `upload`, answering the narrowed `{ blobId, numBytes, bytesTransferred }` shape.
     /// - Parameters:
-    ///   - data: The bytes (at most 10 MB).
+    ///   - data: The bytes (at most 100 MB).
     ///   - options: The filename, content type, disposition and `retainLocal`.
     /// - Stability: beta
     @discardableResult
     public func uploadFile(data: Data, options: BlobUploadSourceOptions = BlobUploadSourceOptions()) async throws -> BlobUploadFileResult {
         let result = try await upload(data: data, options: options)
+        return BlobUploadFileResult(blobId: result.blobId, numBytes: result.numBytes, bytesTransferred: result.bytesTransferred)
+    }
+
+    /// `upload(data:options:signedUpload:)`, answering the narrowed
+    /// `{ blobId, numBytes, bytesTransferred }` shape.
+    /// - Parameters:
+    ///   - data: The bytes (at most the slot's size).
+    ///   - options: The disposition and `retainLocal`; the slot's content type and filename replace the options'.
+    ///   - signedUpload: An upload slot minted for the signed-in member.
+    /// - Stability: beta
+    @discardableResult
+    public func uploadFile(
+        data: Data, options: BlobUploadSourceOptions = BlobUploadSourceOptions(), signedUpload: Db3SignedUploadSlot
+    ) async throws -> BlobUploadFileResult {
+        let result = try await upload(data: data, options: options, signedUpload: signedUpload)
         return BlobUploadFileResult(blobId: result.blobId, numBytes: result.numBytes, bytesTransferred: result.bytesTransferred)
     }
 
@@ -296,12 +359,19 @@ public final class Db3BlobContext: Sendable {
     ///   - blobId: The blob.
     ///   - force: Fetch from the server even with a local copy.
     ///   - disposition: The variant to read and keep (`inline` by default).
+    ///   - retainLocal: Keep the downloaded bytes for the next read. With
+    ///     `false`, a download keeps no copy; a copy already kept is still
+    ///     used and is not removed.
     /// - Throws: `JsBaoError` `.offline` with no local copy while the client is offline.
     /// - Stability: beta
-    public func read(blobId: String, force: Bool = false, disposition: BlobDisposition? = nil) async throws -> Data {
+    public func read(
+        blobId: String, force: Bool = false, disposition: BlobDisposition? = nil, retainLocal: Bool = true
+    ) async throws -> Data {
         try refuseDotSegments([blobId])
         try await refuseIfLocalOnly()
-        return try await blobManager.read(family: .db3, documentId: db3Id, blobId: blobId, force: force, disposition: disposition)
+        return try await blobManager.read(
+            family: .db3, documentId: db3Id, blobId: blobId, force: force, disposition: disposition, retainLocal: retainLocal
+        )
     }
 
     /// A blob's bytes as UTF-8 text.
@@ -310,9 +380,12 @@ public final class Db3BlobContext: Sendable {
     ///   - type: `String.self`.
     ///   - force: Fetch from the server even with a local copy.
     ///   - disposition: The variant to read and keep (`inline` by default).
+    ///   - retainLocal: Keep the downloaded bytes for the next read.
     /// - Stability: beta
-    public func read(blobId: String, as type: String.Type, force: Bool = false, disposition: BlobDisposition? = nil) async throws -> String {
-        let data = try await read(blobId: blobId, force: force, disposition: disposition)
+    public func read(
+        blobId: String, as type: String.Type, force: Bool = false, disposition: BlobDisposition? = nil, retainLocal: Bool = true
+    ) async throws -> String {
+        let data = try await read(blobId: blobId, force: force, disposition: disposition, retainLocal: retainLocal)
         guard let string = String(data: data, encoding: .utf8) else {
             throw JsBaoError(code: .invalidArgument, message: "Blob \(blobId) is not valid UTF-8 text")
         }
@@ -325,10 +398,28 @@ public final class Db3BlobContext: Sendable {
     ///   - type: The `Decodable` type.
     ///   - force: Fetch from the server even with a local copy.
     ///   - disposition: The variant to read and keep (`inline` by default).
+    ///   - retainLocal: Keep the downloaded bytes for the next read.
     /// - Stability: beta
-    public func read<T: Decodable>(blobId: String, as type: T.Type, force: Bool = false, disposition: BlobDisposition? = nil) async throws -> T {
-        let data = try await read(blobId: blobId, force: force, disposition: disposition)
+    public func read<T: Decodable>(
+        blobId: String, as type: T.Type, force: Bool = false, disposition: BlobDisposition? = nil, retainLocal: Bool = true
+    ) async throws -> T {
+        let data = try await read(blobId: blobId, force: force, disposition: disposition, retainLocal: retainLocal)
         return try JSONCoding.decoder.decode(T.self, from: data)
+    }
+
+    /// Remove the device's copies of the named blobs (every disposition).
+    /// Sends no request, works offline, and leaves the blobs on the server;
+    /// the copy of a blob whose upload to this db3 is queued or in flight
+    /// stays.
+    /// - Parameter blobIds: The blobs whose copies go.
+    /// - Returns: How many of the named ids had a copy removed.
+    /// - Throws: `.invalidArgument` when the db3 id or a blob id is exactly
+    ///   `.` or `..`, before anything is removed.
+    /// - Stability: beta
+    @discardableResult
+    public func evict(blobIds: [String]) async throws -> BlobEvictResult {
+        try refuseDotSegments(blobIds)
+        return BlobEvictResult(evicted: await blobManager.evict(family: .db3, container: db3Id, blobIds: blobIds))
     }
 
     /// Keep local copies of blobs ahead of use. A blob that cannot be fetched

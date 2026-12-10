@@ -361,7 +361,8 @@ public actor BlobManager {
         options: BlobUploadSourceOptions,
         token: String?,
         family: BlobRouteFamily = .documents,
-        tags: [String]? = nil
+        tags: [String]? = nil,
+        uploadToken: String? = nil
     ) async throws -> Data {
         var headers = Self.uploadHeaders(
             byteCount: data.count,
@@ -375,6 +376,8 @@ public actor BlobManager {
             headers["X-Blob-Tags"] = text
         }
         if let token { headers["Authorization"] = "Bearer \(token)" }
+        // A db3 upload slot's token admits the upload in place of write access.
+        if family == .db3, let uploadToken { headers["X-Blob-Upload-Token"] = uploadToken }
 
         guard let transport = transport else {
             throw JsBaoError(code: .unavailable, message: "HTTP client not configured")
@@ -477,7 +480,8 @@ public actor BlobManager {
         options: BlobUploadSourceOptions,
         family: BlobRouteFamily,
         blobId suppliedId: String? = nil,
-        tags: [String]? = nil
+        tags: [String]? = nil,
+        uploadToken: String? = nil
     ) async throws -> BlobUploadResult {
         if let suppliedId {
             guard Self.isULID(suppliedId) else {
@@ -512,7 +516,8 @@ public actor BlobManager {
             attempts: 0,
             lastError: nil,
             destination: Self.destination(family, documentId),
-            tags: family == .bucket ? tags : nil
+            tags: family == .bucket ? tags : nil,
+            uploadToken: family == .db3 ? uploadToken : nil
         )
         var admitted: (task: UploadTask, token: String?, write: Task<Void, Never>?)?
         while admitted == nil {
@@ -567,13 +572,15 @@ public actor BlobManager {
         do {
             let body = try await putOwnedDocumentBlob(begun.task, options: immediateOptions, token: begun.token)
             let answer = UploadAnswer.parse(body)
-            // A bucket answers what it stored (0 when the same bytes were
-            // already there); the other routes are answered with the size sent.
+            // A bucket and a db3 answer what they stored (0 when the same
+            // bytes were already there under the id, as for a repeat of a
+            // signed upload's slot, #6565); the documents route is answered
+            // with the size sent.
             let result = BlobUploadResult(
                 blobId: blobId,
                 numBytes: source.count,
                 contentType: options.contentType ?? "application/octet-stream",
-                bytesTransferred: family == .bucket ? (answer.bytesTransferred ?? source.count) : source.count
+                bytesTransferred: family == .documents ? source.count : (answer.bytesTransferred ?? source.count)
             )
             // After `shutdown()` the outcome changes nothing: the row stays as
             // written and nothing is emitted. Under another user the rows go
@@ -598,6 +605,7 @@ public actor BlobManager {
             var task = begun.task
             task.attempts = 1
             task.lastError = error.localizedDescription
+            task.lastErrorCode = Self.serverCode(of: error)
             task.updatedAt = Date().timeIntervalSince1970
 
             // JS gates the requeue on `shouldQueueError`
@@ -633,6 +641,7 @@ public actor BlobManager {
                 attempts: task.attempts,
                 retainLocal: task.retainLocal,
                 lastError: task.lastError,
+                lastErrorCode: task.lastErrorCode,
                 willRetry: true,
                 nextAttemptAt: task.nextAttemptAt,
                 updatedAt: task.updatedAt
@@ -783,14 +792,19 @@ public actor BlobManager {
     /// `localCopyMaxBytes` is returned and not kept. The read is the user's
     /// signed in when it is called: once another is, it sends nothing and
     /// throws `.blobReadIdentityChanged`.
+    ///
+    /// With `retainLocal: false`, a download adds no copy; a copy already
+    /// kept is still used, under the same rules, and is never removed by
+    /// the option.
     nonisolated func read(
-        family: BlobRouteFamily, documentId: String, blobId: String, force: Bool = false, disposition: BlobDisposition? = nil
+        family: BlobRouteFamily, documentId: String, blobId: String, force: Bool = false, disposition: BlobDisposition? = nil,
+        retainLocal: Bool = true
     ) async throws -> Data {
         if family.keepsCacheRules {
             let startedIn = currentIdentity?().epoch
             return try await readManaged(
                 family: family, documentId: documentId, blobId: blobId, force: force, disposition: disposition, prefetching: false,
-                startedIn: startedIn
+                startedIn: startedIn, retainLocal: retainLocal
             ) ?? Data()
         }
         // Effective disposition for both the cache key and the request — JS
@@ -827,8 +841,8 @@ public actor BlobManager {
             )
         }
 
-        // Cache in memory
-        await cacheBlob(data, forKey: cacheKey)
+        // Cache in memory, unless the caller keeps no copy.
+        if retainLocal { await cacheBlob(data, forKey: cacheKey) }
 
         return data
     }
@@ -1702,7 +1716,8 @@ public actor BlobManager {
     /// session counterpart of `read(documentId:blobId:)`, which stays the
     /// document route's.
     nonisolated func readSessionAttachment(
-        sessionId: String, documentId: String, blobId: String, force: Bool, disposition: BlobDisposition?
+        sessionId: String, documentId: String, blobId: String, force: Bool, disposition: BlobDisposition?,
+        retainLocal: Bool = true
     ) async throws -> Data {
         let generation = await captureIdentity()
         let cacheKey = Self.cacheKey(documentId, blobId, disposition ?? .inline)
@@ -1743,7 +1758,7 @@ public actor BlobManager {
             }
             throw error
         }
-        await cacheBlob(data, forKey: cacheKey)
+        if retainLocal { await cacheBlob(data, forKey: cacheKey) }
         return data
     }
 
@@ -1958,6 +1973,7 @@ public actor BlobManager {
             attempts: task.attempts,
             retainLocal: task.retainLocal,
             lastError: task.lastError,
+            lastErrorCode: task.lastErrorCode,
             willRetry: willRetry,
             nextAttemptAt: task.nextAttemptAt,
             updatedAt: task.updatedAt
@@ -2266,20 +2282,44 @@ public actor BlobManager {
 
     /// Evict a single blob from the local memory cache (no server call).
     /// Mirrors JS `deleteBlobBytes`, so a deleted blob isn't served stale
-    /// from cache on a later `read`.
-    func evict(documentId: String, blobId: String, family: BlobRouteFamily = .documents) {
+    /// from cache on a later `read`. With `keepingPendingUpload`, a blob
+    /// whose upload to `family`'s `documentId` is queued or in flight keeps
+    /// its copies. Answers how many copies were removed.
+    @discardableResult
+    func evict(
+        documentId: String, blobId: String, family: BlobRouteFamily = .documents, keepingPendingUpload: Bool = false
+    ) -> Int {
         // Drop every disposition variant cached for this blob (the key is
         // disposition-qualified), plus any legacy un-qualified entry, so a
         // deleted blob can't be served stale under any disposition. Only
         // `family`'s copies go: the other family's are its own.
         let prefix = Self.cachePrefix(family, documentId, blobId)
-        let removed = removeCopies(prefix: prefix, keepingPendingUpload: nil)
+        let removed = removeCopies(
+            prefix: prefix, keepingPendingUpload: keepingPendingUpload ? (family, documentId, blobId) : nil
+        )
         if family.keepsCacheRules {
             noteRemoval(blob: prefix)
             if removed > 0 {
                 logger.debug("Removed local copies", "family=\(family) container=\(documentId) blobId=\(blobId) reason=evicted")
             }
         }
+        return removed
+    }
+
+    /// A blob context's `evict(blobIds:)`: for each distinct id, every copy
+    /// of `family`'s `container` removed, except while an upload of it to
+    /// that container is queued or in flight (checked and removed in this one
+    /// actor turn). Answers how many ids had a copy removed; 0 when no user
+    /// is signed in.
+    func evict(family: BlobRouteFamily, container: String, blobIds: [String]) -> Int {
+        guard runContext().identity.userId != nil else { return 0 }
+        var evicted = Set<String>()
+        for blobId in blobIds where !evicted.contains(blobId) {
+            if evict(documentId: container, blobId: blobId, family: family, keepingPendingUpload: true) > 0 {
+                evicted.insert(blobId)
+            }
+        }
+        return evicted.count
     }
 
     // MARK: - Local copies (db3 and bucket cache rules)
@@ -2507,7 +2547,7 @@ public actor BlobManager {
     /// never sent with another user's token.
     nonisolated func readManaged(
         family: BlobRouteFamily, documentId: String, blobId: String, force: Bool, disposition: BlobDisposition?,
-        prefetching: Bool, startedIn: UInt64? = nil
+        prefetching: Bool, startedIn: UInt64? = nil, retainLocal: Bool = true
     ) async throws -> Data? {
         let effectiveDisposition = disposition ?? .inline
         let key = Self.cacheKey(family, documentId, blobId, effectiveDisposition)
@@ -2563,6 +2603,14 @@ public actor BlobManager {
             throw error
         }
         let status = fetched.status
+        // A read that keeps no copy, with no copy found (or a forced one):
+        // the bytes are returned, and nothing is stored or removed.
+        if !retainLocal && copy == nil {
+            await abandonManagedRead(ticket, status: status)
+            if (200..<300).contains(status) { return fetched.body }
+            if ClientVersionRules.isUpdateRequiredRefusal(status: status, body: fetched.errorBody) { onUpdateRequired?() }
+            throw HttpError.fromBytes(status: status, message: "Blob download failed", body: fetched.errorBody)
+        }
         if status == 304, let copy {
             await settleManagedRead(ticket, .confirm(etag: copy.etag), status: status)
             return copy.data
@@ -2975,13 +3023,13 @@ public actor BlobManager {
         do {
             return try await putDocumentBlob(
                 documentId: task.documentId, blobId: task.blobId, data: task.data, options: options, token: token,
-                family: task.family, tags: task.tags
+                family: task.family, tags: task.tags, uploadToken: task.uploadToken
             )
         } catch let error as HttpError where error.status == 401 {
             guard let token, let refreshed = await refreshedToken(for: task, replacing: token) else { throw error }
             return try await putDocumentBlob(
                 documentId: task.documentId, blobId: task.blobId, data: task.data, options: options, token: refreshed,
-                family: task.family, tags: task.tags
+                family: task.family, tags: task.tags, uploadToken: task.uploadToken
             )
         }
     }
@@ -3326,6 +3374,7 @@ public actor BlobManager {
                     attempts: failedTask.attempts,
                     retainLocal: failedTask.retainLocal,
                     lastError: failedTask.lastError,
+                    lastErrorCode: failedTask.lastErrorCode,
                     willRetry: true,
                     nextAttemptAt: failedTask.nextAttemptAt,
                     updatedAt: failedTask.updatedAt
@@ -3392,6 +3441,7 @@ public actor BlobManager {
         }
         updatedTask.attempts += 1
         updatedTask.lastError = error.localizedDescription
+        updatedTask.lastErrorCode = Self.serverCode(of: error)
         let now = Date().timeIntervalSince1970
         updatedTask.updatedAt = now
 
@@ -3459,6 +3509,7 @@ public actor BlobManager {
             attempts: task.attempts,
             retainLocal: task.retainLocal,
             lastError: task.lastError,
+            lastErrorCode: task.lastErrorCode,
             willRetry: false,
             nextAttemptAt: task.nextAttemptAt,
             updatedAt: task.updatedAt
@@ -3578,6 +3629,12 @@ public actor BlobManager {
         Self.sha256Base64(data)
     }
 
+    /// The server's error `code` an upload failure carries, for the failed
+    /// event's `lastErrorCode`; `nil` for a failure that reached no server.
+    static func serverCode(of error: any Error) -> String? {
+        (error as? HttpError)?.serverCode
+    }
+
     /// The base64 SHA-256 the upload routes check (`X-Blob-Sha256`).
     static func sha256Base64(_ data: Data) -> String {
         let hash = SHA256.hash(data: data)
@@ -3642,6 +3699,8 @@ struct UploadTask: Sendable {
     var cancelQueuedTransfer: (@Sendable () -> Void)?
     /// A bucket upload's tags (`X-Blob-Tags`); `nil` for every other upload.
     var tags: [String]?
+    /// A db3 upload slot's token (`X-Blob-Upload-Token`); `nil` for every other upload.
+    var uploadToken: String?
     /// This upload, as distinct from any other upload of the same blob id:
     /// taken when the upload is made or restored and kept by every copy of
     /// it. The queue is keyed by blob id, and an id the caller names can be
@@ -3709,7 +3768,7 @@ extension UploadTask {
 
     /// The JS `UploadRecord` for this task, times in ms since the epoch.
     var persistedRecord: PersistedUploadRecord {
-        PersistedUploadRecord(
+        var record = PersistedUploadRecord(
             queueId: queueId,
             documentId: documentId,
             blobId: blobId,
@@ -3729,6 +3788,8 @@ extension UploadTask {
             destination: destination == .document ? nil : destination,
             tags: tags
         )
+        record.uploadToken = uploadToken
+        return record
     }
 
     /// A task restored from `record` for `userId`, as JS
@@ -3759,6 +3820,7 @@ extension UploadTask {
         updatedAt = record.updatedAt / 1000
         destination = record.destination ?? .document
         tags = record.tags
+        if case .db3 = destination { uploadToken = record.uploadToken }
         self.userId = userId
         self.generation = generation
     }

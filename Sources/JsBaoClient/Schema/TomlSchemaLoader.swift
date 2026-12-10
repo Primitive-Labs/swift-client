@@ -20,6 +20,7 @@ import TOMLKit
 /// default = "guest"   # any scalar
 /// dims = 768           # a vector field: how many numbers
 /// element = "f32"      # a vector field: "f32" | "f16" | "i8"
+/// storedAs = "acct"    # a renamed db3 field: the name records store it under
 ///
 /// [models.<ModelName>.relationships.<relName>]
 /// type = "refersTo" | "hasMany" | "hasManyThrough"
@@ -61,6 +62,13 @@ import TOMLKit
 ///    default, stamp or length option, and any other field takes neither
 ///    `dims` nor `element` → `.invalidVectorField`; no unique constraint
 ///    names one → `.vectorInUniqueConstraint`.
+///  - A field's `storedAs` is a non-empty identifier that is not reserved,
+///    not `id` and not on the `id` field, and names neither another declared
+///    field nor another field's stored name → `.invalidStoredAs`, strict or
+///    not. A renamed field is keyed by its stored name in `fields` and in a
+///    unique constraint, as a generated model keys it; `fieldNames` maps its
+///    current name to the stored one and `fieldNameTypes` lists the file's
+///    db3 type (its `[type] name`, else the file's stem).
 /// > **Codegen is the recommended path.** Prefer `swift-bao-codegen` at
 /// > build time — see the codegen guide in the monorepo's `docs/`. The
 /// > runtime TOML loader is fully supported and kept as public API for
@@ -87,6 +95,17 @@ public enum TomlSchemaLoader {
         strict: Bool = true,
         vectors: Bool? = nil
     ) throws -> [PrimitiveSchema] {
+        try load(tomlString: tomlString, strict: strict, vectors: vectors, stem: nil)
+    }
+
+    /// `load(tomlString:strict:vectors:)`, with the stem of the file the text
+    /// was read from, which names a db3 type that declares no `[type] name`.
+    private static func load(
+        tomlString: String,
+        strict: Bool,
+        vectors: Bool?,
+        stem: String?
+    ) throws -> [PrimitiveSchema] {
         let table: TOMLTable
         do {
             table = try TOMLTable(string: tomlString)
@@ -97,6 +116,10 @@ public enum TomlSchemaLoader {
         guard let modelsTable = table["models"]?.table else {
             throw TomlSchemaLoaderError.noModelsTable
         }
+        // The db3 type a renamed field's names apply to: the codegen's rule.
+        let typeName = table["type"]?.table.flatMap { type in
+            type["name"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? stem
+        }
 
         // First pass: collect field/constraint info for every model so
         // relationship validation (which needs the full name set) can
@@ -106,7 +129,8 @@ public enum TomlSchemaLoader {
         for key in modelsTable.keys {
             guard let model = modelsTable[key]?.table else { continue }
             schemasByName[key] = try buildSchemaSkeleton(
-                name: key, table: model, strict: strict, vectors: vectors ?? (table["type"]?.table != nil)
+                name: key, table: model, strict: strict, vectors: vectors ?? (table["type"]?.table != nil),
+                typeName: typeName
             )
             modelOrder.append(key)
         }
@@ -151,7 +175,10 @@ public enum TomlSchemaLoader {
                 )
             )
         }
-        return try load(tomlString: text, strict: strict, vectors: vectors)
+        return try load(
+            tomlString: text, strict: strict, vectors: vectors,
+            stem: url.deletingPathExtension().lastPathComponent
+        )
     }
 
     // MARK: - Skeleton (fields + compound constraints only)
@@ -160,7 +187,8 @@ public enum TomlSchemaLoader {
         name: String,
         table: TOMLTable,
         strict: Bool,
-        vectors: Bool
+        vectors: Bool,
+        typeName: String?
     ) throws -> PrimitiveSchema {
         if strict {
             try checkUnknownKeys(
@@ -169,8 +197,8 @@ public enum TomlSchemaLoader {
                 context: "Model `\(name)`"
             )
         }
-        let fields = try buildFields(modelName: name, table: table, strict: strict, vectors: vectors)
-        let constraints = try buildUniqueConstraints(
+        let (fields, storedNames) = try buildFields(modelName: name, table: table, strict: strict, vectors: vectors)
+        var constraints = try buildUniqueConstraints(
             modelName: name, table: table,
             fieldNames: Set(fields.keys),
             strict: strict,
@@ -187,11 +215,20 @@ public enum TomlSchemaLoader {
                 throw TomlSchemaLoaderError.geoInUniqueConstraint(model: name, constraint: constraint.name, field: field)
             }
         }
+        // A renamed field is keyed by its stored name, as a generated model
+        // keys it, and its constraints name it so.
+        let stored = { (field: String) in storedNames[field] ?? field }
+        for (key, constraint) in constraints {
+            constraints[key] = ConstraintDescriptor(name: constraint.name, fields: constraint.fields.map(stored))
+        }
+        let renamed = storedNames.filter { fields[$0.key] != nil }
         let schema = PrimitiveSchema(
             name: name,
-            fields: fields,
+            fields: Dictionary(uniqueKeysWithValues: fields.map { (stored($0.key), $0.value) }),
             constraints: constraints,
-            relationships: [:]
+            relationships: [:],
+            fieldNames: renamed,
+            fieldNameTypes: renamed.isEmpty ? [] : typeName.map { [$0] } ?? []
         )
         // #3719 — a unique constraint on a stringset field is refused here,
         // with js-bao's sentence: no writer can key it consistently.
@@ -214,21 +251,77 @@ public enum TomlSchemaLoader {
         table: TOMLTable,
         strict: Bool,
         vectors: Bool
-    ) throws -> [String: FieldDescriptor] {
-        guard let fieldsTable = table["fields"]?.table else { return [:] }
+    ) throws -> (fields: [String: FieldDescriptor], storedNames: [String: String]) {
+        guard let fieldsTable = table["fields"]?.table else { return ([:], [:]) }
         var out: [String: FieldDescriptor] = [:]
+        var storedNames: [String: String] = [:]
         for fieldName in fieldsTable.keys {
             guard let field = fieldsTable[fieldName]?.table else { continue }
             let descriptor = try buildField(
                 modelName: modelName, fieldName: fieldName,
                 table: field, strict: strict, vectors: vectors
             )
+            if let storedAs = try storedAsOf(field, modelName: modelName, fieldName: fieldName) {
+                storedNames[fieldName] = storedAs
+            }
             // A cleared field reads as unset everywhere: it is no field of
             // the model (a tombstoned name, in `removedFields`, never is).
             if field["cleared"]?.bool == true { continue }
             out[fieldName] = descriptor
         }
-        return out
+        // Every declared field counts, a cleared one too, as js-bao judges it.
+        try checkStoredNames(modelName: modelName, order: Array(fieldsTable.keys), storedNames: storedNames)
+        return (out, storedNames)
+    }
+
+    /// A field's `storedAs`, judged strict or not: js-bao's `storedAsOf`,
+    /// sentence for sentence. A non-empty identifier that is not reserved and
+    /// not `id`, never on the `id` field; equal to the field's own key, it
+    /// means nothing (`nil`).
+    private static func storedAsOf(_ table: TOMLTable, modelName: String, fieldName: String) throws -> String? {
+        guard let raw = table["storedAs"] else { return nil }
+        let context = "[models.\(modelName).fields.\(fieldName)]"
+        guard let value = raw.string, !value.isEmpty else {
+            throw TomlSchemaLoaderError.invalidStoredAs(context: context, reason: "storedAs must be a non-empty string naming the field's stored name")
+        }
+        if fieldName == "id" {
+            throw TomlSchemaLoaderError.invalidStoredAs(context: context, reason: "storedAs cannot be set on the id field")
+        }
+        if value == "id" {
+            throw TomlSchemaLoaderError.invalidStoredAs(context: context, reason: "storedAs \"id\" names the record's id; a field's stored name is never id")
+        }
+        if let reserved = recordLogReservedFieldProblem(value) {
+            throw TomlSchemaLoaderError.invalidStoredAs(context: context, reason: "storedAs \(jsonQuoted(value)) is reserved: \(reserved)")
+        }
+        if value.range(of: "^[A-Za-z][A-Za-z0-9_]*$", options: .regularExpression) == nil {
+            throw TomlSchemaLoaderError.invalidStoredAs(context: context, reason: "storedAs \(jsonQuoted(value)) is not an identifier (a letter, then letters, digits or _)")
+        }
+        return value == fieldName ? nil : value
+    }
+
+    /// A model's stored names, as js-bao's `storedNamesProblem` judges them:
+    /// two fields never share one, and a field's `storedAs` never names
+    /// another declared field's key.
+    private static func checkStoredNames(modelName: String, order: [String], storedNames: [String: String]) throws {
+        let declared = Set(order)
+        var storedBy: [String: String] = [:]
+        for field in order {
+            guard let stored = storedNames[field] else { continue }
+            let context = "[models.\(modelName).fields.\(field)]"
+            if declared.contains(stored) {
+                throw TomlSchemaLoaderError.invalidStoredAs(context: context, reason: "storedAs \(jsonQuoted(stored)) is the key of another declared field; a stored name belongs to one field")
+            }
+            if let other = storedBy[stored] {
+                throw TomlSchemaLoaderError.invalidStoredAs(context: context, reason: "storedAs \(jsonQuoted(stored)) is also the stored name of \(other); a stored name belongs to one field")
+            }
+            storedBy[stored] = field
+        }
+    }
+
+    /// `value` as `JSON.stringify` writes a string.
+    private static func jsonQuoted(_ value: String) -> String {
+        guard let data = try? JSONEncoder().encode(value), let text = String(data: data, encoding: .utf8) else { return "\"\(value)\"" }
+        return text.replacingOccurrences(of: "\\/", with: "/")
     }
 
     private static func buildField(
@@ -274,6 +367,10 @@ public enum TomlSchemaLoader {
         if let flag = table["enforce_enum"], flag.bool == nil {
             throw TomlSchemaLoaderError.invalidEnforceEnum(model: modelName, field: fieldName)
         }
+        // `triggerBefore` takes `true` or `false`, strict or not, as js-bao's loader judges it (#6674).
+        if let flag = table["triggerBefore"], flag.bool == nil {
+            throw TomlSchemaLoaderError.invalidTriggerBefore(model: modelName, field: fieldName)
+        }
 
         // Parse `auto_stamp = "create" | "update" | "both"`. Fail-fast on
         // an unrecognized literal — mirrors js-bao `tomlLoader.ts`'s
@@ -299,7 +396,8 @@ public enum TomlSchemaLoader {
             default: decodeDefault(table["default"]),
             autoStamp: autoStamp,
             dims: type == .vector ? table["dims"]?.int : nil,
-            element: type == .vector ? table["element"]?.string.flatMap(VectorElement.init(rawValue:)) : nil
+            element: type == .vector ? table["element"]?.string.flatMap(VectorElement.init(rawValue:)) : nil,
+            triggerBefore: table["triggerBefore"]?.bool ?? false
         )
     }
 
@@ -608,6 +706,12 @@ public enum TomlSchemaLoader {
         "enum", "enforce_enum",
         // A field on its way out, and one cleared from a db3 type.
         "deprecated", "cleared",
+        // A renamed db3 field's stored name.
+        "storedAs",
+        // A db3 field whose value before a delete is handed to change
+        // triggers (#6674); the room reads it, so the loaded field is the
+        // unflagged field's.
+        "triggerBefore",
     ]
 
     private static let knownRelationshipKeys: Set<String> = [
@@ -731,6 +835,12 @@ public struct TomlSchemaLoaderError: Error, RawRepresentable, Hashable, Sendable
     /// An `enforce_enum` that is not `true` or `false`: it never reads as
     /// enforcement off. `details`: `model`, `field`.
     public static let invalidEnforceEnum = TomlSchemaLoaderError(rawValue: "invalidEnforceEnum")
+    /// A `triggerBefore` that is not `true` or `false`: it never reads as
+    /// off. `details`: `model`, `field`.
+    public static let invalidTriggerBefore = TomlSchemaLoaderError(rawValue: "invalidTriggerBefore")
+    /// A misused `storedAs` (a renamed db3 field's stored name); the sentence
+    /// is js-bao's. `details`: `context`, `reason`.
+    public static let invalidStoredAs = TomlSchemaLoaderError(rawValue: "invalidStoredAs")
     /// A `geo` field outside a db3 type file: documents carry no geo
     /// values. `details`: `model`, `field`.
     public static let geoFieldOutsideDb3Type = TomlSchemaLoaderError(rawValue: "geoFieldOutsideDb3Type")
@@ -857,5 +967,14 @@ public struct TomlSchemaLoaderError: Error, RawRepresentable, Hashable, Sendable
     static func invalidEnforceEnum(model: String, field: String) -> TomlSchemaLoaderError {
         .init("invalidEnforceEnum", ["model": .string(model), "field": .string(field)],
               "[models.\(model).fields.\(field)]: enforce_enum must be true or false")
+    }
+
+    static func invalidStoredAs(context: String, reason: String) -> TomlSchemaLoaderError {
+        .init("invalidStoredAs", ["context": .string(context), "reason": .string(reason)], "\(context): \(reason)")
+    }
+
+    static func invalidTriggerBefore(model: String, field: String) -> TomlSchemaLoaderError {
+        .init("invalidTriggerBefore", ["model": .string(model), "field": .string(field)],
+              "[models.\(model).fields.\(field)]: triggerBefore must be true or false")
     }
 }

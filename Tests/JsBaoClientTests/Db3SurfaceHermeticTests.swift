@@ -188,9 +188,9 @@ final class Db3SurfaceHermeticTests: XCTestCase {
         // #6371: throws `.invalidArgument` for a db3 or blob id of exactly `.` or `..`.
         let _: (String, BlobDisposition?, String?) throws -> String = blobs.downloadUrl(blobId:disposition:attachmentFilename:)
         let _: (String) async throws -> BlobDeleteResult = blobs.delete(blobId:)
-        let _: (String, Bool, BlobDisposition?) async throws -> Data = blobs.read(blobId:force:disposition:)
-        let _: (String, String.Type, Bool, BlobDisposition?) async throws -> String = blobs.read(blobId:as:force:disposition:)
-        let _: (String, [String].Type, Bool, BlobDisposition?) async throws -> [String] = blobs.read(blobId:as:force:disposition:)
+        let _: (String, Bool, BlobDisposition?, Bool) async throws -> Data = blobs.read(blobId:force:disposition:retainLocal:)
+        let _: (String, String.Type, Bool, BlobDisposition?, Bool) async throws -> String = blobs.read(blobId:as:force:disposition:retainLocal:)
+        let _: (String, [String].Type, Bool, BlobDisposition?, Bool) async throws -> [String] = blobs.read(blobId:as:force:disposition:retainLocal:)
         let _: ([String], Int) async throws -> Void = blobs.prefetch(blobIds:concurrency:)
         let _: () async -> [BlobUploadStatus] = blobs.uploadsAsync
         let _: (String) async -> Bool = blobs.pauseUploadAsync(blobId:)
@@ -208,7 +208,7 @@ final class Db3SurfaceHermeticTests: XCTestCase {
         let _: (String) async throws -> BlobInfo = documents.get(blobId:)
         let _: (String, BlobDisposition?, String?) -> String = documents.downloadUrl(blobId:disposition:attachmentFilename:)
         let _: (String) async throws -> BlobDeleteResult = documents.delete(blobId:)
-        let _: (String, Bool, BlobDisposition?) async throws -> Data = documents.read(blobId:force:disposition:)
+        let _: (String, Bool, BlobDisposition?, Bool) async throws -> Data = documents.read(blobId:force:disposition:retainLocal:)
         let _: ([String], Int) async -> Void = documents.prefetch(blobIds:concurrency:)
         let _: () async -> [BlobUploadStatus] = documents.uploadsAsync
         let _: (String) async -> Bool = documents.pauseUploadAsync(blobId:)

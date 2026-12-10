@@ -546,6 +546,9 @@ public struct BlobUploadFailedEvent: Sendable {
     public let attempts: Int
     public let retainLocal: Bool?
     public let lastError: String?
+    /// The server's error `code` for the failure (for example
+    /// `SIGNED_UPLOAD_EXPIRED`), when it sent one; `nil` for a network failure.
+    public let lastErrorCode: String?
     public let willRetry: Bool
     public let nextAttemptAt: TimeInterval
     public let updatedAt: TimeInterval
@@ -560,6 +563,7 @@ public struct BlobUploadFailedEvent: Sendable {
         attempts: Int,
         retainLocal: Bool? = nil,
         lastError: String? = nil,
+        lastErrorCode: String? = nil,
         willRetry: Bool,
         nextAttemptAt: TimeInterval,
         updatedAt: TimeInterval
@@ -573,6 +577,7 @@ public struct BlobUploadFailedEvent: Sendable {
         self.attempts = attempts
         self.retainLocal = retainLocal
         self.lastError = lastError
+        self.lastErrorCode = lastErrorCode
         self.willRetry = willRetry
         self.nextAttemptAt = nextAttemptAt
         self.updatedAt = updatedAt

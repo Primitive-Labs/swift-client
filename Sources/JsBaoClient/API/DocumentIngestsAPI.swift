@@ -24,11 +24,9 @@ public final class DocumentIngestsAPI: @unchecked Sendable {
         self.transport = transport
     }
 
-    private func path(_ documentId: String, _ sessionId: String? = nil, _ verb: String? = nil) -> String {
-        var path = "/documents/\(URLEncoding.encodeComponent(documentId))/ingest"
-        if let sessionId { path += "/\(URLEncoding.encodeComponent(sessionId))" }
-        if let verb { path += "/\(verb)" }
-        return path
+    /// `/documents/<id>/ingest` and `rest`, which names the session and verb.
+    private func path(_ documentId: String, _ rest: String = "") -> String {
+        "/documents/\(URLEncoding.encodeComponent(documentId))/ingest\(rest)"
     }
 
     /// Build a load's chunks from rows, ready for `uploadChunk`.
@@ -95,7 +93,7 @@ public final class DocumentIngestsAPI: @unchecked Sendable {
         let boundary = DocumentIngestMultipart.boundary()
         return try await transport.request(
             method: .post,
-            path: path(documentId, sessionId, "chunks"),
+            path: path(documentId, "/\(URLEncoding.encodeComponent(sessionId))/chunks"),
             bodyData: DocumentIngestMultipart.body(chunk: chunk, boundary: boundary),
             options: DocumentIngestMultipart.options(boundary: boundary)
         )
@@ -108,7 +106,7 @@ public final class DocumentIngestsAPI: @unchecked Sendable {
     /// - Stability: production
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func commit(documentId: String, sessionId: String) async throws -> DocumentIngestSession {
-        try await transport.request(method: .post, path: path(documentId, sessionId, "commit"))
+        try await transport.request(method: .post, path: path(documentId, "/\(URLEncoding.encodeComponent(sessionId))/commit"))
     }
 
     /// Give up on a session and sweep what it uploaded. Rows a committed load
@@ -117,14 +115,14 @@ public final class DocumentIngestsAPI: @unchecked Sendable {
     /// - Stability: production
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func abort(documentId: String, sessionId: String) async throws -> DocumentIngestSession {
-        try await transport.request(method: .post, path: path(documentId, sessionId, "abort"))
+        try await transport.request(method: .post, path: path(documentId, "/\(URLEncoding.encodeComponent(sessionId))/abort"))
     }
 
     /// One session's state and progress.
     /// - Stability: production
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func get(documentId: String, sessionId: String) async throws -> DocumentIngestSession {
-        try await transport.request(method: .get, path: path(documentId, sessionId))
+        try await transport.request(method: .get, path: path(documentId, "/\(URLEncoding.encodeComponent(sessionId))"))
     }
 
     /// A document's bulk-load sessions, newest first.

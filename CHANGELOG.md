@@ -20,6 +20,79 @@ true: the mirror has no tags. Corrected in #2367.)
 
 ## Unreleased
 
+### Deprecated: the group and collection document listings
+
+`GroupsAPI.listDocuments(groupId:)` and `GroupsAPI.listDatabases(groupId:)`
+are deprecated, as their by-type overloads already were: a group's databases
+are listed by `GET groups/{groupId}/db3`. `CollectionsAPI.listDocuments(collectionId:options:)`
+is deprecated: list a collection's databases with
+`listDb3(collectionId:options:)`. `addDocument` and
+`removeDocument` on `CollectionsAPI` are deprecated with no replacement. Each
+still answers as before.
+### Changed: the bucket blob object is production
+
+`client.blobBuckets.blobs(_:)` and the `BucketBlobContext` members the JS
+client ships as production are now `Stability: production` in Swift too:
+`bucket`, `upload(data:options:)`, `uploadFile(data:options:)`, the three
+`read(blobId:…)` overloads, `prefetch(blobIds:concurrency:)`,
+`downloadUrl(blobId:disposition:)`, `downloadRequest(blobId:disposition:)`,
+`uploadsAsync()`, `pauseUploadAsync(blobId:)`, `resumeUploadAsync(blobId:)`,
+`pauseAllAsync()` and `resumeAllAsync()`. `getMetadataBatch`, `getSignedUrls`
+and `evict` stay beta, as in JS. Signatures and behaviour are unchanged.
+
+### Fixed: `TomlSchemaLoader` loads a type file that renames a field
+
+`TomlSchemaLoader.load` now accepts `storedAs` on a field in strict mode and
+applies it as a generated model does: the renamed field is keyed by its stored
+name in `fields` and in unique constraints, `fieldNames` maps its current name
+to the stored one, and `fieldNameTypes` names the file's db3 type. A misused
+`storedAs` (not an identifier, reserved, `id`, or a name another field already
+uses) throws `TomlSchemaLoaderError.invalidStoredAs` with js-bao's message,
+strict or not. Before, strict mode refused any type file with a renamed field.
+### Changed: blobs up to 100 MB, and `uploadSigned` sends the file's SHA-256
+
+A database blob now takes up to 100 MB through `Db3BlobContext`, as a bucket
+blob does. `uploadSigned(url:data:contentType:)` on `client.blobBuckets` and
+`client.db3` now sends the base64 SHA-256 of the data in `X-Blob-Sha256`,
+which a signed upload over 10 MB must carry; signatures and results are
+unchanged. A blob over 10 MB is still read and not kept on the device.
+
+### Added: blob reads that keep no copy, and `evict(blobIds:)`
+
+`read(blobId:force:disposition:retainLocal:)` on `Db3BlobContext`,
+`BucketBlobContext`, `DocumentBlobContext` and `AgentSessionAttachments` (each
+`read` overload: bytes, `String`, `Decodable`) with `retainLocal: false`
+returns the bytes and keeps no copy in memory. A copy already kept is still
+used and is not removed; a call without `retainLocal` keeps its copy as before.
+
+`evict(blobIds:)` (beta) on `Db3BlobContext`, `BucketBlobContext` and
+`DocumentBlobContext` removes the named blobs' copies and returns
+`BlobEvictResult` (`evicted`, how many ids had a copy removed). It sends no
+request and works offline; a blob whose upload to the context is queued or in
+flight keeps its copy. An id of exactly `.` or `..` throws `.invalidArgument`
+before anything is removed. Like the rest of the documents family,
+`DocumentBlobContext.evict(blobIds:)` is deprecated; use it on
+`client.db3.blobs(_:)` instead.
+### Added: `signedUpload` on `Db3BlobContext.upload`
+
+A signed-in member uploads the one blob of a slot a server function minted
+naming them as `uploader` with
+`client.db3.blobs(db3Id).upload(data:options:signedUpload:)` (also
+`uploadFile(data:options:signedUpload:)`; beta). `Db3SignedUploadSlot`
+(`token`, `blobId`, optional `contentType` and `filename`) decodes straight
+from the mint's answer. The member needs no write access to the database. The
+upload goes through the upload queue under the slot's `blobId`, with the same
+offline, retry, restart and event behavior as any db3 upload, and the slot's
+`contentType` and `filename` replace the options'. A slot with an empty token
+or blob id, a blob id that is not a ULID, or one held on the device for
+another target or other bytes throws `JsBaoError` `.invalidArgument` before
+anything is stored.
+
+### Added: `lastErrorCode` on `BlobUploadFailedEvent`
+
+`BlobUploadFailedEvent.lastErrorCode` is the server's error code for the
+failure (for example `SIGNED_UPLOAD_EXPIRED`), on every failed event; `nil`
+for a network failure.
 ### Added: `ModelStringSetField.notContains(_:)`
 
 A string-set token builds `$notContains`: `f.tags.notContains("archived")`
@@ -167,6 +240,15 @@ calls are one request each and never queued (offline they throw `.offline`).
 
 Show blobs in your app through `read` or `BlobImage`; hand out a signed URL
 only as a link to something without a session.
+### Fixed: `ready()` throws the server's refusal of a db3 created on the device
+
+A `Db3Subscription`'s `ready()` on a db3 whose local-first `client.db3.create`
+the server refused (`DB3_CREATE_ROLE_REQUIRED` for a member under
+`untypedDb3Create = "admins"`, for one) waited out its `readyTimeout` and threw
+`DB3_READY_TIMEOUT`. It now throws a `JsBaoError` with the refusal's code and
+the db3 in `details["db3Id"]` as soon as the refusal arrives, and a `ready()`
+on a subscription made after the refusal throws it at once.
+
 ### Fixed: a signed-out app no longer comes back signed in after a relaunch
 
 An app terminated soon after `logout()` could relaunch signed in, restored from

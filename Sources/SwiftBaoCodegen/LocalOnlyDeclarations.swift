@@ -224,7 +224,7 @@ enum LocalOnlyDeclarations {
                     if let value = field[key] { options[prop] = try json(value.tomlValue, context) }
                 }
                 if let values = field["enum"] { options["enum"] = try json(values.tomlValue, context) }
-                for (key, prop) in [("enforce_enum", "enforceEnum"), ("deprecated", "deprecated"), ("cleared", "cleared")]
+                for (key, prop) in [("enforce_enum", "enforceEnum"), ("deprecated", "deprecated"), ("cleared", "cleared"), ("triggerBefore", "triggerBefore")]
                 where field[key]?.bool == true {
                     options[prop] = .bool(true)
                 }

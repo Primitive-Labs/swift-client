@@ -31,7 +31,7 @@ import Foundation
 /// (Kingfisher, Nuke) sends `downloadRequest(blobId:disposition:)`, which does.
 public final class BucketBlobContext: Sendable {
     /// The bucket, its id or key as given to `blobs(_:)`.
-    /// - Stability: beta
+    /// - Stability: production
     public let bucket: String
     private let transport: any Transport
     private let blobManager: BlobManager
@@ -80,7 +80,7 @@ public final class BucketBlobContext: Sendable {
     ///   - options: The filename, content type, tags, the blob's id and `retainLocal`.
     /// - Throws: `HttpError` for a refusal: 403 for a caller the preset does
     ///   not admit, 409 for other bytes already stored under the id.
-    /// - Stability: beta
+    /// - Stability: production
     public func upload(data: Data, options: BucketBlobUploadOptions = BucketBlobUploadOptions()) async throws -> BlobUploadResult {
         try refuseDotSegments()
         return try await blobManager.uploadFromSource(
@@ -99,7 +99,7 @@ public final class BucketBlobContext: Sendable {
     /// - Parameters:
     ///   - data: The bytes.
     ///   - options: The filename, content type, tags, the blob's id and `retainLocal`.
-    /// - Stability: beta
+    /// - Stability: production
     @discardableResult
     public func uploadFile(data: Data, options: BucketBlobUploadOptions = BucketBlobUploadOptions()) async throws -> BlobUploadFileResult {
         let result = try await upload(data: data, options: options)
@@ -220,7 +220,7 @@ public final class BucketBlobContext: Sendable {
     /// - Parameters:
     ///   - blobId: The blob.
     ///   - disposition: Serve it `inline` (display) or as an `attachment` (download).
-    /// - Stability: beta
+    /// - Stability: production
     public func downloadUrl(blobId: String, disposition: BlobDisposition? = nil) -> String {
         // The bucket family's route throws only for a dot segment, which has no URL.
         (try? blobManager.downloadUrl(family: .bucket, documentId: bucket, blobId: blobId, disposition: disposition)) ?? ""
@@ -235,7 +235,7 @@ public final class BucketBlobContext: Sendable {
     ///   - disposition: Serve it `inline` (display) or as an `attachment` (download).
     /// - Throws: `JsBaoError` `.invalidArgument` when the client has no API
     ///   URL or app id, or when the bucket or `blobId` is exactly `.` or `..`.
-    /// - Stability: beta
+    /// - Stability: production
     public func downloadRequest(blobId: String, disposition: BlobDisposition? = nil) throws -> URLRequest {
         guard let request = try blobManager.downloadRequest(
             family: .bucket, documentId: bucket, blobId: blobId, disposition: disposition
@@ -283,13 +283,20 @@ public final class BucketBlobContext: Sendable {
     ///   - blobId: The blob.
     ///   - force: Fetch from the server even with a local copy.
     ///   - disposition: The variant to read and keep (`inline` by default).
+    ///   - retainLocal: Keep the downloaded bytes for the next read. With
+    ///     `false`, a download keeps no copy; a copy already kept is still
+    ///     used and is not removed.
     /// - Throws: `JsBaoError` `.offline` with no local copy while the client
     ///   is offline; `HttpError` for a refusal (a 403 or 404 also removes the
     ///   blob's local copies).
-    /// - Stability: beta
-    public func read(blobId: String, force: Bool = false, disposition: BlobDisposition? = nil) async throws -> Data {
+    /// - Stability: production
+    public func read(
+        blobId: String, force: Bool = false, disposition: BlobDisposition? = nil, retainLocal: Bool = true
+    ) async throws -> Data {
         try refuseDotSegments([blobId])
-        return try await blobManager.read(family: .bucket, documentId: bucket, blobId: blobId, force: force, disposition: disposition)
+        return try await blobManager.read(
+            family: .bucket, documentId: bucket, blobId: blobId, force: force, disposition: disposition, retainLocal: retainLocal
+        )
     }
 
     /// A blob's bytes as UTF-8 text.
@@ -298,9 +305,12 @@ public final class BucketBlobContext: Sendable {
     ///   - type: `String.self`.
     ///   - force: Fetch from the server even with a local copy.
     ///   - disposition: The variant to read and keep (`inline` by default).
-    /// - Stability: beta
-    public func read(blobId: String, as type: String.Type, force: Bool = false, disposition: BlobDisposition? = nil) async throws -> String {
-        let data = try await read(blobId: blobId, force: force, disposition: disposition)
+    ///   - retainLocal: Keep the downloaded bytes for the next read.
+    /// - Stability: production
+    public func read(
+        blobId: String, as type: String.Type, force: Bool = false, disposition: BlobDisposition? = nil, retainLocal: Bool = true
+    ) async throws -> String {
+        let data = try await read(blobId: blobId, force: force, disposition: disposition, retainLocal: retainLocal)
         guard let string = String(data: data, encoding: .utf8) else {
             throw JsBaoError(code: .invalidArgument, message: "Blob \(blobId) is not valid UTF-8 text")
         }
@@ -313,10 +323,28 @@ public final class BucketBlobContext: Sendable {
     ///   - type: The `Decodable` type.
     ///   - force: Fetch from the server even with a local copy.
     ///   - disposition: The variant to read and keep (`inline` by default).
-    /// - Stability: beta
-    public func read<T: Decodable>(blobId: String, as type: T.Type, force: Bool = false, disposition: BlobDisposition? = nil) async throws -> T {
-        let data = try await read(blobId: blobId, force: force, disposition: disposition)
+    ///   - retainLocal: Keep the downloaded bytes for the next read.
+    /// - Stability: production
+    public func read<T: Decodable>(
+        blobId: String, as type: T.Type, force: Bool = false, disposition: BlobDisposition? = nil, retainLocal: Bool = true
+    ) async throws -> T {
+        let data = try await read(blobId: blobId, force: force, disposition: disposition, retainLocal: retainLocal)
         return try JSONCoding.decoder.decode(T.self, from: data)
+    }
+
+    /// Remove the device's copies of the named blobs (every disposition).
+    /// Sends no request, works offline, and leaves the blobs on the server;
+    /// the copy of a blob whose upload to this bucket is queued or in flight
+    /// stays.
+    /// - Parameter blobIds: The blobs whose copies go.
+    /// - Returns: How many of the named ids had a copy removed.
+    /// - Throws: `.invalidArgument` when the bucket or a blob id is exactly
+    ///   `.` or `..`, before anything is removed.
+    /// - Stability: beta
+    @discardableResult
+    public func evict(blobIds: [String]) async throws -> BlobEvictResult {
+        try refuseDotSegments(blobIds)
+        return BlobEvictResult(evicted: await blobManager.evict(family: .bucket, container: bucket, blobIds: blobIds))
     }
 
     /// Keep local copies of blobs ahead of use. A blob that cannot be fetched
@@ -325,7 +353,7 @@ public final class BucketBlobContext: Sendable {
     /// - Parameters:
     ///   - blobIds: The blobs.
     ///   - concurrency: How many downloads run at once.
-    /// - Stability: beta
+    /// - Stability: production
     public func prefetch(blobIds: [String], concurrency: Int = 2) async {
         await blobManager.prefetch(family: .bucket, documentId: bucket, blobIds: blobIds, concurrency: concurrency)
     }
@@ -333,14 +361,14 @@ public final class BucketBlobContext: Sendable {
     // MARK: - Upload queue
 
     /// This bucket's queued uploads, most recently changed first.
-    /// - Stability: beta
+    /// - Stability: production
     public func uploadsAsync() async -> [BlobUploadStatus] {
         await blobManager.listUploads(documentId: bucket, family: .bucket)
     }
 
     /// Pause one of this bucket's queued uploads; `false` when none is pausable.
     /// - Parameter blobId: The upload's blob.
-    /// - Stability: beta
+    /// - Stability: production
     @discardableResult
     public func pauseUploadAsync(blobId: String) async -> Bool {
         await blobManager.pauseUpload(blobId, documentId: bucket, family: .bucket)
@@ -348,20 +376,20 @@ public final class BucketBlobContext: Sendable {
 
     /// Resume one of this bucket's paused uploads; `false` when none is paused.
     /// - Parameter blobId: The upload's blob.
-    /// - Stability: beta
+    /// - Stability: production
     @discardableResult
     public func resumeUploadAsync(blobId: String) async -> Bool {
         await blobManager.resumeUpload(blobId, documentId: bucket, family: .bucket)
     }
 
     /// Pause every queued upload of this bucket.
-    /// - Stability: beta
+    /// - Stability: production
     public func pauseAllAsync() async {
         await blobManager.pauseAll(documentId: bucket, family: .bucket)
     }
 
     /// Resume every paused upload of this bucket.
-    /// - Stability: beta
+    /// - Stability: production
     public func resumeAllAsync() async {
         await blobManager.resumeAll(documentId: bucket, family: .bucket)
     }

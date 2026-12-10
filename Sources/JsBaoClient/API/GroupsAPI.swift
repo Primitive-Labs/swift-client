@@ -232,6 +232,7 @@ public final class GroupsAPI: @unchecked Sendable {
 
     /// Lists all documents accessible to a group, with the granted permission.
     /// - Stability: production
+    @available(*, deprecated, message: "Use GET /groups/{groupId}/db3 (api-surface-stability)")
     public func listDocuments(groupId: String) async throws -> [GroupDocumentInfo] {
         try await transport.request(method: .get, path: "\(Self.path(groupId))/documents")
     }
@@ -246,6 +247,7 @@ public final class GroupsAPI: @unchecked Sendable {
     /// Lists databases the group has access to (via `DatabaseGroupPermission`).
     /// Mirrors js-bao's `groups.listDatabases(groupId)`.
     /// - Stability: production
+    @available(*, deprecated, message: "Use GET /groups/{groupId}/db3 (api-surface-stability)")
     public func listDatabases(groupId: String) async throws -> [GroupDatabaseInfo] {
         try await transport.request(method: .get, path: "\(Self.path(groupId))/databases")
     }

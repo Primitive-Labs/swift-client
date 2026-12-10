@@ -46,7 +46,7 @@ public final class BlobBucketsAPI: @unchecked Sendable {
     /// let uploaded = try await blobs.upload(data: png, options: BucketBlobUploadOptions(contentType: "image/png"))
     /// ```
     /// - Parameter bucketIdOrKey: The bucket's id or key.
-    /// - Stability: beta
+    /// - Stability: production
     public func blobs(_ bucketIdOrKey: String) -> BucketBlobContext {
         BucketBlobContext(bucket: bucketIdOrKey, transport: transport, blobManager: blobManager)
     }

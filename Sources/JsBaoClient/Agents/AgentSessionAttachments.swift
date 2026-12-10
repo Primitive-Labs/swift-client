@@ -209,20 +209,26 @@ public final class AgentSessionAttachments: Sendable {
     /// - Parameters:
     ///   - force: download again even when a local copy exists.
     ///   - disposition: read the `inline` (default) or `attachment` variant.
+    ///   - retainLocal: keep the downloaded bytes for the next read. With
+    ///     `false`, a download keeps no copy; a copy already kept is still
+    ///     used and is not removed.
     /// - Stability: beta
-    public func read(blobId: String, force: Bool = false, disposition: BlobDisposition? = nil) async throws -> Data {
+    public func read(
+        blobId: String, force: Bool = false, disposition: BlobDisposition? = nil, retainLocal: Bool = true
+    ) async throws -> Data {
         try requireOpen()
         return try await manager.readSessionAttachment(
-            sessionId: sessionId, documentId: documentId, blobId: blobId, force: force, disposition: disposition
+            sessionId: sessionId, documentId: documentId, blobId: blobId, force: force, disposition: disposition,
+            retainLocal: retainLocal
         )
     }
 
     /// Read a file of the session as UTF-8 text.
     /// - Stability: beta
     public func read(
-        blobId: String, as type: String.Type, force: Bool = false, disposition: BlobDisposition? = nil
+        blobId: String, as type: String.Type, force: Bool = false, disposition: BlobDisposition? = nil, retainLocal: Bool = true
     ) async throws -> String {
-        let data = try await read(blobId: blobId, force: force, disposition: disposition)
+        let data = try await read(blobId: blobId, force: force, disposition: disposition, retainLocal: retainLocal)
         guard let string = String(data: data, encoding: .utf8) else {
             throw JsBaoError(code: .invalidArgument, message: "Attachment \(blobId) is not valid UTF-8 text")
         }
@@ -232,9 +238,9 @@ public final class AgentSessionAttachments: Sendable {
     /// Read a file of the session and JSON-decode it.
     /// - Stability: beta
     public func read<T: Decodable>(
-        blobId: String, as type: T.Type, force: Bool = false, disposition: BlobDisposition? = nil
+        blobId: String, as type: T.Type, force: Bool = false, disposition: BlobDisposition? = nil, retainLocal: Bool = true
     ) async throws -> T {
-        let data = try await read(blobId: blobId, force: force, disposition: disposition)
+        let data = try await read(blobId: blobId, force: force, disposition: disposition, retainLocal: retainLocal)
         return try JSONCoding.decoder.decode(T.self, from: data)
     }
 

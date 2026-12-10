@@ -50,6 +50,8 @@ final class CollectionsTests: XCTestCase {
         XCTAssertEqual(result.name, "updated-name")
     }
 
+    /// Calls a member deprecated with the collection documents routes (#7044).
+    @available(*, deprecated)
     func testAddDocumentToCollection() async throws {
         let created = try await client.collections.create(params: CreateCollectionParams(name: "doc-test"))
         let collectionId = created.collectionId
@@ -58,6 +60,8 @@ final class CollectionsTests: XCTestCase {
         XCTAssertEqual(result.documentId, documentId)
     }
 
+    /// Calls a member deprecated with the collection documents routes (#7044).
+    @available(*, deprecated)
     func testListDocumentsInCollection() async throws {
         let created = try await client.collections.create(params: CreateCollectionParams(name: "list-docs-test"))
         let collectionId = created.collectionId
@@ -66,6 +70,8 @@ final class CollectionsTests: XCTestCase {
         XCTAssertEqual(result.items.count, 1)
     }
 
+    /// Calls a member deprecated with the collection documents routes (#7044).
+    @available(*, deprecated)
     func testRemoveDocumentFromCollection() async throws {
         let created = try await client.collections.create(params: CreateCollectionParams(name: "remove-doc-test"))
         let collectionId = created.collectionId

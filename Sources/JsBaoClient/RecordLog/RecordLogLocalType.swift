@@ -135,7 +135,7 @@ private let recordLogFieldOptionDirections: [String: String] = [
     "type": "type", "dims": "vector", "element": "vector", "required": "required", "indexed": "index", "unique": "index",
     "enum": "enum", "enforceEnum": "enforce", "default": "default", "autoAssign": "changed", "autoStamp": "changed",
     "maxLength": "changed", "maxCount": "changed", "deprecated": "ignored", "cleared": "ignored", "storedAs": "ignored",
-    "description": "ignored", "class_name": "ignored",
+    "triggerBefore": "ignored", "description": "ignored", "class_name": "ignored",
 ]
 
 /// The changes in one field's options from `a` to `b`, at most one per kind.

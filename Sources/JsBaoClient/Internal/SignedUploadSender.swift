@@ -8,8 +8,9 @@ import Foundation
 /// It asks the networking gate first and throws `.offline` before anything
 /// is sent; refuses a string that is not an absolute http(s) URL; with
 /// `requireBucket`, refuses a URL whose token names a db3. The request
-/// carries `Content-Type` and the client's identity headers, never
-/// `Authorization`. It is never queued, retried or kept on the device, and
+/// carries `Content-Type`, the base64 SHA-256 of the bytes in
+/// `X-Blob-Sha256` (the door requires it of an upload over 10 MB) and the
+/// client's identity headers, never `Authorization`. It is never queued, retried or kept on the device, and
 /// the URL (which is the credential) is never logged or put in an error.
 final class SignedUploadSender: @unchecked Sendable {
     /// The one network call: `NetworkSession.data(for:)`.
@@ -85,6 +86,7 @@ final class SignedUploadSender: @unchecked Sendable {
         if let type = contentType ?? payload?.contentType {
             request.setValue(type, forHTTPHeaderField: "Content-Type")
         }
+        request.setValue(hashSHA256Base64(data), forHTTPHeaderField: "X-Blob-Sha256")
 
         let send: Send = { try await NetworkSession.data(for: $0) }
         let body: Data

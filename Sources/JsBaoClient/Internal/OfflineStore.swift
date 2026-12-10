@@ -860,6 +860,9 @@ struct PersistedUploadRecord: Codable, Sendable, Equatable {
     var destination: UploadDestination?
     /// A bucket upload's tags; absent on every other upload.
     var tags: [String]?
+    /// A db3 upload slot's token, sent as `X-Blob-Upload-Token`; absent on
+    /// every other upload, and on every record written before slots.
+    var uploadToken: String?
 
     init(
         queueId: String, documentId: String, blobId: String, filename: String, contentType: String,
@@ -890,6 +893,7 @@ struct PersistedUploadRecord: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case queueId, documentId, blobId, filename, contentType, sha256Base64, disposition, retainLocal
         case numBytes, status, attempts, nextAttemptAt, createdAt, updatedAt, lastError, lastErrorCode, destination, tags
+        case uploadToken
     }
 
     /// Tolerant, as JS `hydrateUploadsForIdentity` is: unknown keys are
@@ -915,6 +919,7 @@ struct PersistedUploadRecord: Codable, Sendable, Equatable {
         lastErrorCode = try c.decodeIfPresent(String.self, forKey: .lastErrorCode)
         destination = try? c.decodeIfPresent(UploadDestination.self, forKey: .destination)
         tags = try? c.decodeIfPresent([String].self, forKey: .tags)
+        uploadToken = try? c.decodeIfPresent(String.self, forKey: .uploadToken)
     }
 }
 

@@ -91,6 +91,7 @@ public final class CollectionsAPI: @unchecked Sendable {
 
     /// Add a document to a collection.
     /// - Stability: production
+    @available(*, deprecated, message: "No successor. (api-surface-stability)")
     public func addDocument(collectionId: String, documentId: String) async throws -> CollectionDocumentInfo {
         try await transport.request(
             method: .post,
@@ -101,6 +102,7 @@ public final class CollectionsAPI: @unchecked Sendable {
 
     /// Remove a document from a collection.
     /// - Stability: production
+    @available(*, deprecated, message: "No successor. (api-surface-stability)")
     public func removeDocument(collectionId: String, documentId: String) async throws -> SuccessResult {
         try await transport.request(
             method: .delete,
@@ -111,6 +113,7 @@ public final class CollectionsAPI: @unchecked Sendable {
     /// List all documents in a collection, each with the caller's effective
     /// permission.
     /// - Stability: production
+    @available(*, deprecated, message: "Use GET /collections/{collectionId}/db3 (api-surface-stability)")
     public func listDocuments(collectionId: String, options: PaginationOptions? = nil) async throws -> PaginatedResult<CollectionDocumentInfo> {
         let page: CollectionDocumentPage = try await transport.request(
             method: .get,

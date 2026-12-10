@@ -420,23 +420,27 @@ final class WsAuthRecoveryTests: XCTestCase {
         XCTAssertEqual(host.reconnectCount, 1, "exactly one reconnect for one recovery")
     }
 
-    /// An exhausted budget stops the client; the pending reconnect goes with
-    /// it, or a later refresh would revive a connection the policy just gave up
-    /// on (JS parity: `setShouldConnect(false)` clears it).
+    /// An exhausted budget stops the client, and a later refresh must not
+    /// revive a connection the policy just gave up on (JS parity:
+    /// `setShouldConnect(false)` clears the pending reconnect). Refreshes that
+    /// succeed while the handshake is still refused are what exhaust it;
+    /// `.network` refreshes never do (#6953,
+    /// `WsAuthRecoveryOutageHermeticTests`).
     func testExhaustionClearsThePendingReconnect() async {
         let clock = Clock()
         let recovery = makeRecovery(clock)
         let host = FakeHost()
-        host.outcomes = [.network(nil)]
+        host.outcomes = [.success]
 
         for _ in 0...WsAuthRecovery.maxRefreshAttempts {
             recovery.noteConnecting()
             await recovery.handleClose(code: 4401, reason: nil, host: host)
         }
         XCTAssertEqual(host.authFailures.map(\.reason), ["ws_handshake_refresh_exhausted"])
+        let reconnectsBeforeGivingUp = host.reconnectCount
 
         await recovery.handleAuthRefreshRecovered(host: host)
-        XCTAssertEqual(host.reconnectCount, 0, "a client that gave up stays down")
+        XCTAssertEqual(host.reconnectCount, reconnectsBeforeGivingUp, "a client that gave up stays down")
     }
 
     /// JS parity: `handleWebSocketConnecting` and `handleWebSocketOpen` both

@@ -61,6 +61,19 @@ public struct Db3BlobBatchDeleteResult: Decodable, Sendable, Equatable {
     }
 }
 
+/// Result of `evict(blobIds:)` on a blob context: how many of the named ids
+/// had a copy removed from the device. Mirrors JS `BlobEvictResult`
+/// (`{ evicted }`).
+/// - Stability: beta
+public struct BlobEvictResult: Sendable, Equatable {
+    /// The number of distinct named ids for which a copy was removed.
+    public let evicted: Int
+
+    public init(evicted: Int) {
+        self.evicted = evicted
+    }
+}
+
 /// Result of `DocumentBlobContext.delete`. Mirrors JS `{ deleted: boolean }`.
 public struct BlobDeleteResult: Decodable, Sendable, Equatable {
     public let deleted: Bool
@@ -144,6 +157,42 @@ public struct Db3SignedUploadResult: Decodable, Sendable, Equatable {
     public let contentType: String
     public let numBytes: Int
     public let createdAt: String
+}
+
+/// An upload slot a server function minted with
+/// `ctx.api.db3.blobs.signedUploadUrl` naming the signed-in member as
+/// `uploader`, for `Db3BlobContext.upload(data:options:signedUpload:)`.
+/// Decode it straight from the mint's answer: `token` and `blobId` are
+/// required, and `contentType` and `filename`, when present, are used in
+/// place of the upload options'. Mirrors JS `Db3SignedUploadSlot`.
+///
+/// ```swift
+/// let slot = try JSONDecoder().decode(Db3SignedUploadSlot.self, from: mintAnswer)
+/// try await client.db3.blobs(db3Id).upload(data: photo, signedUpload: slot)
+/// ```
+/// - Stability: beta
+public struct Db3SignedUploadSlot: Codable, Sendable, Equatable {
+    /// The slot's upload token.
+    public let token: String
+    /// The id the blob is stored under, a ULID minted with the slot.
+    public let blobId: String
+    /// The media type the slot admits.
+    public let contentType: String?
+    /// The filename the blob is stored with.
+    public let filename: String?
+
+    /// A slot from its parts, as the mint answered them.
+    /// - Parameters:
+    ///   - token: The slot's upload token.
+    ///   - blobId: The blob id the slot was minted for.
+    ///   - contentType: The media type the slot admits.
+    ///   - filename: The filename the blob is stored with.
+    public init(token: String, blobId: String, contentType: String? = nil, filename: String? = nil) {
+        self.token = token
+        self.blobId = blobId
+        self.contentType = contentType
+        self.filename = filename
+    }
 }
 
 // MARK: - Metadata batches (bucket and db3 blob contexts)

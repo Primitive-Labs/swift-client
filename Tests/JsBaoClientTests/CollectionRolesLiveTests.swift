@@ -73,6 +73,8 @@ final class CollectionRolesLiveTests: XCTestCase {
 
     // MARK: - Behavior 24
 
+    /// Calls a member deprecated with the collection documents routes (#7044).
+    @available(*, deprecated)
     func testOwnerGivesRolesAndTheTableDecidesWhoAdds() async throws {
         let collection = try await makeCollection()
         let id = collection.collectionId

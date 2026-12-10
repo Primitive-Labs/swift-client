@@ -37,12 +37,10 @@ public final class Db3IngestsAPI: @unchecked Sendable {
         self.awaitCreate = awaitCreate
     }
 
-    private func path(_ db3Id: String, _ sessionId: String? = nil, _ verb: String? = nil) throws -> String {
-        let db3 = try URLEncoding.pathSegment(db3Id, name: "db3Id")
-        var path = "/db3/\(db3)/ingest"
-        if let sessionId { path += "/\(try URLEncoding.pathSegment(sessionId, name: "sessionId"))" }
-        if let verb { path += "/\(verb)" }
-        return path
+    /// `/db3/<id>/ingest` and `rest`, which names the session and verb. A
+    /// `.` or `..` db3 id is refused.
+    private func path(_ db3Id: String, _ rest: String = "") throws -> String {
+        "/db3/\(try URLEncoding.pathSegment(db3Id, name: "db3Id"))/ingest\(rest)"
     }
 
     /// Build a load's chunks from rows, ready for `uploadChunk`: the chunks
@@ -89,7 +87,8 @@ public final class Db3IngestsAPI: @unchecked Sendable {
         sessionId: String,
         chunk: DocumentIngestChunk
     ) async throws -> DocumentIngestChunkUploadResult {
-        let target = try path(db3Id, sessionId, "chunks")
+        let session = try URLEncoding.pathSegment(sessionId, name: "sessionId")
+        let target = try path(db3Id, "/\(session)/chunks")
         try await awaitCreate(db3Id)
         let boundary = DocumentIngestMultipart.boundary()
         return try await transport.request(
@@ -107,7 +106,8 @@ public final class Db3IngestsAPI: @unchecked Sendable {
     /// offline or after 30 seconds, or the create's refusal (see ``Db3API``).
     /// - Stability: beta
     public func commit(db3Id: String, sessionId: String) async throws -> DocumentIngestSession {
-        let target = try path(db3Id, sessionId, "commit")
+        let session = try URLEncoding.pathSegment(sessionId, name: "sessionId")
+        let target = try path(db3Id, "/\(session)/commit")
         try await awaitCreate(db3Id)
         return try await transport.request(method: .post, path: target)
     }
@@ -119,7 +119,8 @@ public final class Db3IngestsAPI: @unchecked Sendable {
     /// offline or after 30 seconds, or the create's refusal (see ``Db3API``).
     /// - Stability: beta
     public func abort(db3Id: String, sessionId: String) async throws -> DocumentIngestSession {
-        let target = try path(db3Id, sessionId, "abort")
+        let session = try URLEncoding.pathSegment(sessionId, name: "sessionId")
+        let target = try path(db3Id, "/\(session)/abort")
         try await awaitCreate(db3Id)
         return try await transport.request(method: .post, path: target)
     }
@@ -130,7 +131,8 @@ public final class Db3IngestsAPI: @unchecked Sendable {
     /// offline or after 30 seconds, or the create's refusal (see ``Db3API``).
     /// - Stability: beta
     public func get(db3Id: String, sessionId: String) async throws -> DocumentIngestSession {
-        let target = try path(db3Id, sessionId)
+        let session = try URLEncoding.pathSegment(sessionId, name: "sessionId")
+        let target = try path(db3Id, "/\(session)")
         try await awaitCreate(db3Id)
         return try await transport.request(method: .get, path: target)
     }

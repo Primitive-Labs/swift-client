@@ -98,6 +98,11 @@ public struct FieldDescriptor: Equatable, Hashable, Sendable {
     /// required check, as it counts a field with a `default`. Not written to
     /// `_meta`.
     public var defaultOnRead: Bool
+    /// The field's `triggerBefore`: a db3 delete hands the value it
+    /// held to change triggers. Kept as the type file declares it (`false`
+    /// when absent); nothing on the client reads it, and it is not written
+    /// to `_meta`.
+    public var triggerBefore: Bool
 
     public init(
         type: PrimitiveFieldType,
@@ -111,7 +116,8 @@ public struct FieldDescriptor: Equatable, Hashable, Sendable {
         autoStamp: AutoStamp? = nil,
         dims: Int? = nil,
         element: VectorElement? = nil,
-        defaultOnRead: Bool = false
+        defaultOnRead: Bool = false,
+        triggerBefore: Bool = false
     ) {
         self.type = type
         self.indexed = indexed
@@ -125,6 +131,7 @@ public struct FieldDescriptor: Equatable, Hashable, Sendable {
         self.dims = dims
         self.element = element
         self.defaultOnRead = defaultOnRead
+        self.triggerBefore = triggerBefore
     }
 
     /// A vector field's encoding: its `dims` and `element`, or `nil` when the

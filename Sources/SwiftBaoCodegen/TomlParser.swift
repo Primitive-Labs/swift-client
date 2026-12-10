@@ -53,6 +53,8 @@ enum CodegenError: Error, CustomStringConvertible {
     /// An `enforce_enum` that is not `true` or `false` (#5897): it never
     /// reads as enforcement off.
     case invalidEnforceEnum(model: String, field: String)
+    /// A `triggerBefore` that is not `true` or `false` (#6674).
+    case invalidTriggerBefore(model: String, field: String)
     /// A misused `storedAs` (a renamed db3 field's stored name); `message`
     /// is js-bao's `[models.<model>.fields.<field>]: storedAs …` sentence.
     case invalidStoredAs(message: String)
@@ -129,6 +131,8 @@ enum CodegenError: Error, CustomStringConvertible {
             return "Model `\(model)` field `\(field)`: \(reason)"
         case let .invalidEnforceEnum(model, field):
             return "[models.\(model).fields.\(field)]: enforce_enum must be true or false"
+        case let .invalidTriggerBefore(model, field):
+            return "[models.\(model).fields.\(field)]: triggerBefore must be true or false"
         case let .invalidStoredAs(message):
             return message
         case let .vectorInUniqueConstraint(model, constraint, field):
@@ -154,6 +158,7 @@ private enum KnownKeys {
         "type", "indexed", "unique", "required", "auto_assign",
         "auto_stamp", "max_length", "max_count", "default", "enum",
         "enforce_enum", "dims", "element", "deprecated", "cleared", "storedAs",
+        "triggerBefore",
     ]
     static let relationship: Set<String> = [
         "type", "model", "related_id_field", "join_model",
@@ -737,6 +742,11 @@ enum TomlParser {
         // It changes nothing the codegen emits: the room enforces it.
         if let flag = table["enforce_enum"], flag.bool == nil {
             throw CodegenError.invalidEnforceEnum(model: modelName, field: fieldName)
+        }
+        // `triggerBefore` takes `true` or `false`, strict or not, as js-bao's loader judges it (#6674).
+        // It changes nothing the codegen emits: the room reads it.
+        if let flag = table["triggerBefore"], flag.bool == nil {
+            throw CodegenError.invalidTriggerBefore(model: modelName, field: fieldName)
         }
         let autoStamp = try decodeAutoStamp(
             table["auto_stamp"], modelName: modelName, fieldName: fieldName

@@ -334,12 +334,20 @@ final class WsAuthRecovery: @unchecked Sendable {
                 await host.wsAuthRecoveryStopConnecting()
 
             case .network(let error):
-                // A transient outage, not a credential problem. Leave the
-                // transport's own reconnect backoff to keep retrying; the next
-                // failure gets another attempt from the same window budget.
-                // Arm the fast path so a refresh that succeeds once
-                // connectivity returns reconnects immediately.
-                lock.withLock { reconnectPending = true }
+                // A transient outage, not a credential problem: the refresh
+                // never reached the server, so nothing was learned about the
+                // token. The attempt is given back — an offline period fails
+                // every connect this way, and spending the budget on it turned
+                // the connection off for good while the token was still held
+                // (#6953). Only `.invalid`, or refreshes that succeed while the
+                // handshake is still refused, exhaust it. Leave the transport's
+                // own reconnect backoff to keep retrying, and arm the fast path
+                // so a refresh that succeeds once connectivity returns
+                // reconnects immediately.
+                lock.withLock {
+                    refreshAttempts = max(0, refreshAttempts - 1)
+                    reconnectPending = true
+                }
                 logger.warn(
                     "[WS Auth] Token refresh deferred after auth failure:",
                     error?.localizedDescription ?? "network"

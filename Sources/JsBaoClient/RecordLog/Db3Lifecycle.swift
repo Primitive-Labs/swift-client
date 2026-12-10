@@ -405,6 +405,8 @@ final class Db3Lifecycle: @unchecked Sendable {
            !lock.withLock({ reopening.contains(db3Id) }) {
             deps.resync(db3Id)
         }
+        // Subscribed after the server refused the db3's create: its ready throws that refusal.
+        rejectRefusedCreate(db3Id)
         reconcile(db3Id)
         kick(db3Id)
         return subscription
@@ -1393,7 +1395,34 @@ final class Db3Lifecycle: @unchecked Sendable {
 
     /// A db3 created on this device committed, or was refused: its state is read again.
     func createChanged(_ db3Id: String) {
+        rejectRefusedCreate(db3Id)
         kick(db3Id)
+    }
+
+    /// The server's refusal of the db3's create, as `ready()` throws it
+    /// (`details["db3Id"]`), while the create is pending here and refused;
+    /// otherwise `nil`.
+    private func createRefusalError(_ db3Id: String) -> JsBaoError? {
+        guard !isLocalOnly(db3Id), deps.isPendingCreate(db3Id), let refusal = deps.createRefusal(db3Id) else { return nil }
+        return JsBaoError(
+            code: JsBaoErrorCode(rawValue: refusal.code), message: refusal.message,
+            details: ["db3Id": .string(db3Id)]
+        )
+    }
+
+    /// #6693 — the server refused the db3's create: no room will serve it, so
+    /// every `ready()` still waiting on it throws the refusal now rather than
+    /// its timeout. The subscriptions stay attached and keep hearing its state.
+    private func rejectRefusedCreate(_ db3Id: String) {
+        guard let error = createRefusalError(db3Id) else { return }
+        for handle in handlesOf(db3Id) where !handle.subscription.readySettled {
+            lock.withLock {
+                handle.timer?.cancel()
+                handle.timer = nil
+                handle.timerGeneration += 1
+            }
+            handle.subscription.reject(error)
+        }
     }
 
     /// Writes to the db3 were handed back.

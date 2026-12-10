@@ -176,7 +176,10 @@ public final class Db3Subscription: @unchecked Sendable {
     /// Returns when the db3 is first `live` after this subscribe. Throws
     /// `DB3_READY_TIMEOUT` (no progress within `readyTimeout`),
     /// `DB3_ACCESS_REFUSED` (the room refused access), `DB3_DISPOSED` (the
-    /// subscription ended first) or `NOT_A_DB3` (the id is not a db3). A
+    /// subscription ended first) or `NOT_A_DB3` (the id is not a db3). For a
+    /// db3 created on this device whose create the server refused, it throws
+    /// the refusal's code at once (`DB3_CREATE_ROLE_REQUIRED`, for one), with
+    /// the db3 in `details["db3Id"]`. A
     /// `DB3_DISPOSED` error says why in `details["reason"]`: `disposed`
     /// (`dispose()`), `destroyed` (the client was destroyed), `closed` (a
     /// document door closed the db3), `evicted` (its local copy was removed)
