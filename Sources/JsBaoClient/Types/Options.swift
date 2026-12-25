@@ -448,6 +448,18 @@ public struct CloseDocumentOptions: Sendable {
     }
 }
 
+/// Options for `client.evictAllLocal(options:)`.
+public struct EvictAllLocalOptions: Sendable, Equatable {
+    /// Keep what the server does not have yet: a db3 copy with unsent writes
+    /// or still being created, and a document with unsynced local changes.
+    /// `false` removes them, their unsent writes discarded.
+    public var onlySynced: Bool
+
+    public init(onlySynced: Bool = false) {
+        self.onlySynced = onlySynced
+    }
+}
+
 public struct EvictDocumentOptions: Sendable {
     public var force: Bool
 

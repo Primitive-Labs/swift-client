@@ -71,9 +71,11 @@ public final class GroupsAPI: @unchecked Sendable {
     }
 
     /// Deletes a group by its ID. Only the owner, or an app owner or admin,
-    /// may delete. Returns `{ success }`.
+    /// may delete. The group stops granting access as soon as this returns.
+    /// A large group's memberships and grants are removed in the background:
+    /// the result then carries `status == "deleting"`.
     /// - Stability: production
-    public func delete(groupId: String) async throws -> SuccessResult {
+    public func delete(groupId: String) async throws -> GroupDeleteResult {
         try await transport.request(method: .delete, path: Self.path(groupId))
     }
 

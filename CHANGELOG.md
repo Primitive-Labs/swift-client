@@ -20,6 +20,35 @@ true: the mirror has no tags. Corrected in #2367.)
 
 ## Unreleased
 
+### Breaking: `evictAllLocal()` removes synced database copies
+
+`client.evictAllLocal()` removes the device's copies of synced databases, as the
+JavaScript client's does; before, it left every one on the device. A copy the
+client is subscribed to or holds open is kept, and so is a local-only database.
+Each removed copy emits `Db3EvictedEvent` with `reason: .explicit`, and its
+unsent writes are handed back as `DOCUMENT_STORE_PURGED`.
+
+```swift
+await client.evictAllLocal()
+await client.evictAllLocal(options: EvictAllLocalOptions(onlySynced: true))
+```
+
+`onlySynced` also keeps a copy with unsent writes or still being created, and a
+document with unsynced local changes. `evictAllLocal(force:)` is deprecated and
+does the same as `evictAllLocal()`: `force`, which never did anything, is
+ignored. Delete the argument.
+
+A database the client is subscribed to keeps working through the call; before,
+the call closed it on the device while its subscription stayed.
+### Changed: `groups.delete(groupId:)` returns `GroupDeleteResult`
+
+`client.groups.delete(groupId:)` returns `GroupDeleteResult` in place of
+`SuccessResult`. It keeps `success` and adds `status`, which is `"deleting"`
+while a large group's memberships and grants are still being removed in the
+background and `nil` when they are already gone. The group grants nothing in
+either case. Code that names the old type changes it to `GroupDeleteResult`.
+The deprecated `delete(groupType:groupId:)` still returns `SuccessResult`.
+
 ### Added: PIN-protected offline grants and `unlockOffline(pinProvider:)`
 
 `enableOfflineAccess(options:)` with `allowPinFallback: true` (and

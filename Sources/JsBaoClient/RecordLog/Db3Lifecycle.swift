@@ -125,6 +125,14 @@ struct Db3LifecycleDeps: Sendable {
     var storedIds: @Sendable () async throws -> [String] = { [] }
     /// Purge the db3's store; `force` drops writes the room has not judged.
     var purge: @Sendable (String, Bool) async -> Db3PurgeOutcome = { _, _ in Db3PurgeOutcome(purged: true) }
+    /// The user whose stored copies the client reads now, or `nil`.
+    var user: @Sendable () -> String? = { nil }
+    /// Purge the db3's store in the named user's storage and no other's;
+    /// nothing is purged once another user is known.
+    var purgeOf: @Sendable (_ db3Id: String, _ force: Bool, _ user: String?) async -> Db3PurgeOutcome = { _, _, _ in Db3PurgeOutcome(purged: true) }
+    /// Remove the metadata of a db3 whose store `purgeOf` purged; nothing is
+    /// removed once `ended` answers `true` (the user changed).
+    var forgetPurged: @Sendable (_ db3Id: String, _ ended: @escaping @Sendable () -> Bool) async -> Void = { _, _ in }
     /// Clear the device's index policy for a db3 deleted here; an evict keeps it.
     var clearIndexPolicy: @Sendable (String) async -> Void = { _ in }
     /// Each index a bound db3's room places on this device, with how it stands here; `nil` when not bound.
@@ -328,6 +336,13 @@ final class Db3Lifecycle: @unchecked Sendable {
     private var announced: [String: Db3GoneEvent.Reason] = [:]
     /// Removals of a db3's store in progress: a second door joins the first.
     private var removals: [String: Task<Void, Error>] = [:]
+    /// The db3s `evictAllStored` is removing now, each from when nothing held
+    /// it until its copy is gone: none is resident, and an open waits.
+    private var sweeping: Set<String> = []
+    /// The chain step of `evictAllStored`'s removal of each db3, queued or running.
+    private var sweepSteps: [String: Task<Void, Never>] = [:]
+    /// How many document doors are opening each db3 now.
+    private var doorOpens: [String: Int] = [:]
     /// Bumped when the user changes: a binding of the stored db3s started
     /// before it is undone when it finishes.
     private var identity = 0
@@ -760,6 +775,201 @@ final class Db3Lifecycle: @unchecked Sendable {
         if elsewhere > 0 { line += ", \(elsewhere) removed elsewhere" }
         if let maxDocs, remaining > maxDocs { line += "; \(remaining) remain, above maxDocs \(maxDocs)" }
         deps.logger?.debug(line)
+    }
+
+    /// What came of `evictAllStored`'s removal of one copy.
+    private enum SweepRemoval: Sendable {
+        case removed
+        /// Why it stays.
+        case kept(String)
+        /// Another door is removing it.
+        case elsewhere(Task<Void, Error>)
+        /// The user changed: it is no longer the asking user's to remove.
+        case userChanged
+    }
+
+    /// Remove a copy nothing holds for `evictAllStored`, as one step of the
+    /// db3's chain. Nothing is removed when a subscription or a document door
+    /// took it since it was judged. One that comes later waits: its open runs
+    /// once the copy is gone, and it is never ended. `ended` says the user
+    /// changed: asked before each thing is removed, and the purge reaches only
+    /// `user`'s storage.
+    private func removeUnheld(
+        _ db3Id: String, force: Bool, user: String?, ended: @escaping @Sendable () -> Bool
+    ) async -> SweepRemoval {
+        let outcome = SweepOutcome()
+        let step = lock.withLock { () -> Task<Void, Never> in
+            let step = enqueueLocked(db3Id) { [weak self] in
+                guard let self else { return }
+                await self.removeUnheldStep(db3Id, force: force, user: user, ended: ended, outcome: outcome)
+            }
+            sweepSteps[db3Id] = step
+            return step
+        }
+        await step.value
+        let (result, unbound) = lock.withLock { () -> (SweepRemoval, Bool) in
+            if sweepSteps[db3Id] == step { sweepSteps[db3Id] = nil }
+            return (outcome.result, outcome.unbound)
+        }
+        // A copy that stays answers queries again. Off the chain: a bind waits
+        // for a release in progress, which may wait for the chain.
+        if case .kept = result, unbound, !ended() {
+            try? await deps.bind(db3Id)
+            await refreshState(db3Id)
+        }
+        return result
+    }
+
+    /// `@unchecked Sendable`: read and written under the lifecycle's `lock`.
+    private final class SweepOutcome: @unchecked Sendable {
+        var result: SweepRemoval = .userChanged
+        var unbound = false
+    }
+
+    private func removeUnheldStep(
+        _ db3Id: String, force: Bool, user: String?, ended: @escaping @Sendable () -> Bool, outcome: SweepOutcome
+    ) async {
+        guard !ended() else { return }
+        // Claimed in the hold that looks for a holder, so either it is seen
+        // here or it sees the claim and waits.
+        let refused = lock.withLock { () -> SweepRemoval? in
+            if let running = removals[db3Id] { return .elsewhere(running) }
+            if !(handles[db3Id] ?? []).isEmpty || active.contains(db3Id) { return .kept("it is subscribed") }
+            if doorOpens[db3Id] != nil { return .kept("a document door is opening it") }
+            sweeping.insert(db3Id)
+            return nil
+        }
+        if let refused { return lock.withLock { outcome.result = refused } }
+        defer { lock.withLock { _ = sweeping.remove(db3Id) } }
+        // Asked after the claim: no door opens it from here on.
+        if deps.isOpen(db3Id) { return lock.withLock { outcome.result = .kept("a document door holds it open") } }
+        let wasBound = deps.isBound(db3Id)
+        let (removal, elsewhere) = lock.withLock { () -> (Task<Void, Error>, Bool) in
+            if let running = removals[db3Id] { return (running, true) }
+            let removal = Task { [weak self] in
+                guard let self else { throw CancellationError() }
+                try await self.removeClaimed(db3Id, wasBound: wasBound, force: force, user: user, ended: ended)
+            }
+            removals[db3Id] = removal
+            return (removal, false)
+        }
+        // It waits for this step, so it is waited for off the chain.
+        if elsewhere { return lock.withLock { outcome.result = .elsewhere(removal) } }
+        let result = await removal.result
+        lock.withLock {
+            removals[db3Id] = nil
+            outcome.unbound = wasBound
+            switch result {
+            case .success: outcome.result = .removed
+            case .failure(is CancellationError): outcome.result = .userChanged
+            case .failure(let error): outcome.result = .kept("it could not be removed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Throws `CancellationError` once the user changed.
+    private func removeClaimed(
+        _ db3Id: String, wasBound: Bool, force: Bool, user: String?, ended: @escaping @Sendable () -> Bool
+    ) async throws {
+        if wasBound { await deps.unbind(db3Id) }
+        if ended() { throw CancellationError() }
+        guard await deps.purgeOf(db3Id, force, user).purged else {
+            if ended() { throw CancellationError() }
+            throw JsBaoError(
+                code: .db3PendingWrites, message: "the db3 '\(db3Id)' holds writes the room has not judged",
+                details: ["db3Id": .string(db3Id)]
+            )
+        }
+        await deps.forgetPurged(db3Id, ended)
+        if ended() { throw CancellationError() }
+        lock.withLock {
+            last[db3Id] = nil
+            announced[db3Id] = nil
+            errors[db3Id] = nil
+            roomRefused.remove(db3Id)
+            syncOff.remove(db3Id)
+            deleted.remove(db3Id)
+            deletedUnapplied.remove(db3Id)
+            granted.remove(db3Id)
+            reopening.remove(db3Id)
+        }
+        deps.emit(Db3EvictedEvent(id: db3Id, reason: .explicit))
+        await refreshState(db3Id)
+    }
+
+    /// `client.evictAllLocal`'s pass over the db3 copies on this device: each
+    /// goes with one `Db3EvictedEvent` (`explicit`). Kept: a copy this client is subscribed
+    /// to or a document door holds open, a db3 that lives only on this device,
+    /// one whose state cannot be read or whose store could not be removed,
+    /// and, unless `force`, a create not yet committed and a copy holding
+    /// writes the room has not judged. Answers the ids kept, or `nil` when it
+    /// stopped because the user changed: the rest is no longer the asking
+    /// user's, and nothing of the next user's is removed. One subscribed to
+    /// or opened while the call runs is kept, or opens once its removal is
+    /// done. Throws, removing nothing, when the stored db3s cannot be listed.
+    func evictAllStored(force: Bool) async throws -> Set<String>? {
+        let asked = currentIdentity
+        let user = deps.user()
+        let ended: @Sendable () -> Bool = { [weak self] in
+            guard let self else { return true }
+            return self.currentIdentity != asked || self.deps.user() != user
+        }
+        // Removals in progress settle first, so the listing is the store's.
+        for removal in lock.withLock({ Array(removals.values) }) { _ = try? await removal.value }
+        let listed = Set(try await deps.storedIds()).union(deps.pendingCreates())
+        // One held with nothing stored yet (its first open is in flight) is kept too.
+        let held = lock.withLock { active.union(handles.keys).union(doorHeld) }
+        var kept: Set<String> = []
+        for id in listed.union(held).sorted() {
+            // A subscription change in progress (a dispose's close) settles
+            // first; a subscribed copy stays whatever its open is doing.
+            if !isSubscribed(id) { await settled(id) }
+            let stored: RecordLogStoredState?
+            var unread = false
+            do { stored = try await deps.storedState(id) } catch { (stored, unread) = (nil, true) }
+            if ended() { return nil }
+            let pending = stored?.writers.reduce(0) { $0 + $1.pending } ?? 0
+            let why: String?
+            if stored?.localOnly == true || isLocalOnly(id) {
+                why = "it lives only on this device"
+            } else if isSubscribed(id) || isActive(id) {
+                why = "it is subscribed"
+            } else if deps.isOpen(id) {
+                why = "a document door holds it open"
+            } else if unread {
+                why = "its stored state could not be read"
+            } else if !force && deps.isPendingCreate(id) {
+                why = "it is a create not yet committed"
+            } else if !force && pending > 0 {
+                why = "it holds \(pending) write(s) the room has not judged"
+            } else {
+                why = nil
+            }
+            if let why {
+                deps.logger?.debug("[db3] \(id): kept by evictAllLocal: \(why)")
+                kept.insert(id)
+                continue
+            }
+            // Let go meanwhile with nothing stored: there is no copy to remove.
+            guard listed.contains(id) else { continue }
+            switch await removeUnheld(id, force: force, user: user, ended: ended) {
+            case .removed:
+                break
+            case .kept(let why):
+                deps.logger?.warn("[db3] \(id): kept by evictAllLocal: \(why)")
+                kept.insert(id)
+            case .elsewhere(let removal):
+                _ = try? await removal.value
+                var stays = deps.isPendingCreate(id)
+                do { stays = try await deps.storedState(id) != nil || stays } catch { stays = true }
+                if stays { kept.insert(id) }
+            case .userChanged:
+                return nil
+            }
+        }
+        // One taken up again since its removal is the new holder's.
+        kept.formUnion(lock.withLock { active.union(handles.keys).union(doorHeld).union(doorOpens.keys) })
+        return ended() ? nil : kept
     }
 
     func stored() async throws -> [Db3StoredEntry] {
@@ -1565,9 +1775,10 @@ final class Db3Lifecycle: @unchecked Sendable {
         for db3Id in released { kick(db3Id) }
     }
 
-    /// Whether a release in progress is releasing the db3.
+    /// Whether a release in progress is releasing the db3, or
+    /// `evictAllStored` is removing its copy.
     private func isReleasing(_ db3Id: String) -> Bool {
-        lock.withLock { releasing.values.contains { $0.contains(db3Id) } }
+        lock.withLock { sweeping.contains(db3Id) || releasing.values.contains { $0.contains(db3Id) } }
     }
 
     /// The identity the latest `forgetStates()` moved to.
@@ -1609,6 +1820,27 @@ final class Db3Lifecycle: @unchecked Sendable {
         }
         lock.withLock { _ = active.remove(db3Id) }
         kick(db3Id)
+    }
+
+    /// A document door is about to open the document: waits for
+    /// `evictAllStored`'s removal of its copy, if one is running, and keeps
+    /// one from starting until `endDoorOpen`.
+    func beginDoorOpen(_ documentId: String) async {
+        while let removal = lock.withLock({ () -> Task<Void, Never>? in
+            if sweeping.contains(documentId), let step = sweepSteps[documentId] { return step }
+            doorOpens[documentId, default: 0] += 1
+            return nil
+        }) {
+            await removal.value
+        }
+    }
+
+    /// The open `beginDoorOpen` announced ended, whether or not it succeeded.
+    func endDoorOpen(_ documentId: String) {
+        lock.withLock {
+            let left = doorOpens[documentId, default: 1] - 1
+            doorOpens[documentId] = left > 0 ? left : nil
+        }
     }
 
     /// The db3 was opened through a document door: a subscription's last

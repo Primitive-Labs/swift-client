@@ -105,7 +105,7 @@ final class Db3LocalOnlyDoorsHermeticTests: XCTestCase {
         await client.documents.evictAll(options: EvictAllDocumentsOptions(onlySynced: true))
         await client.documents.evictAll()
         await client.evictAllLocal()
-        await client.evictAllLocal(force: true)
+        await client.evictAllLocal(options: EvictAllLocalOptions(onlySynced: true))
 
         XCTAssertEqual(notes.find(id: "n1")?.id, "n1", "the rows are still readable")
         let stored = try await client.db3.stored()

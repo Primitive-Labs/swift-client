@@ -328,6 +328,15 @@ public struct GroupMemberRole: Decodable, Sendable, Equatable {
     public let addedBy: String?
 }
 
+/// What `delete(groupId:)` answers. The group no longer grants access either
+/// way. Mirrors JS `GroupDeleteResult`.
+public struct GroupDeleteResult: Decodable, Sendable, Equatable {
+    public let success: Bool
+    /// `"deleting"` while the group's memberships and grants are still being
+    /// removed in the background; `nil` once they are gone.
+    public let status: String?
+}
+
 // MARK: addMember result (discriminated union, #453)
 
 /// Result of a direct group add — the email or userId mapped to an existing

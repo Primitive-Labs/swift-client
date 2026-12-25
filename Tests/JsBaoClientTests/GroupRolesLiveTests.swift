@@ -107,6 +107,43 @@ final class GroupRolesLiveTests: XCTestCase {
         XCTAssertEqual(managerEdit.name, "Manager Edit")
     }
 
+    // MARK: - The delete's status (#7622)
+
+    /// Adds one header to every request, for the server's test seams.
+    private struct HeaderTransport: Transport {
+        let base: any Transport
+        let headers: [String: String]
+
+        func execute(
+            method: HTTPMethod, path: String, body: Data?, options: RequestOptions?
+        ) async throws -> TransportResponse {
+            try await base.execute(
+                method: method, path: path, body: body, options: RequestOptions(customHeaders: headers)
+            )
+        }
+    }
+
+    func testAFinishedGroupDeleteCarriesNoStatus() async throws {
+        let groupId = try await makeGroup()
+        let deleted: GroupDeleteResult = try await ownerClient.groups.delete(groupId: groupId)
+        XCTAssertTrue(deleted.success)
+        XCTAssertNil(deleted.status)
+    }
+
+    /// The server holds the cleanup, so it answers 202 with the rows still there.
+    func testAGroupDeleteStillInProgressSaysDeleting() async throws {
+        let groupId = try await makeGroup()
+        let holding = GroupsAPI(transport: HeaderTransport(
+            base: ownerClient.gatedTransport, headers: ["X-Test-Inject-Error": "group-cleanup-hold"]
+        ))
+        let deleted: GroupDeleteResult = try await holding.delete(groupId: groupId)
+        XCTAssertTrue(deleted.success)
+        XCTAssertEqual(deleted.status, "deleting")
+
+        let gone = await httpRefusal(try await ownerClient.groups.get(groupId: groupId))
+        XCTAssertNotNil(gone, "a group being deleted is no longer readable")
+    }
+
     // MARK: - Behavior 12
 
     func testTransferMovesCustodyAndLeavesTheOldOwnerAManager() async throws {

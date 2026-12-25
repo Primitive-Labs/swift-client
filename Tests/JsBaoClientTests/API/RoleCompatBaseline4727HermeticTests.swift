@@ -231,7 +231,7 @@ final class RoleCompatBaseline4727HermeticTests: XCTestCase {
         _ = try await client.groups.removeMemberByEmail(groupId: "baseline", email: "invitee@example.com")
             as SuccessResult
         _ = try await client.groups.removeMember(groupId: "baseline", userId: "user-1") as SuccessResult
-        _ = try await client.groups.delete(groupId: "baseline") as SuccessResult
+        _ = try await client.groups.delete(groupId: "baseline") as GroupDeleteResult
 
         let collection: CollectionInfo = try await client.collections.create(
             params: CreateCollectionParams(name: "Baseline Collection", settings: ResourceSettings(memberList: .members))
@@ -447,7 +447,7 @@ final class RoleCompatBaseline4727HermeticTests: XCTestCase {
         "groups.removeMemberByEmail": model(SuccessResult.self),
         "groups.selfLeave": model(SuccessResult.self),
         "groups.removeMember": model(SuccessResult.self),
-        "groups.delete": model(SuccessResult.self),
+        "groups.delete": model(GroupDeleteResult.self),
         "documents.grantGroupPermission": model(DocumentGroupPermissionEntry.self),
         "documents.listGroupPermissions": model([DocumentGroupPermissionEntry].self),
         "documents.revokeGroupPermission": model(SuccessResult.self),

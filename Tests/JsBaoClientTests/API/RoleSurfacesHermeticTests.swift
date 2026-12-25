@@ -67,6 +67,28 @@ final class RoleSurfacesHermeticTests: XCTestCase {
         XCTAssertTrue(deleted.success)
     }
 
+    // MARK: - The delete's status (#7622)
+
+    /// The 202 a delete still in progress answers is told apart from a
+    /// finished one.
+    func testAGroupDeleteCarriesTheServersStatus() async throws {
+        func deleted(status: Int, _ json: String) async throws -> GroupDeleteResult {
+            try await GroupsAPI(transport: RecordingTransport(status: status, json: json)).delete(groupId: "g1")
+        }
+
+        let running = try await deleted(status: 202, #"{"success":true,"status":"deleting"}"#)
+        XCTAssertTrue(running.success)
+        XCTAssertEqual(running.status, "deleting")
+
+        let finished = try await deleted(status: 200, #"{"success":true}"#)
+        XCTAssertTrue(finished.success)
+        XCTAssertNil(finished.status)
+
+        // A status this client does not know is passed on, not refused.
+        let unknown = try await deleted(status: 202, #"{"success":true,"status":"queued"}"#)
+        XCTAssertEqual(unknown.status, "queued")
+    }
+
     // MARK: - Behavior 2: the group's lists by id
 
     /// Also pins the group document and database listings, deprecated with

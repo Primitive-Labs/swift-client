@@ -3944,7 +3944,7 @@ public final class JsBaoClient: @unchecked Sendable {
     public func revokeOfflineGrant(options: RevokeOfflineGrantOptions = RevokeOfflineGrantOptions()) async throws {
         try await authController.revokeOfflineGrant(options: options)
         if options.wipeLocal {
-            await evictAllLocal(force: true)
+            await evictAllLocal()
         }
     }
 
@@ -3974,6 +3974,10 @@ public final class JsBaoClient: @unchecked Sendable {
         options: OpenDocumentOptions,
         door: Db3Door?
     ) async throws -> YDocument {
+        // An `evictAllLocal` removing the document's copy ends first, and none
+        // starts removing it while a door opens it.
+        if door != nil { await _db3Lifecycle.beginDoorOpen(documentId) }
+        defer { if door != nil { _db3Lifecycle.endDoorOpen(documentId) } }
         // The `[open]` lines are the trace an app follows a waiting open by
         // (#4191): start, the network wait, the handshake's download and apply,
         // and the event that settles it. All `debug`, so they cost nothing
@@ -5912,27 +5916,77 @@ public final class JsBaoClient: @unchecked Sendable {
 
     // MARK: - Offline Data
 
-    /// Evict all local data. A db3 that lives only on this device is kept,
-    /// its metadata row and its copy: only `client.db3.delete` and
-    /// `logout(wipeLocal: true)` remove it.
+    /// Remove all locally stored document data. Every db3 copy
+    /// `client.db3.stored()` lists goes too, except one this client is
+    /// subscribed to (or holds open) and, with `onlySynced`, one with unsent
+    /// writes or still being created; each removed copy fires
+    /// `Db3EvictedEvent` with `reason: .explicit`. A db3 that lives only on
+    /// this device is kept, in either form: only `client.db3.delete` and
+    /// `logout(wipeLocal: true)` remove it. The read cache and the local
+    /// copies of blobs are cleared; queued uploads are not.
     /// - Stability: production
-    public func evictAllLocal(force: Bool = false) async {
-        // #5155 — the sweep evicts what can be re-synced, never what exists only here.
-        let kept = documentManager.getMetadataIndex().values.filter {
-            $0.localOnly == true && $0.documentFormat == RecordLogTransport.documentFormat
+    public func evictAllLocal(options: EvictAllLocalOptions = EvictAllLocalOptions()) async {
+        // Everything removed is the user's who asked: it stops once another is signed in.
+        let (user, identity) = (recordLogUser(), _db3Lifecycle.currentIdentity)
+        let ended: @Sendable () -> Bool = { [weak self] in
+            guard let self else { return true }
+            return self._db3Lifecycle.currentIdentity != identity || self.recordLogUser() != user
         }
-        await documentManager.evictAllLocalData()
-        for row in kept {
-            logger.log("[evict]", row.documentId, "— kept by the sweep: it lives only on this device")
-            await documentManager.restoreLocalOnlyRow(row)
+        let db3Rows = documentManager.getMetadataIndex().values.filter {
+            $0.documentFormat == RecordLogTransport.documentFormat
+        }
+        // #5155 — the sweep evicts what can be re-synced, never what exists only here.
+        var keep = Set(db3Rows.filter { $0.localOnly == true }.map(\.documentId))
+        // The db3 copies go through the db3 lifecycle, which unbinds each
+        // before its purge; those it keeps keep their rows too.
+        do {
+            guard let kept = try await _db3Lifecycle.evictAllStored(force: !options.onlySynced) else {
+                logger.log("[evict] evictAllLocal stopped: the signed-in user changed while it ran")
+                return
+            }
+            keep.formUnion(kept)
+        } catch {
+            logger.warn("[evict] every db3 is kept: the stored db3s could not be listed:", error.localizedDescription)
+            keep.formUnion(db3Rows.map(\.documentId))
+        }
+        if options.onlySynced {
+            // One document at a time: clearing the store whole would take
+            // pending creates this session has not loaded.
+            for documentId in documentManager.getMetadataIndex().keys where !keep.contains(documentId) {
+                let openDb3 = documentManager.isOpen(documentId)
+                    && documentManager.documentFormat(documentId) == RecordLogTransport.documentFormat
+                if ended() { break }
+                if openDb3 || _db3Lifecycle.isSubscribed(documentId) || documentManager.hasUnsyncedLocalChanges(documentId) {
+                    logger.debug("[evict]", documentId, "— kept by the sweep")
+                    keep.insert(documentId)
+                    continue
+                }
+                // A db3 the pass above did not keep has no copy left to purge.
+                await documentManager.evictLocalData(
+                    documentId: documentId, ifUnconfirmedSince: nil, sessionEnded: ended, purgingStore: false
+                )
+            }
+        } else {
+            await documentManager.evictAllLocalData(keeping: keep, keepingOpenDb3s: true, sessionEnded: ended)
+        }
+        if ended() {
+            logger.log("[evict] evictAllLocal stopped: the signed-in user changed while it ran")
+            return
         }
         await kvCache.clearAll()
         await blobManager.clearCache()
         // #3764 — the same rule one level up: a wipe takes the rows every
         // refused belief was read from.
-        for documentId in lock.withLock({ Array(formatRefusedDocuments.keys) }) {
+        for documentId in lock.withLock({ Array(formatRefusedDocuments.keys) }) where !keep.contains(documentId) {
             clearFormatRefusal(documentId, reason: "evicted (all)")
         }
+    }
+
+    /// The same as `evictAllLocal()`: `force` is ignored.
+    /// - Stability: production
+    @available(*, deprecated, message: "`force` is ignored. Use evictAllLocal(), or evictAllLocal(options:) with onlySynced to keep unsent writes.")
+    public func evictAllLocal(force: Bool) async {
+        await evictAllLocal()
     }
 
     /// Get offline info for a document

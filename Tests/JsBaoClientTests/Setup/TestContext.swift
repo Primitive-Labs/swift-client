@@ -333,13 +333,9 @@ final class TestContext: @unchecked Sendable {
     /// the JS helper pushes. `inputSchema` / `outputSchema` are the JSON
     /// schemas the server validates against, when the case is about them.
     ///
-    /// #4738 — the create writes no `access` (the server refuses the key), and
-    /// a push of a bare handler is refused `FUNCTION_AUTHORIZE_REQUIRED`. As
-    /// the JS helper does, a bundle with `authorize` lands through the admin
-    /// route, and a bare one is re-sent unchanged to the local-only legacy
-    /// seed route `POST /test/function-legacy-config/{appId}/{key}/push`,
-    /// which runs the same push with the break off and writes `access` as the
-    /// header's rule.
+    /// #6957 — every pushed version has an `authorize`, because a caller cannot
+    /// call one without. As the JS helper does, a bundle that names `authorize`
+    /// is pushed as written, and a bare handler is wrapped by `admittingBundle`.
     ///
     /// #5775 — the configs push carries what the current CLI sends, as the JS
     /// helper's `withFunctionSchemaPayload` does: the TOML declares the
@@ -354,7 +350,6 @@ final class TestContext: @unchecked Sendable {
         appId: String,
         functionKey: String,
         bundle: String,
-        access: String = "true",
         durable: Bool = false,
         /// #3454 — `"request"`, `"task"` or `"any"`; not sent (see above).
         mode: String? = nil,
@@ -377,7 +372,7 @@ final class TestContext: @unchecked Sendable {
 
         let entry = "functions/\(functionKey).ts"
         let toml = "[function]\nkey = \"\(functionKey)\"\n" + schemas.tomlLines.map { "\($0)\n" }.joined() + tomlExtra
-        let bundleData = Data(bundle.utf8)
+        let bundleData = Data(Self.admittingBundle(bundle).utf8)
         let contentHash = SHA256.hash(data: bundleData)
             .map { String(format: "%02x", $0) }
             .joined()
@@ -390,16 +385,9 @@ final class TestContext: @unchecked Sendable {
             "compiled": schemas.compiled,
             "provenance": schemas.provenance,
         ]
-        var (status, pushed) = try await jsonRequest(
+        let (status, pushed) = try await jsonRequest(
             method: "POST", path: "\(base)/\(functionId)/configs", body: config, jwt: superuserJWT
         )
-        if status == 400, pushed["code"] as? String == "FUNCTION_AUTHORIZE_REQUIRED" {
-            var seed = config
-            seed["access"] = access
-            (status, pushed) = try await jsonRequest(
-                method: "POST", path: "/test/function-legacy-config/\(appId)/\(functionKey)/push", body: seed, jwt: nil
-            )
-        }
         guard (200..<300).contains(status) else {
             throw TestSetupError("Failed to push function \(functionKey): HTTP \(status) \(pushed)")
         }
@@ -408,6 +396,34 @@ final class TestContext: @unchecked Sendable {
             functionKey: functionKey,
             configId: pushed["configId"] as? String
         )
+    }
+
+    /// `bundle`, whose default export is a bare handler, as an `authorize`
+    /// version that admits every caller — the JS helper's `admittingBundle`
+    /// (#6957). The handler is handed the whole input a caller sent, as a bare
+    /// handler was: the object form's `input` list admits only keys the
+    /// `inputSchema` declares, so `authorize` carries the input to it as
+    /// `ctx.auth`. A bundle that names `authorize`, or has no `export default`,
+    /// is answered unchanged.
+    static func admittingBundle(_ bundle: String) -> String {
+        // Its own key, not a platform call (`ctx.channels.authorize`) or a quoted word.
+        if bundle.range(of: "(?<![.\\w\"'`])authorize\\b(?![\"'`])", options: .regularExpression) != nil { return bundle }
+        guard let opening = bundle.range(of: "(?m)^[ \\t]*export default ", options: .regularExpression),
+              let export = bundle.range(of: "export default ", range: opening)
+        else { return bundle }
+        let opened = String(bundle[..<export.lowerBound]) + "const __admittedHandler = " + String(bundle[export.upperBound...])
+        return opened + """
+
+            ;
+            import { allow as __allow, defineFunction as __defineFunction } from "primitive-functions";
+            export default __defineFunction({
+              input: [],
+              authorize: async (input) => __allow({ fixtureInput: input }),
+              handler: (input, ctx, step) =>
+                __admittedHandler("fixtureInput" in (ctx.auth ?? {}) ? ctx.auth.fixtureInput : input, ctx, step),
+            });
+
+            """
     }
 
     /// The schema part of a configs push for `pushFunction` (#5775): the

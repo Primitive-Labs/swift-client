@@ -223,7 +223,7 @@ final class AuthOptionSurfaceTests: XCTestCase {
     /// This reverses the #2836-era expectation that the document is held
     /// across the wipe. The #2691 marker rule (a local-only marker survives a
     /// store purge while its document is still held) is unchanged for the
-    /// non-logout eviction path, `evictAllLocal(force:)`.
+    /// non-logout eviction path, `evictAllLocal(options:)`.
     func test_auth_logout_options_wipeLocal_clearsLocalDocuments() async throws {
         let r = makeRecorder()
         let client = makeClient(r)

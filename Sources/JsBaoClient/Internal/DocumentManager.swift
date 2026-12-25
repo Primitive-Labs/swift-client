@@ -3121,11 +3121,16 @@ public final class DocumentManager: @unchecked Sendable {
     /// for a user who has since signed out is not applied to whoever is
     /// signed in now. The persisted row is deleted from the store of
     /// the user the claim was made for.
+    ///
+    /// `purgingStore` false leaves the document's record-log store alone: a
+    /// sweep purged it itself, from the storage of the user it is for, and
+    /// another user may be signed in by the time this reaches the purge.
     @discardableResult
     func evictLocalData(
         documentId: String,
         ifUnconfirmedSince candidate: EvictionCandidate?,
-        sessionEnded: () -> Bool = { false }
+        sessionEnded: () -> Bool = { false },
+        purgingStore: Bool = true
     ) async -> Bool {
         // Asked twice: here so a stale eviction has no side effects at all, and
         // again below in the critical section that removes the row, which is
@@ -3198,7 +3203,7 @@ public final class DocumentManager: @unchecked Sendable {
         // is gone — and it runs only where the eviction actually happened, so a
         // stale candidate abandoned above leaves the store alone. A no-op for
         // an ordinary document and for a client with no record-log tables.
-        await purgeLocalStoreData?(documentId)
+        if purgingStore { await purgeLocalStoreData?(documentId) }
         return true
     }
 
@@ -3225,17 +3230,32 @@ public final class DocumentManager: @unchecked Sendable {
     }
 
     public func evictAllLocalData() async {
-        lock.withLock {
+        await evictAllLocalData(keeping: [], keepingOpenDb3s: false)
+    }
+
+    /// `evictAllLocalData`, leaving every document in `keeping` as it is: its
+    /// open document, its state here, its metadata row and its content. With
+    /// `keepingOpenDb3s` a db3 open here now is left too, so one subscribed to
+    /// after `keeping` was decided keeps its session. Nothing is removed when
+    /// `sessionEnded` answers true, asked in the critical section that takes
+    /// the rows; the stored rows removed are those of the user it held for.
+    func evictAllLocalData(keeping: Set<String>, keepingOpenDb3s: Bool, sessionEnded: () -> Bool = { false }) async {
+        let claim = lock.withLock { () -> (keep: Set<String>, owner: String)? in
+            if sessionEnded() { return nil }
+            var keep = keeping
+            if keepingOpenDb3s {
+                keep.formUnion(openDocs.keys.filter { metadataIndex[$0]?.documentFormat == RecordLogTransport.documentFormat })
+            }
             // Every document the app may still be holding a `YDocument` for:
             // one that is open, and one whose update observer is still
             // attached. Read before `openDocs` is cleared below.
             let stillHeld = Set(openDocs.keys).union(updateSubscriptions.keys)
-            metadataIndex.removeAll()
-            metadataTouches.removeAll()
-            docPersistence.removeAll()
-            openDocs.removeAll()
-            docSyncStates.removeAll()
-            pendingSyncOperations.removeAll()
+            metadataIndex = metadataIndex.filter { keep.contains($0.key) }
+            metadataTouches = metadataTouches.filter { keep.contains($0.key) }
+            docPersistence = docPersistence.filter { keep.contains($0.key) }
+            openDocs = openDocs.filter { keep.contains($0.key) }
+            docSyncStates = docSyncStates.filter { keep.contains($0.key) }
+            pendingSyncOperations = pendingSyncOperations.filter { keep.contains($0.key) }
             // A mode entry exists exactly while its document is in `openDocs`
             // (written under the `pendingOpens` claim in `openDocument`,
             // removed in `closeDocument`). Clearing `openDocs` here without
@@ -3243,15 +3263,15 @@ public final class DocumentManager: @unchecked Sendable {
             // `createLocalDocument` for the same id does not write the map, so
             // `applyPostCommitPolicy` would read the dead entry and skip the
             // post-commit re-sync.
-            startNetworkModeByDoc.removeAll()
+            startNetworkModeByDoc = startNetworkModeByDoc.filter { keep.contains($0.key) }
             // Same invariant as the map above: an entry exists only while its
             // document is open. A flag left behind here would suppress the
             // `documentLoaded` of the next open cycle for that id.
-            serverLoadedEmitted.removeAll()
-            localCopyClaimedAtOpen.removeAll()
-            unconfirmedLocalWrites.removeAll()
-            docPermissions.removeAll()
-            pendingCreates.removeAll()
+            serverLoadedEmitted.formIntersection(keep)
+            localCopyClaimedAtOpen.formIntersection(keep)
+            unconfirmedLocalWrites.formIntersection(keep)
+            docPermissions = docPermissions.filter { keep.contains($0.key) }
+            pendingCreates.formIntersection(keep)
             // `openDocs` is cleared above, but nothing here closes the
             // documents or cancels their update observers: a `YDocument` the
             // app still holds keeps forwarding its edits to
@@ -3260,13 +3280,19 @@ public final class DocumentManager: @unchecked Sendable {
             // dropping it would turn a still-edited local-only document into
             // an ordinary outbound one (#2691). Same rule as the per-document
             // evict above.
-            localOnlyDocs.formIntersection(stillHeld)
-            deletedMetadataIds.removeAll()
-            pendingCreateRetryTimers.values.forEach { $0.cancel() }
-            pendingCreateRetryTimers.removeAll()
-            persistDebounceTasks.values.forEach { $0.cancel() }
-            persistDebounceTasks.removeAll()
+            localOnlyDocs.formIntersection(stillHeld.union(keep))
+            deletedMetadataIds.formIntersection(keep)
+            for (documentId, timer) in pendingCreateRetryTimers where !keep.contains(documentId) {
+                timer.cancel()
+                pendingCreateRetryTimers[documentId] = nil
+            }
+            for (documentId, task) in persistDebounceTasks where !keep.contains(documentId) {
+                task.cancel()
+                persistDebounceTasks[documentId] = nil
+            }
+            return (keep, userId)
         }
+        guard let claim else { return }
 
         // Purge the on-disk stores at the store level — this user's metadata
         // store (with the pre-#4829 unscoped `meta` store) AND this user's rows
@@ -3278,7 +3304,7 @@ public final class DocumentManager: @unchecked Sendable {
         // prior account's CRDT content (issue #1780). The store-level clear
         // truncates them regardless of what is in memory. Fast no-op on empty
         // tables.
-        try? await offlineStore?.clearAllDocumentData(appId: appId, userId: userId)
+        try? await offlineStore?.clearAllDocumentData(appId: appId, userId: claim.owner, keeping: claim.keep)
     }
 
     // MARK: - Retention Policy

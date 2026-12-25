@@ -46,6 +46,15 @@ extension JsBaoClient {
             storedState: { [weak self] id in try await self?.db3StoredState(id) },
             storedIds: { [weak self] in try await self?.db3StoredIds() ?? [] },
             purge: { [weak self] id, force in await self?.db3Purge(id, force: force) ?? Db3PurgeOutcome(purged: false) },
+            user: { [weak self] in self?.recordLogUser() },
+            purgeOf: { [weak self] id, force, user in await self?.db3Purge(id, force: force, of: user) ?? Db3PurgeOutcome(purged: false) },
+            forgetPurged: { [weak self] id, ended in
+                // Its store is purged already, in the storage of the user who asked.
+                await self?.documentManager.evictLocalData(
+                    documentId: id, ifUnconfirmedSince: nil, sessionEnded: ended, purgingStore: false
+                )
+                if !ended() { self?.clearFormatRefusal(id, reason: "evicted") }
+            },
             clearIndexPolicy: { [weak self] id in await self?.clearDb3IndexPolicy(id) },
             indexStatuses: { [weak self] id in
                 guard let binding = self?.recordLogBinding(id), !binding.isClosed else { return nil }
@@ -896,6 +905,40 @@ extension JsBaoClient {
         guard let host = await db3Host(), (try? RecordLogStore.hasTables(host: host)) == true else {
             return Db3PurgeOutcome(purged: true)
         }
+        return purgeDb3(documentId, force: force, host: host)
+    }
+
+    /// `db3Purge` in `userId`'s own store, whoever is signed in by the time
+    /// it is open; nothing is purged once another user is known.
+    func db3Purge(_ documentId: String, force: Bool, of userId: String?) async -> Db3PurgeOutcome {
+        // Nobody known holds no store.
+        guard let userId else { return Db3PurgeOutcome(purged: recordLogUser() == nil) }
+        guard let provider = await offlineStore.getStorageProvider(), let app = provider as? any Format2SqlHost else {
+            return Db3PurgeOutcome(purged: recordLogUser() == userId)
+        }
+        recordLogStores.attach(app)
+        do {
+            guard let held = try await recordLogStores.leaseStore(for: userId) else {
+                return Db3PurgeOutcome(purged: recordLogUser() == userId)
+            }
+            // No wait between this check and the purge.
+            let outcome: Db3PurgeOutcome
+            if recordLogUser() != userId {
+                outcome = Db3PurgeOutcome(purged: false)
+            } else if (try? RecordLogStore.hasTables(host: held.host)) != true {
+                outcome = Db3PurgeOutcome(purged: true)
+            } else {
+                outcome = purgeDb3(documentId, force: force, host: held.host)
+            }
+            await held.release(false)
+            return outcome
+        } catch {
+            logger.warn("[db3] purging", documentId, "failed:", error.localizedDescription)
+            return Db3PurgeOutcome(purged: false)
+        }
+    }
+
+    private func purgeDb3(_ documentId: String, force: Bool, host: any Format2SqlHost) -> Db3PurgeOutcome {
         let store = RecordLogStore(host: host, documentId: documentId, clientId: recordLogState.clientId, logger: logger)
         do {
             let reply = try store.purge(force: force)

@@ -212,16 +212,29 @@ public actor OfflineStore {
     /// A failed read of the stores throws before any row is deleted, since a
     /// partial list would pass another user's rows off as unowned.
     public func clearAllDocumentData(appId: String, userId: String) async throws {
+        try await clearAllDocumentData(appId: appId, userId: userId, keeping: [])
+    }
+
+    /// `clearAllDocumentData`, leaving the metadata row and the content of
+    /// every id in `keeping` (a sweep that keeps some documents). A kept row
+    /// is never deleted, so an interruption cannot lose it.
+    func clearAllDocumentData(appId: String, userId: String, keeping: Set<String>) async throws {
         try await ensureMetadataDb(appId: appId, userId: userId)
         guard let provider = storageProvider else { return }
         let ownStore = Self.metadataStore(appId: appId, userId: userId)
         // The content goes first: until the metadata stores are cleared they
         // still say which rows this wipe owns, so an interrupted wipe can run
         // again.
-        for documentId in try await contentRemovedByWipe(of: ownStore, provider: provider) {
+        for documentId in try await contentRemovedByWipe(of: ownStore, provider: provider) where !keeping.contains(documentId) {
             try await provider.delete(store: YjsSQLitePersistence.store, key: documentId)
         }
-        try await provider.clear(store: ownStore)
+        if keeping.isEmpty {
+            try await provider.clear(store: ownStore)
+        } else {
+            for documentId in try await provider.keys(store: ownStore) where !keeping.contains(documentId) {
+                try await provider.delete(store: ownStore, key: documentId)
+            }
+        }
         try await provider.clear(store: Self.legacyStoreMetaDocs)
     }
 
