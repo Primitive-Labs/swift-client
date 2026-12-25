@@ -97,7 +97,11 @@ final class RecordLogStoreHermeticTests: XCTestCase {
         // accept verdicts), store-wide beside the owner table. Since #5241:
         // `record_log_index_skips` (the entries a copy skipped), a copy's table.
         XCTAssertEqual(names, Set(RecordLogSchema.clientTables + ["record_log_owner", "record_log_meta", "record_log_index_policy"]))
-        XCTAssertEqual(RecordLogSchema.clientTables.count, 13)
+        // Since #6918 (storage version 14): the stale offline writes' four tables.
+        XCTAssertEqual(RecordLogSchema.clientTables.count, 17)
+        for table in ["record_log_sent", "record_log_stale_bases", "record_log_stale_saves", "record_log_stale_save_keys"] {
+            XCTAssertTrue(RecordLogSchema.clientTables.contains(table), table)
+        }
         XCTAssertTrue(RecordLogSchema.clientTables.contains("record_log_index_skips"))
         XCTAssertTrue(RecordLogSchema.clientTables.contains("record_log_indexes"))
         XCTAssertTrue(RecordLogSchema.clientTables.contains("record_log_staged_base"))

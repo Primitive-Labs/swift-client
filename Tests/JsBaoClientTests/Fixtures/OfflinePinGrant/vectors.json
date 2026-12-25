@@ -1,0 +1,43 @@
+{
+  "comment": "PIN-wrapped offline grant vectors (#7211), read by path by the Swift suite (OfflinePinCipherHermeticTests) and the JS suite (tests/unit/auth/offline-pin-grant-format-7211.test.ts). Every binary value is base64url without padding. pbkdf2: PBKDF2-HMAC-SHA-256 over the UTF-8 PIN, 32 bytes out; the first is RFC 7914 section 11 (passwd/salt, 1 iteration), truncated to 32 bytes. jsWritten was sealed by the JS client's sealPinGrant (src/client/internal/offlinePinGrant.ts) with a non-ASCII PIN; swiftWritten by the Swift client's OfflinePinCipher.sealWithPin. Each holds the PIN, the plaintext, the PBKDF2 salt and rounds, the wrapped data key and the sealed plaintext.",
+  "pbkdf2": [
+    {
+      "name": "rfc7914-section11",
+      "pin": "passwd",
+      "saltB64": "c2FsdA",
+      "iterations": 1,
+      "keyB64": "VawEblbjCJ_sFpHCJUS2BflBhSFt3gRl5oudV8INrLw"
+    },
+    {
+      "name": "grant-default-iterations",
+      "pin": "4821",
+      "saltB64": "AAECAwQFBgcICQoLDA0ODw",
+      "iterations": 150000,
+      "keyB64": "ChBdZtSjkjPYFAGBArOweQii-OPrxrsjz8gfn2DJc-U"
+    }
+  ],
+  "jsWritten": {
+    "pin": "pïn-٤٨٢١-日本",
+    "plaintext": "{\"userId\":\"u-vector-js\",\"appId\":\"app-vector\",\"rootDocId\":\"root-vector-js\",\"email\":\"js-vector@example.com\",\"name\":\"JS Vector\",\"expiresAt\":\"2030-01-01T00:00:00.000Z\",\"token\":\"h.js-vector.s\"}",
+    "saltB64": "DiyssVvyFbWx42C-DLsnTA",
+    "iterations": 150000,
+    "wrappedDek": {
+      "ivB64": "gXH4AL0XAptJwLJE",
+      "ctB64": "PBUBqPZWnc5dsKFF6tRFXLTMRHTXmTCUIwcQkoEYQGu8k2bYaf2hmkFHQAjO_Q8e"
+    },
+    "ivB64": "YmVkQIYL8W3ipLBj",
+    "ciphertextB64": "KE8BTY2WqXfCbRXvu-GKtXVlqcy1ZRV7-EsN4eAsMtrvjLAMdXWMJAfkrElM75rEUfxpqxlaVxvnqjM-c9_luf6dl5yf0kuatif-xTkIzupBExbhDVq4DmqIjzqLso2InzaopPaoTGz4U-LvwXzRIFdqJ6OVpSBijK12Qq52Yy8FuyET26ubfcOcAhohYBrZz1h-ciAbfTmr-h-sxjTqDFGnZzVd-x9pAFwliFkQAChHAUtW6PgnP0LwcCtW819Ou5iTmgXqRAt-jIHs"
+  },
+  "swiftWritten": {
+    "pin": "0927",
+    "plaintext": "{\"userId\":\"u-vector-swift\",\"appId\":\"app-vector\",\"rootDocId\":\"root-vector-swift\",\"email\":\"swift-vector@example.com\",\"name\":\"Swift Vector\",\"expiresAt\":\"2030-01-01T00:00:00.000Z\",\"token\":\"h.swift-vector.s\"}",
+    "saltB64": "Px-B036wYuonM1ME4bUftg",
+    "iterations": 150000,
+    "wrappedDek": {
+      "ivB64": "cj6E7MBD0ElAZ-y3",
+      "ctB64": "P46wBa-be_hq0HY-V4oLR1wiiNNP-hPN9HN1dgk41r9BCr7k0kRFusyczvD5A4Nf"
+    },
+    "ivB64": "R5WTxS9Erb47GvJy",
+    "ciphertextB64": "p-FrSzdF3hho-DZIVL02vIhAOYHyCOnWsE-knBUFTTjqhMwWLfBjBga7lT9IkeBG6cKd6G7kExYtAkASxWolyYoEE0FOpxE89BAz0a_jyzIYiInoVGTUqta3Xx31MfmJ2rZy-omUe6iTIhkiBMipKJ2fInMGx1mwX9sFODu0hCcDMfbxbkWdN31humdc-NwEQSKjrfNIQ4PYIVlMNrx_1jUTCpms9SuYls-BogPYIO5R2V20u-j3m48VjUVL-hn13suAu7s1lV9hDR3qrhqx5oG4G41dGYqmmHWc"
+  }
+}

@@ -266,7 +266,7 @@ final class CollectionRoleSurfacesHermeticTests: XCTestCase {
     /// here too, naming the removal issue.
     func testCompatibilitySurfaceIsDeprecatedNamingTheRemovalIssue() throws {
         let declarations = RoleSurfacesHermeticTests.declarations
-        let isDeprecated = RoleSurfacesHermeticTests.isDeprecatedFor4718
+        let isDeprecated = RoleSurfacesHermeticTests.isDeprecatedFor7034
         let api = try ClientSourceText.code("API/CollectionsAPI.swift")
         for pattern in [
             #"public func getAccess\("#,
@@ -276,7 +276,7 @@ final class CollectionRoleSurfacesHermeticTests: XCTestCase {
         ] {
             let found = declarations(api, pattern)
             XCTAssertEqual(found.count, 1, "\(pattern) not declared once")
-            XCTAssertTrue(found.allSatisfy { isDeprecated($0.attributes) }, "\(pattern) is not deprecated naming #4718")
+            XCTAssertTrue(found.allSatisfy { isDeprecated($0.attributes) }, "\(pattern) is not deprecated naming #7034")
         }
 
         let types = try ClientSourceText.code("Types/CollectionsTypes.swift")
@@ -292,7 +292,7 @@ final class CollectionRoleSurfacesHermeticTests: XCTestCase {
             let found = declarations(types, pattern)
             XCTAssertEqual(found.count, count, "\(pattern) declared \(found.count) times")
             for (decl, attributes) in found {
-                XCTAssertTrue(isDeprecated(attributes), "\(decl) is not deprecated naming #4718")
+                XCTAssertTrue(isDeprecated(attributes), "\(decl) is not deprecated naming #7034")
             }
         }
 
@@ -314,7 +314,7 @@ final class CollectionRoleSurfacesHermeticTests: XCTestCase {
             for name in names {
                 let found = declarations(body, #"public (let|var) \#(name):"#)
                 XCTAssertEqual(found.count, 1, "\(type).\(name) not declared once")
-                XCTAssertTrue(found.allSatisfy { isDeprecated($0.attributes) }, "\(type).\(name) is not deprecated naming #4718")
+                XCTAssertTrue(found.allSatisfy { isDeprecated($0.attributes) }, "\(type).\(name) is not deprecated naming #7034")
             }
         }
         // Not compatibility: these stay undeprecated, as in the JS client.

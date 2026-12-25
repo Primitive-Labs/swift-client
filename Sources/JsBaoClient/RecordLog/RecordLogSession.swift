@@ -74,6 +74,12 @@ struct RecordLogSessionHost: Sendable {
     /// Answered `false`, the session applies nothing of that open and ends
     /// with `DB3_TYPE_UNKNOWN_TO_CLIENT`. Every type opens without it.
     var acceptsType: @Sendable (_ documentId: String, _ name: String) -> Bool = { _, _ in true }
+    /// What the client does with saves the room refuses as stale
+    /// (``JsBaoClientOptions/staleWrites``), asked at each such refusal and open.
+    var staleWrites: @Sendable () -> Db3StaleWrites = { .resend }
+    /// The resolver saves refused as stale that conflict go to; `nil`: none,
+    /// they enter the conflict list. Asked at each refusal and each pass.
+    var staleWriteResolver: @Sendable () -> StaleWriteResolver? = { nil }
 }
 
 /// Where a db3's session is in its conversation with the room: `idle` (no
@@ -152,6 +158,7 @@ final class RecordLogWriterHistory: @unchecked Sendable {
     private var _opened = Set<String>()
     private var _stale: Stale?
     private var _openSentAt: Int64?
+    private var _boundaryCopied = false
 
     /// The writers a `record.open` was sent for since the room last answered
     /// the own writer's. A first open sends ahead only when none is another
@@ -177,6 +184,18 @@ final class RecordLogWriterHistory: @unchecked Sendable {
     var openSentAt: Int64? {
         get { lock.withLock { _openSentAt } }
         set { lock.withLock { _openSentAt = newValue } }
+    }
+
+    /// Whether the current socket's first `record.entries` frame of the
+    /// document has copied every writer's send mark into its
+    /// earlier-connection boundary (`record_log_sent.prior_through`). It
+    /// outlives a session released, restarted, ended for its type, or closed
+    /// and opened again on the same socket, so a save first sent after such a
+    /// reopen is never taken for one sent on an earlier connection; it is
+    /// cleared only when the socket is lost, closed documents' included.
+    var boundaryCopied: Bool {
+        get { lock.withLock { _boundaryCopied } }
+        set { lock.withLock { _boundaryCopied = newValue } }
     }
 }
 
@@ -412,10 +431,17 @@ actor RecordLogSession {
     private var lastClaim: (offer: RecordLogWriteWindowOffer, taken: Bool)?
     /// Set while the frames sent ahead are flushed: the sender may send before the open completes.
     private var sendingAhead = false
+    /// Whether the open in progress carried a pending re-send of a save refused as stale.
+    private var resendsAtOpen = false
     /// What the document's earlier sessions on this connection id left.
     private let history: RecordLogWriterHistory
     /// The wait past which a re-minted writer's open asks the old id's stream for a barrier.
     private var staleTimer: Task<Void, Never>?
+    /// Whether a call of the resolver is in progress, and whether another pass found conflicts meanwhile.
+    private var resolverRunning = false
+    private var resolverAgain = false
+    /// Stopped abruptly by ``killForTest()``: nothing of this session runs again.
+    private var killed = false
     /// A `record.open` of the re-minted writer's old id is out on this
     /// connection: its `record.opened`, queued on the old id's stream behind
     /// every answer queued there before it, ends the wait.
@@ -560,8 +586,31 @@ actor RecordLogSession {
                 guard let orphanWriter else { return (self.phase == .open || self.sendingAhead) && self.connected() }
                 return self.phase == .draining && self.current?.writer == orphanWriter && self.connected()
             },
+            beforeEntries: { entries in try self.markSent(writer: orphanWriter ?? self.binding.writer, entries) },
             send: { frame in self.send(frame.json) }
         )
+    }
+
+    /// Per writer, the send mark this session last stored: a frame it covers leaves without a store write.
+    private var sentMarks: [String: Int] = [:]
+
+    /// Before a `record.entries` frame of `writer` leaves: the store's send
+    /// mark is raised to cover it, and on the socket's first such frame every
+    /// writer's earlier-connection boundary takes its mark first. Writes
+    /// nothing when the mark already covers the frame on a socket that has
+    /// carried one. Throws the store's error, and the frame does not leave.
+    private func markSent(writer: String, _ entries: [RecordLogWireEntry]) throws {
+        guard let through = entries.map(\.seq).max() else { return }
+        let boundary = !history.boundaryCopied
+        if !boundary && through <= (sentMarks[writer] ?? 0) { return }
+        do {
+            try binding.withOperation { try binding.store.markSent(writer: writer, through: through, boundary: boundary) }
+        } catch {
+            logger?.warn("[record-log] stale-mark", documentId, "— the send mark could not be stored; the frame waits:", error.localizedDescription)
+            throw error
+        }
+        if boundary { history.boundaryCopied = true }
+        sentMarks[writer] = max(sentMarks[writer] ?? 0, through)
     }
 
     private func connected() -> Bool { host.connection()?.connected() == true }
@@ -664,6 +713,7 @@ actor RecordLogSession {
     /// done (a done one is reported again). Writers an earlier session left
     /// entries under are opened first.
     func start() {
+        guard !killed else { return }
         open()
         reportStatus()
     }
@@ -815,9 +865,13 @@ actor RecordLogSession {
         // then one the room judged.
         // A db3 the room may hold typed (#5020): nothing is declared ahead of
         // its answer, and a typed one is never declared to.
+        // Nor while a re-send of a save refused as stale is pending: its
+        // generated guards may need a wire version only record.opened reports.
         let sendAhead = !current.orphan && openedOnConnection == 0
             && history.opened.allSatisfy { $0 == current.writer } && nextSeq > marks.resumedAt
             && (marks.typed != .unknown || !host.waitsForTypeBeforeDeclaring)
+            && !unacked.contains { $0.stale != nil }
+        resendsAtOpen = unacked.contains { $0.stale != nil && !$0.isVoid }
         // The type revision whose declarations this device holds: the room
         // sends them again only for another one.
         // An entry held from before vectors (#5225) lacks the encodings: the
@@ -932,6 +986,8 @@ actor RecordLogSession {
         stop(socketLost: true)
         // No reply to an open sent on the lost socket can come (#6679).
         openSentAt = nil
+        // The next socket's first frame copies the send marks into the boundary again.
+        history.boundaryCopied = false
     }
 
     /// The conversation stops: the session goes idle and drops what was in
@@ -1042,10 +1098,47 @@ actor RecordLogSession {
         clockWork = [:]
     }
 
+    /// Test-only: the process dies here. Nothing of this session runs again:
+    /// no frame is sent or applied, no timer or task goes on, and an answer
+    /// its resolver gives later is dropped, neither stored nor sent. None of
+    /// the graceful paths runs (no close, release or flush, and no call that
+    /// waits is settled), and the store is not touched. Not reachable from
+    /// the public surface; the crash tests use it.
+    func killForTest() {
+        killed = true
+        generation += 1
+        phase = .closed
+        current = nil
+        orphans = []
+        paging = nil
+        held = []
+        offlineFrames = []
+        for task in clockTasks.values { task.cancel() }
+        clockTasks = [:]
+        clockWork = [:]
+        for timer in [drainTimer, staleTimer, retryTimer, gapTimer, replacementTimer] { timer?.cancel() }
+        drainTimer = nil
+        staleTimer = nil
+        retryTimer = nil
+        gapTimer = nil
+        replacementTimer = nil
+        receipt?.task?.cancel()
+        receipt = nil
+        ownSender = nil
+        orphanSender = nil
+        if let commitToken { binding.removeCommitListener(commitToken) }
+        commitToken = nil
+        commitFeed?.finish()
+        commitFeed = nil
+        commitConsumer?.cancel()
+        commitConsumer = nil
+    }
+
     /// The socket may carry frames again: what the room sent meanwhile
     /// applies, a re-handshake an access change asked for meanwhile is made,
     /// and queued entries leave at the next tick.
     func kick() {
+        guard !killed else { return }
         applyOfflineFrames()
         if restartOwed, phase != .closed, phase != .idle, connected() {
             // Its entries are sent again on the reopened conversation.
@@ -1161,6 +1254,8 @@ actor RecordLogSession {
             }
             // A rotation moves the write window on: ask for a new claim (#6679).
             askWindow()
+            // And opens an epoch with room for saves refused as stale that wait for the budget.
+            staleAfterRotation()
         case "record.windowDue": askWindow()
         case "record.windowed": attempt("record.windowed") { try windowed(frame) }
         case "record.declared":
@@ -1333,6 +1428,17 @@ actor RecordLogSession {
         // The room now holds this connection's subscription for the writer it
         // answered, and for no other.
         if !current.orphan { history.opened = [current.writer] }
+        // The bases of stale offline writes: the confirmed rows unacknowledged
+        // entries touch, before the catch-up's clears or rows change one.
+        try binding.withOperation { _ = try binding.store.captureStaleBases() }
+        // A pending re-send whose guards this room cannot judge never leaves;
+        // none leaves once the client refuses stale saves: each undecided save
+        // (a re-send, or one with the resolver or waiting) is handed back.
+        if host.staleWrites() == .refuse {
+            try handBackResends(current.writer)
+        } else if resendsAtOpen {
+            try withdrawUnsupportedResends(current.writer)
+        }
         let catchUp = frame["catchUp"]?.objectValue ?? ["mode": "inline", "lsn": frame["lsn"] ?? 0]
         let mode = catchUp["mode"]?.stringValue
         if mode == "building" { return waitForSegment(catchUp) }
@@ -1682,7 +1788,7 @@ actor RecordLogSession {
         for answer in answers {
             switch answer {
             case .results(let items, let heard): underivable = try applyResults(items, heard: heard) ?? underivable
-            case .refused(let refusal): try applyRefusal(refusal)
+            case .refused(let refusal): try applyRefusal(refusal, held: true)
             }
         }
         if let underivable {
@@ -1767,6 +1873,7 @@ actor RecordLogSession {
     private func synced() throws {
         sender.kick()
         host.synced(documentId)
+        staleAfterSync()
         if reopenAfterCatchUp {
             // A load aborted or failed while this catch-up ran: the rows it
             // applied before it stopped come with the next.
@@ -1926,11 +2033,16 @@ actor RecordLogSession {
         try applyRefusal(refusal)
     }
 
-    private func applyRefusal(_ refusal: RecordLogRefusal) throws {
+    /// Act on a refusal. One for coming back after the offline window
+    /// recovers the saves it withdrew unless the client refuses stale saves:
+    /// re-sent saves go behind the resume, now or, for a refusal held through
+    /// the catch-up (`held`), with the writer's other unsent entries once it completes.
+    private func applyRefusal(_ refusal: RecordLogRefusal, held: Bool = false) throws {
         guard let current else { return }
         let writer = current.writer
+        let recover = host.staleWrites() != .refuse && (isStaleRefusal(refusal) || isResendRefusal(refusal))
         let reply = try binding.withOperation {
-            try binding.store.refused(writer: writer, refusal: refusal)
+            try binding.store.refused(writer: writer, refusal: refusal, stale: recover ? (roomWire, host.staleWriteResolver() != nil) : nil)
         }
         notify(reply.changed)
         let sender = senderOf(writer)
@@ -1943,24 +2055,134 @@ actor RecordLogSession {
             after[refusal.seq] = nil
         }
         for frame in reply.frames { sender?.enqueueControl(frame) }
+        let stale = reply.recovered
+        var recovered = Set<Int>()
+        if let stale {
+            recovered.formUnion(stale.resent.map(\.from))
+            recovered.formUnion(stale.applied.map(\.seq))
+            recovered.formUnion(stale.unresolved.map(\.seq))
+            recovered.formUnion(stale.resolving.map(\.seq))
+            recovered.formUnion(stale.waiting.map(\.seq))
+        }
         for entry in reply.handedBack {
             let marker = after[entry.seq]
             sender?.withdraw(entry.seq, replacement: marker?.isVoid == true ? marker?.wire : nil)
         }
         sender?.acknowledged(refusal.seq)
+        // An orphan's drain waits for its re-sends' answers too: counted before
+        // the withdrawn numbers are answered, or the drain would end here.
+        if let stale, current.orphan { outstanding.formUnion(stale.entries.map(\.seq)) }
         answered([refusal.seq] + reply.handedBack.map(\.seq))
+        if let stale { staleRecovered(writer: writer, refusal: refusal, stale, held: held) }
         // A hand-back answers entries too: a claim not taken may be now (#6679).
         try offerClaimAgain()
-        let handed = reply.handedBack.filter { !$0.isVoid }
+        let handed = reply.handedBack.filter { !$0.isVoid && !recovered.contains($0.seq) }
         guard !handed.isEmpty else {
-            logger?.debug("[record-log]", documentId, "— refusal of", refusal.seq, "(\(refusal.code)) withdrew nothing new")
+            if stale == nil {
+                logger?.debug("[record-log]", documentId, "— refusal of", refusal.seq, "(\(refusal.code)) withdrew nothing new")
+            }
             return
         }
         handBack(writer: writer, handed, refusal)
     }
 
-    /// Writes the room or the client will not apply go back to the app, once per refusal.
-    private func handBack(writer: String, _ handed: [RecordLogPendingEntry], _ refusal: RecordLogRefusal) {
+    /// Saves a stale refusal withdrew were recovered: the own writer's waiters
+    /// follow them, and the re-sends are queued behind the resume (unless the
+    /// catch-up's completion sends them, `held`).
+    private func staleRecovered(writer: String, refusal: RecordLogRefusal, _ stale: StaleRecovery, held: Bool) {
+        logger?.log(
+            "[record-log] stale-resend \(documentId): \(refusal.code) withdrew writer \(writer)'s saves from \(refusal.from); "
+                + "\(stale.resent.count) re-sent, \(stale.applied.count) already applied, \(stale.unresolved.count) in conflict, "
+                + "\(stale.waiting.count) waiting behind a conflict"
+        )
+        for listed in stale.unresolved {
+            logger?.warn(
+                "[record-log] stale-conflict \(documentId): save \(listed.save) (entry \(listed.seq) of writer \(writer)) "
+                    + "entered the conflict list: \(listed.reasons.map(\.rawValue).joined(separator: ", "))"
+            )
+        }
+        if writer == binding.writer {
+            let touched = binding.staleRecovered(stale)
+            if !touched.isEmpty { binding.notify(touched) }
+        }
+        // The conflicts this pass found go to the resolver, in one call.
+        if !stale.resolving.isEmpty { askResolver() }
+        if held { return }
+        let sender = senderOf(writer)
+        for entry in stale.entries { sender?.enqueue(entry.wire) }
+        sender?.kick()
+    }
+
+    /// The room reports a wire version below what a pending re-send's guards
+    /// need: the re-sends it has not judged are withdrawn into the conflict
+    /// list, unsent, and the writer's later entries on their records wait.
+    private func withdrawUnsupportedResends(_ writer: String) throws {
+        let reply = try binding.withOperation {
+            try binding.store.withdrawUnsupportedResends(writer: writer, wire: roomWire, judgedThrough: lastSeq)
+        }
+        guard let stale = reply.recovered else { return }
+        notify(reply.changed)
+        let sender = senderOf(writer)
+        var markers: [Int: RecordLogPendingEntry] = [:]
+        for entry in try binding.store.pendingOf(writer) { markers[entry.seq] = entry }
+        for seq in stale.unresolved.map(\.seq) + stale.waiting.map(\.seq) {
+            let marker = markers[seq]
+            sender?.withdraw(seq, replacement: marker?.isVoid == true ? marker?.wire : nil)
+        }
+        if writer == binding.writer {
+            let touched = binding.staleRecovered(stale)
+            if !touched.isEmpty { binding.notify(touched) }
+        }
+    }
+
+    /// The client refuses stale saves now while some are undecided: the
+    /// re-sends the room has not judged are withdrawn, unsent, and those and
+    /// the saves with the resolver or waiting (not behind a listed conflict)
+    /// are handed back with the code of the refusal that withdrew them, one
+    /// hand-back per code.
+    private func handBackResends(_ writer: String) throws {
+        let (reply, handed) = try binding.withOperation {
+            try binding.store.handBackResends(writer: writer, judgedThrough: lastSeq)
+        }
+        guard !handed.isEmpty else { return }
+        notify(reply.changed)
+        let sender = senderOf(writer)
+        if handed.contains(where: \.resent) {
+            var markers: [Int: RecordLogPendingEntry] = [:]
+            for entry in try binding.store.pendingOf(writer) { markers[entry.seq] = entry }
+            for item in handed where item.resent {
+                let marker = markers[item.seq]
+                sender?.withdraw(item.seq, replacement: marker?.isVoid == true ? marker?.wire : nil)
+            }
+        }
+        var codes: [String] = []
+        var byCode: [String: [StaleHandedBack]] = [:]
+        for item in handed {
+            if byCode[item.code] == nil { codes.append(item.code) }
+            byCode[item.code, default: []].append(item)
+        }
+        for code in codes {
+            let items = byCode[code] ?? []
+            let from = items[0].seq
+            logger?.warn(
+                "[record-log] stale-refuse \(documentId): staleWrites is .refuse; \(items.count) undecided save(s) refused as stale "
+                    + "handed back as \(code): \(items.map(\.save).joined(separator: ", "))"
+            )
+            handBack(
+                writer: writer, items.map(\.entry),
+                RecordLogRefusal(seq: from, code: code, scope: .writer, from: from, records: []),
+                seqs: items.filter(\.resent).map(\.seq), saves: items.filter { !$0.resent }.map(\.save)
+            )
+        }
+    }
+
+    /// Writes the room or the client will not apply go back to the app, once
+    /// per refusal. `seqs` names the entries whose waiters throw (every
+    /// handed entry's when `nil`); `saves` names saves refused as stale that
+    /// had no entry of their own: what waits on them, under their save ids, throws too.
+    private func handBack(
+        writer: String, _ handed: [RecordLogPendingEntry], _ refusal: RecordLogRefusal, seqs: [Int]? = nil, saves: [String] = []
+    ) {
         // A hand-back code, and a code this client does not name (a newer
         // room's), reach the app as the room sent them; a code this client
         // names that no hand-back carries is reported as the refusal's scope.
@@ -1984,7 +2206,7 @@ actor RecordLogSession {
             "entr(ies) of writer", writer, "from", refusal.from
         )
         if writer == binding.writer {
-            let touched = binding.handBack(handed.map(\.seq), error: error)
+            let touched = binding.handBack(seqs ?? handed.map(\.seq), error: error) + binding.staleHandedBack(saves, error: error)
             binding.notify(touched)
         }
         guard let first = writes.first else { return }
@@ -2577,6 +2799,148 @@ actor RecordLogSession {
             declareFirstWrites(entry)
             sender.enqueue(entry.wire)
         }
+    }
+
+    // MARK: - Stale saves: the resolver and the answers
+
+    /// Hand the saves with the resolver (state `resolving`) to it, in one
+    /// call, off this actor, and apply its answers; a save it leaves out, or
+    /// every save when it throws or none is registered any more, enters the
+    /// conflict list. A pass that finds conflicts while a call is in progress
+    /// calls it again after: one call at a time per db3.
+    private func askResolver() {
+        if resolverRunning {
+            resolverAgain = true
+            return
+        }
+        resolverRunning = true
+        Task { await self.runResolver() }
+    }
+
+    private func runResolver() async {
+        defer { resolverRunning = false }
+        repeat {
+            resolverAgain = false
+            let conflicts: [StaleWriteConflict]
+            do {
+                conflicts = try binding.store.resolvingStaleConflicts()
+            } catch {
+                logger?.error("[record-log] stale-resolver \(documentId): reading the saves for the resolver failed:", error.localizedDescription)
+                return
+            }
+            if conflicts.isEmpty || phase == .closed { continue }
+            // The rows the resolver is given, kept before it can touch them: a
+            // merged answer is guarded against these, not the rows when it returns.
+            var seen: [String: [StaleSeenRow]] = [:]
+            for conflict in conflicts {
+                seen[conflict.saveId] = conflict.records.map { StaleSeenRow(model: $0.model, id: $0.id, row: $0.current) }
+            }
+            var answers: [StaleWriteResolution] = []
+            if let resolver = host.staleWriteResolver() {
+                logger?.log("[record-log] stale-resolver \(documentId): \(conflicts.count) save(s) in conflict handed to the resolver")
+                do {
+                    answers = try await resolver(StaleWriteConflictEvent(documentId: documentId, conflicts: conflicts))
+                } catch {
+                    logger?.warn(
+                        "[record-log] stale-resolver \(documentId): the resolver threw; its \(conflicts.count) save(s) enter the conflict list:",
+                        error.localizedDescription
+                    )
+                }
+            }
+            // The process died while the resolver ran: nothing of its answer is kept.
+            if killed { return }
+            // The session closed while the resolver ran (it never opens again):
+            // its answer is dropped, and the save stays with the resolver for
+            // the session that opens the db3 next to ask about (6918-C14). A
+            // socket loss only leaves the session idle; that answer is kept.
+            if phase == .closed {
+                logger?.log("[record-log] stale-resolver \(documentId): the db3 closed while the resolver ran; its answer is dropped")
+                return
+            }
+            let asked = conflicts.map(\.saveId)
+            let unasked = answers.filter { !asked.contains($0.saveId) }.map(\.saveId)
+            if !unasked.isEmpty {
+                logger?.warn(
+                    "[record-log] stale-resolver \(documentId): answers to saves it was not asked about are ignored: \(unasked.joined(separator: ", "))"
+                )
+            }
+            applyStaleAnswers(resolver: StaleResolverPass(asked: asked, answers: answers.filter { asked.contains($0.saveId) }, seen: seen))
+        } while resolverAgain
+    }
+
+    /// Apply the stored answers to saves refused as stale (and, with
+    /// `resolver`, the resolver's), judge again the saves waiting behind them,
+    /// and send what that re-sends while the own writer is open. Re-sends are
+    /// the own writer's. While it is not open (the resolver answered across a
+    /// disconnect), the room's wire version is not known: the resolver's
+    /// answers are stored, and applied once it is open again.
+    private func applyStaleAnswers(resolver: StaleResolverPass? = nil) {
+        let writer = binding.writer
+        let live = staleLive()
+        if !live && resolver == nil { return }
+        do {
+            let reply = try binding.withOperation {
+                try binding.store.answerStaleSaves(
+                    writer: writer, wire: roomWire, resolverRegistered: host.staleWriteResolver() != nil, resolver: resolver, defer: !live
+                )
+            }
+            if !live {
+                logger?.log("[record-log] stale-resolution \(documentId): the resolver answered while the writer is not open; applied at the next open")
+            }
+            notify(reply.changed)
+            guard let stale = reply.recovered else { return }
+            for listed in stale.unresolved {
+                let reasons = listed.reasons.map(\.rawValue).joined(separator: ", ")
+                logger?.warn(
+                    "[record-log] stale-conflict \(documentId): save \(listed.save) entered the conflict list: \(reasons.isEmpty ? "left unanswered" : reasons)"
+                )
+            }
+            let touched = binding.staleRecovered(stale)
+            if !touched.isEmpty { binding.notify(touched) }
+            if !stale.entries.isEmpty, phase == .open, current?.writer == writer {
+                let sender = senderOf(writer)
+                for entry in stale.entries { sender?.enqueue(entry.wire) }
+                sender?.kick()
+            }
+            if !stale.resolving.isEmpty { askResolver() }
+        } catch {
+            logger?.error("[record-log] stale-resolver \(documentId): applying the answers to saves refused as stale failed:", error.localizedDescription)
+        }
+    }
+
+    /// The app answered listed conflicts: the answers are stored, and applied
+    /// now while the own writer is open, else once it next is.
+    ///
+    /// - Throws: `JsBaoError(.invalidArgument)` naming each `saveId` not in the list; nothing is stored.
+    func resolveStaleWriteConflicts(_ answers: [StaleWriteResolution]) throws {
+        let recorded = try binding.withOperation { try binding.store.recordStaleAnswers(answers) }
+        logger?.log("[record-log] stale-resolution \(documentId): the app answered \(recorded) listed save(s)")
+        if staleLive() { applyStaleAnswers() }
+    }
+
+    /// The resolver the session's host holds now, `nil` for none.
+    func staleResolver() -> StaleWriteResolver? { host.staleWriteResolver() }
+
+    /// Whether answers to saves refused as stale can be judged now: the own
+    /// writer is open, so the room's wire version is known.
+    private func staleLive() -> Bool {
+        phase == .open && current != nil && current?.orphan == false
+    }
+
+    /// The own writer is open: answers stored while it was not, and saves that
+    /// waited for the epoch budget, are applied; saves left with the resolver
+    /// go to it again.
+    private func staleAfterSync() {
+        guard let waiting = try? binding.store.staleAnswersWaiting() else { return }
+        if waiting.answered || waiting.budget { applyStaleAnswers() }
+        if waiting.resolving { askResolver() }
+    }
+
+    /// The room rotated: saves refused as stale that waited for the epoch
+    /// budget (or answered ones) are judged again, and go.
+    private func staleAfterRotation() {
+        guard staleLive(), let waiting = try? binding.store.staleAnswersWaiting() else { return }
+        if waiting.answered || waiting.budget { applyStaleAnswers() }
     }
 
     /// A commit notice delivered as late as the commit task may run

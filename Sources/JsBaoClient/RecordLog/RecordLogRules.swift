@@ -88,6 +88,11 @@ protocol RecordLogTables: AnyObject {
     /// has not answered (no acknowledgement yet, withdrawn ones included),
     /// across every writer of the store; `nil` when it has none.
     func lowestUnanswered() throws -> (k: Int, e: Int)?
+    /// An entry of a writer of this store settled as applied; `exact` when its
+    /// own result was applied just now, so the confirmed rows are its outcome.
+    func settledApplied(_ entry: RecordLogPendingEntry, exact: Bool) throws
+    /// Log a line of stale-write recovery.
+    func logStale(_ message: String)
 }
 
 extension RecordLogTables {
@@ -105,6 +110,12 @@ extension RecordLogTables {
 
     /// Tables that keep no write deadline take no claim, so they answer no entry.
     func lowestUnanswered() throws -> (k: Int, e: Int)? { nil }
+
+    /// Tables that keep no stale-write base have no expected row to move.
+    func settledApplied(_ entry: RecordLogPendingEntry, exact: Bool) throws {}
+
+    /// Tables with no logger say nothing.
+    func logStale(_ message: String) {}
 
     /// Answered from ``pending(_:)``, reading every entry of the writer.
     func pendingEntry(_ writer: String, _ seq: Int) throws -> RecordLogPendingEntry? {
@@ -502,6 +513,7 @@ final class RecordLogRules {
             let entry = try tables.pendingEntry(writer, seq)
             out.acknowledged.append(RecordLogEntryRef(writer: writer, seq: seq))
             if let entry {
+                try tables.settledApplied(entry, exact: false)
                 try tables.deletePending(writer, seq)
                 try settle(&out, writer: writer, entry)
                 if !entry.isVoid { out.touched.append(contentsOf: entry.keys) }
@@ -633,6 +645,8 @@ final class RecordLogRules {
     private func settleAcknowledged(_ out: inout RecordLogReceiveOutcome) throws {
         for ref in try tables.acknowledgedThrough(try tables.cursor()) {
             guard let entry = try tables.pendingEntry(ref.writer, ref.seq) else { continue }
+            // Its result was applied before: the rows now may hold later writes.
+            try tables.settledApplied(entry, exact: false)
             try tables.deletePending(ref.writer, ref.seq)
             try settle(&out, writer: ref.writer, entry)
             out.touched.append(contentsOf: entry.keys)
@@ -665,9 +679,11 @@ final class RecordLogRules {
         writer: String, seq: Int, alias: RecordLogAlias?, _ out: inout RecordLogReceiveOutcome
     ) throws {
         for entry in try tables.pendingThrough(writer, seq) {
-            try tables.deletePending(writer, entry.seq)
             var settled = entry
             if entry.seq == seq, let alias { settled.alias = alias }
+            // Only `seq`'s own result was applied just now; an earlier one's was not.
+            if !entry.isVoid { try tables.settledApplied(settled, exact: entry.seq == seq) }
+            try tables.deletePending(writer, entry.seq)
             try settle(&out, writer: writer, settled)
             if !entry.isVoid { out.touched.append(contentsOf: entry.keys) }
         }

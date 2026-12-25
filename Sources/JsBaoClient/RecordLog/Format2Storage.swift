@@ -27,6 +27,19 @@ public enum Format2Storage {
         )
     }
 
+    /// The refusal of a record-log bind made while no user is known: each
+    /// user's db3s live in a store of their own, and with nobody signed in
+    /// (or known offline) there is no store to bind in.
+    static func noKnownUser(documentId: String? = nil) -> JsBaoError {
+        var details: [String: JSONValue] = ["reason": "no-user"]
+        if let documentId { details["documentId"] = .string(documentId) }
+        return JsBaoError(
+            code: .format2StorageUnavailable,
+            message: "A record-log document is kept in the store of the user it was opened for, and no user is signed in.",
+            details: details
+        )
+    }
+
     /// The record-store host for a provider, or the typed refusal.
     ///
     /// The capability is a CONFORMANCE, not a probe: a provider that cannot

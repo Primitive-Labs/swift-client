@@ -160,6 +160,11 @@ get wrong:
   the returned `EventSubscription` for as long as the handler should stay live.
 - `client.nextEvent(_:timeout:where:)` — one occurrence, awaited.
 
+`RequestTimingEvent` (`.requestTiming`) times every app-API request and the
+socket requests the client waits on; `JsBaoClientOptions.performanceReporting`
+(`.off` by default) reports slow calls and a 1% sample to the app's
+performance records.
+
 What is no longer there:
 
 - The untyped surface — `client.events`, `on`, `onAny`, `emit(_:_:)` and the

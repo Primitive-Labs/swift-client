@@ -162,14 +162,14 @@ public struct DeferredGroupGrant: Decodable, Sendable, Equatable {
     /// Always `.group`.
     public let type: DeferredGrantType
     public let email: String
-    // DEPRECATED(#4718): the fallback goes when the server stops sending groupType.
+    // DEPRECATED(#7034): the fallback goes when the server stops sending groupType.
     let groupTypeSent: String?
     /// The group's stored type; `""` when the server does not send it.
     public var groupType: String {
         groupTypeSent ?? ""
     }
     public let groupId: String
-    // DEPRECATED(#4718): the fallback goes when the server stops sending addedBy.
+    // DEPRECATED(#7034): the fallback goes when the server stops sending addedBy.
     let addedBySent: String?
     /// Who made the grant; `""` when the server does not send it.
     public var addedBy: String {

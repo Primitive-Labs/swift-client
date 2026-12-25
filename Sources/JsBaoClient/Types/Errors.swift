@@ -372,6 +372,10 @@ public struct JsBaoErrorCode: RawRepresentable, Sendable, Hashable, CustomString
     /// `HttpError` (status 409) whose `serverCode` is this code. Its
     /// `shareLimit` names the limit, its maximum and the current count.
     public static let shareLimit = JsBaoErrorCode(rawValue: "SHARE_LIMIT")
+    /// The app's db3 directory cannot answer a `client.db3.search(_:)` now:
+    /// an `HttpError` (status 503) whose `serverCode` is this code. Its
+    /// `db3DirectoryUnavailable` names the cause and when to try again.
+    public static let db3DirectoryUnavailable = JsBaoErrorCode(rawValue: "DB3_DIRECTORY_UNAVAILABLE")
 
     /// Every code this client names.
     static let named: Set<JsBaoErrorCode> = [
@@ -398,7 +402,7 @@ public struct JsBaoErrorCode: RawRepresentable, Sendable, Hashable, CustomString
         .queryIndexNotOnServer, .db3IndexDeclinedOnDevice, .db3IndexCannotServe, .db3IndexModelExists,
         .db3IndexGenerationStale, .db3IndexModelStale, .db3IndexModelNotFound, .db3IndexModelTooLarge,
         .db3IndexModelInvalid, .blobReadIdentityChanged, .db3GeoInvalid, .queryGeoBudgetExceeded,
-        .geoFieldDb3Only, .shareLimit,
+        .geoFieldDb3Only, .shareLimit, .db3DirectoryUnavailable,
     ]
 }
 
@@ -430,9 +434,10 @@ public func isJsBaoError(_ error: Error) -> Bool {
 }
 
 /// Auth error codes. The first block is client-side (token lifecycle
-/// inside the SDK); the second block mirrors js-bao's `AUTH_CODES`
-/// (see `authController.ts`) — server-returned codes that surface
-/// in the JSON error body so apps can switch on them.
+/// inside the SDK); the second block mirrors the server's `AUTH_CODES`
+/// (`src/auth/auth-codes.ts`) — server-returned codes that surface
+/// in the JSON error body so apps can switch on them. Codes only the
+/// admin console's sign-in and session routes return have no case.
 public enum AuthCode: String, Sendable {
     // Client-side (SDK-generated)
     case tokenExpired = "TOKEN_EXPIRED"
@@ -445,6 +450,25 @@ public enum AuthCode: String, Sendable {
     case invitationRequired = "INVITATION_REQUIRED"
     case domainNotAllowed = "DOMAIN_NOT_ALLOWED"
     case invalidToken = "INVALID_TOKEN"
+    /// Sign in with Apple or Google was refused because the provider
+    /// reports the account's email as unverified. The user verifies the
+    /// address with the provider, or signs in another way.
+    case emailNotVerified = "EMAIL_NOT_VERIFIED"
+    /// The email is reserved for test logins and cannot be given an
+    /// admin role or invitation.
+    case reservedEmailForAdmin = "RESERVED_EMAIL_FOR_ADMIN"
+    /// The user's account in this app is disabled.
+    case authUserDisabled = "AUTH_USER_DISABLED"
+    /// The app's Google sign-in is misconfigured: its client secret does
+    /// not resolve to a stored app secret. An operator fix, not a user one.
+    case googleOAuthMisconfigured = "GOOGLE_OAUTH_MISCONFIGURED"
+    /// The Google sign-in attempt is unknown, expired or already used.
+    /// Start a new sign-in.
+    case googleSignInAttemptInvalid = "GOOGLE_SIGN_IN_ATTEMPT_INVALID"
+    /// Too many requests; wait before trying again.
+    case rateLimited = "RATE_LIMITED"
+    /// Too many wrong one-time codes; request a new code.
+    case otpMaxAttempts = "OTP_MAX_ATTEMPTS"
     case passkeyNotEnabled = "PASSKEY_NOT_ENABLED"
     /// A passkey start call named an `rpId` the app does not configure
     /// — the app asked for a relying party that isn't the
@@ -456,6 +480,7 @@ public enum AuthCode: String, Sendable {
     /// sign-in failure gives them nothing to act on.
     case passkeyUserVerificationFailed = "PASSKEY_USER_VERIFICATION_FAILED"
     case magicLinkNotEnabled = "MAGIC_LINK_NOT_ENABLED"
+    case otpNotEnabled = "OTP_NOT_ENABLED"
     /// Native Sign in with Apple (`POST /auth/apple/callback`). The
     /// callback is a Swift-only surface — the JS client has no Apple path —
     /// so these mirror `AUTH_CODES` in `src/auth/auth-codes.ts` directly.
@@ -579,6 +604,126 @@ public struct HttpError: Error, Sendable {
         else { return nil }
         return envelope.details
     }
+}
+
+extension HttpError {
+    /// Typed view of a `DB3_DIRECTORY_UNAVAILABLE` refusal of
+    /// `client.db3.search(_:)`: why the app's db3 directory cannot answer, the
+    /// seconds to wait before searching again, how current it was, and for
+    /// `.shard` the shards that did not answer. Set when `serverCode` is
+    /// `"DB3_DIRECTORY_UNAVAILABLE"` and the body's `details` carry a string
+    /// `cause` and an integer `retryAfter`; `nil` for every other error.
+    ///
+    /// ```swift
+    /// do {
+    ///     _ = try await client.db3.search(Db3SearchOptions(text: "report"))
+    /// } catch let error as HttpError {
+    ///     guard let unavailable = error.db3DirectoryUnavailable else { throw error }
+    ///     try await Task.sleep(nanoseconds: UInt64(unavailable.retryAfter) * 1_000_000_000)
+    /// }
+    /// ```
+    public var db3DirectoryUnavailable: Db3DirectoryUnavailableDetails? {
+        guard serverCode == JsBaoErrorCode.db3DirectoryUnavailable.rawValue,
+              let body, let data = body.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(Db3DirectoryUnavailableEnvelope.self, from: data)
+        else { return nil }
+        return envelope.details
+    }
+}
+
+/// Why the app's db3 directory cannot answer, as a
+/// `DB3_DIRECTORY_UNAVAILABLE` refusal's `details.cause` spells it. A cause
+/// this client does not know (a newer server's) decodes as `.unknown` with
+/// the server's string.
+public enum Db3DirectoryUnavailableCause: RawRepresentable, Codable, Sendable, Hashable {
+    /// The directory is being built (the app's first search starts it), or is not served for the app.
+    case building
+    /// Part of the directory is unreachable.
+    case shard
+    /// The directory is behind.
+    case lag
+    /// The directory did not answer.
+    case applier
+    /// The directory is not receiving changes.
+    case queue
+    /// A cause this client does not know, as the server sent it.
+    case unknown(String)
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "building": self = .building
+        case "shard": self = .shard
+        case "lag": self = .lag
+        case "applier": self = .applier
+        case "queue": self = .queue
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    /// The wire string.
+    public var rawValue: String {
+        switch self {
+        case .building: return "building"
+        case .shard: return "shard"
+        case .lag: return "lag"
+        case .applier: return "applier"
+        case .queue: return "queue"
+        case .unknown(let value): return value
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+/// The details of a `DB3_DIRECTORY_UNAVAILABLE` refusal
+/// (`HttpError.db3DirectoryUnavailable`).
+public struct Db3DirectoryUnavailableDetails: Sendable, Equatable, Decodable {
+    /// Why the directory cannot answer.
+    public let cause: Db3DirectoryUnavailableCause
+    /// Seconds to wait before searching again (also the response's `Retry-After`).
+    public let retryAfter: Int
+    /// How current the directory was, or `nil` when it could not say.
+    public let asOf: String?
+    /// With `.shard`: the shards that did not answer, each as its number's text or `"collections"`.
+    public let unreachableShards: [String]?
+
+    /// Details naming the `cause`, `retryAfter`, `asOf` and `unreachableShards`.
+    public init(cause: Db3DirectoryUnavailableCause, retryAfter: Int, asOf: String?, unreachableShards: [String]?) {
+        self.cause = cause
+        self.retryAfter = retryAfter
+        self.asOf = asOf
+        self.unreachableShards = unreachableShards
+    }
+
+    private enum CodingKeys: String, CodingKey { case cause, retryAfter, asOf, unreachableShards }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        cause = try container.decode(Db3DirectoryUnavailableCause.self, forKey: .cause)
+        retryAfter = try container.decode(Int.self, forKey: .retryAfter)
+        asOf = try container.decodeIfPresent(String.self, forKey: .asOf)
+        if let shards = try container.decodeIfPresent([JSONValue].self, forKey: .unreachableShards) {
+            unreachableShards = shards.compactMap { shard in
+                if let text = shard.stringValue { return text }
+                if case let .number(n) = shard { return n == n.rounded() ? String(Int(n)) : String(n) }
+                return nil
+            }
+        } else {
+            unreachableShards = nil
+        }
+    }
+}
+
+/// The part of a refusal body `HttpError.db3DirectoryUnavailable` reads.
+private struct Db3DirectoryUnavailableEnvelope: Decodable {
+    let details: Db3DirectoryUnavailableDetails
 }
 
 /// The name of a sharing limit, as a `SHARE_LIMIT` refusal's `details.limit`
@@ -908,10 +1053,24 @@ enum NetworkSession {
         return URLSession(configuration: configuration)
     }()
 
+    /// `timing`, when given and the request is under the app API, times the
+    /// call and emits its `requestTiming` event (#7028): it then runs as a
+    /// data task whose delegate stamps the instant the response is handed
+    /// over, and collects the body as `data(for:)` does. Any other call takes
+    /// today's path.
     static func data(
         for request: URLRequest,
-        using session: URLSession = NetworkSession.uncached
+        using session: URLSession = NetworkSession.uncached,
+        timing: RequestTiming? = nil
     ) async throws -> (Data, URLResponse) {
+        if let probe = timing?.probe(for: request) {
+            do {
+                return try await probe.run(session.dataTask(with: request))
+            } catch {
+                probe.finish(error: error)
+                throw JsBaoNetworkError.normalizing(error)
+            }
+        }
         do {
             return try await session.data(for: request)
         } catch {
@@ -921,8 +1080,12 @@ enum NetworkSession {
 
     static func data(
         from url: URL,
-        using session: URLSession = NetworkSession.uncached
+        using session: URLSession = NetworkSession.uncached,
+        timing: RequestTiming? = nil
     ) async throws -> (Data, URLResponse) {
+        if timing != nil, timing?.timer.appApiPath(of: url) != nil {
+            return try await data(for: URLRequest(url: url), using: session, timing: timing)
+        }
         do {
             return try await session.data(from: url)
         } catch {
@@ -934,13 +1097,21 @@ enum NetworkSession {
     /// the body, so a caller can read the declared length before the body.
     /// An error raised while starting is normalized here; the caller
     /// normalizes errors raised while it iterates the stream.
+    ///
+    /// `timing` times the call as `data(for:using:timing:)` does; the
+    /// duration ends when this returns.
     static func bytes(
         for request: URLRequest,
-        using session: URLSession = NetworkSession.uncached
+        using session: URLSession = NetworkSession.uncached,
+        timing: RequestTiming? = nil
     ) async throws -> (URLSession.AsyncBytes, URLResponse) {
+        let probe = timing?.probe(for: request)
         do {
-            return try await session.bytes(for: request)
+            let answer = try await session.bytes(for: request)
+            probe?.finish(response: answer.1)
+            return answer
         } catch {
+            probe?.finish(error: error)
             throw JsBaoNetworkError.normalizing(error)
         }
     }

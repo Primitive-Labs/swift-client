@@ -7,7 +7,7 @@ import XCTest
 /// name and declared type and reads a fallback when absent or `null`.
 ///
 /// Server-free, like `CollectionRoleSurfacesHermeticTests`: no server omits
-/// these fields until their removal (#4718), so the bodies under test are
+/// these fields until their removal (#7034), so the bodies under test are
 /// inline JSON, a `RecordingTransport` answer, or a recorded fixture with its
 /// deprecated keys removed. Tests that read a deprecated field are marked
 /// `@available(*, deprecated)`.
@@ -524,7 +524,7 @@ final class RoleCompatFieldsAbsent6639HermeticTests: XCTestCase {
     ]
 
     func testEveryFallbackCarriesTheRemovalMarker() throws {
-        let marker = "// DEPRECATED(#4718)"
+        let marker = "// DEPRECATED(#7034)"
         var expected = 0
         for (file, type, site, fields) in Self.markedFields {
             let source = try ClientSourceText.clientSource(file)

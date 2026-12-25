@@ -545,7 +545,12 @@ final class TransportSpineTests: XCTestCase {
             // one `[String: Any]?` parameter plus one `as? [String: Any]` cast
             // of that same already-untyped payload. Still JWT parsing only —
             // the sanctioned boundary — not new untyped surface.
-            "Internal/AuthController.swift": (6, 1, 0),
+            // #7192 took it 6 -> 8: `activeRecord(from:)` writes the
+            // last-user record from the same decoded JWT payload, reading the
+            // email and name off its nested `user` object, so one
+            // `[String: Any]` parameter plus one `as? [String: Any]` cast of
+            // that already-untyped payload. Still JWT parsing only.
+            "Internal/AuthController.swift": (8, 1, 0),
             // Phase E (#1994) took it 3 -> 0: the three `blobs:queue-drained`
             // emits (including the terminal-4xx exit added by #2056) now emit
             // `BlobsQueueDrainedEvent`. Nothing untyped is left — the blob HTTP

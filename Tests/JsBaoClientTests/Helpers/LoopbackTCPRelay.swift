@@ -47,7 +47,7 @@ final class LoopbackTCPRelay: @unchecked Sendable {
         }
         targetHost = NWEndpoint.Host(host)
         targetPort = port
-        listener = try NWListener(using: .tcp, on: .any)
+        listener = try NWListener.loopbackOnly()
     }
 
     /// Start listening; returns the base URL.

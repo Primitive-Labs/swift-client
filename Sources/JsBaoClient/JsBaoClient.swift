@@ -47,6 +47,8 @@ public final class JsBaoClient: @unchecked Sendable {
     /// - Stability: production
     public let groups: GroupsAPI
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/rule-sets
+    /// - Serves: POST /app/{appId}/api/rule-sets
     @available(*, deprecated, message: "Rule sets are not evaluated: no stored rule set decides any access. Use roles on groups and collections, a database type's `create` setting, and a server function's `authorize` instead.")
     public var ruleSets: RuleSetsAPI { _ruleSets }
     private let _ruleSets: RuleSetsAPI
@@ -68,6 +70,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// list / delete). Category definitions are admin-scoped and are not
     /// exposed here. Mirrors JS `client.resourceMetadata.*`.
     /// - Stability: experimental
+    /// - Serves: GET /app/{appId}/api/resources/database/{resourceId}/metadata
     @available(*, deprecated, message: "Resource metadata is deprecated. Use user properties for per-user data, and a db3 database keyed by the group or collection id for group or collection data, instead. (api-surface-stability)")
     public var resourceMetadata: ResourceMetadataAPI { _resourceMetadata }
     private let _resourceMetadata: ResourceMetadataAPI
@@ -75,6 +78,8 @@ public final class JsBaoClient: @unchecked Sendable {
     /// - Stability: production
     public let blobBuckets: BlobBucketsAPI
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/databases/types
+    /// - Serves: POST /app/{appId}/api/databases/types
     @available(*, deprecated, message: "The databases family is deprecated: build on db3 and its types (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public var databaseTypeConfigs: DatabaseTypeConfigsAPI { _databaseTypeConfigs }
     private let _databaseTypeConfigs: DatabaseTypeConfigsAPI
@@ -109,6 +114,8 @@ public final class JsBaoClient: @unchecked Sendable {
 
     /// Document sub-API. Wired during `init`; never nil for callers.
     /// - Stability: production
+    /// - Serves: inbound subscribe
+    /// - Serves: POST /app/{appId}/api/documents
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public var documents: DocumentsAPI { _documents }
     /// Current-user sub-API. Wired during `init`; never nil for callers.
@@ -147,6 +154,8 @@ public final class JsBaoClient: @unchecked Sendable {
     var deviceIndexDefault: Db3DeviceIndexes { options.deviceIndexes }
     /// What a write past a db3 copy's write deadline does (#6679).
     var offlineWriteDeadlineMode: Db3OfflineWriteDeadline { options.offlineWriteDeadline }
+    /// What a db3 does with saves the room refuses as stale (``JsBaoClientOptions/staleWrites``).
+    var staleWritesMode: Db3StaleWrites { options.staleWrites }
     /// How long before a copy's write deadline it is announced `approaching` (#6679).
     var offlineWriteDeadlineLead: TimeInterval { options.offlineWriteDeadlineLead }
 
@@ -155,6 +164,18 @@ public final class JsBaoClient: @unchecked Sendable {
     /// `RecordLog/RecordLogClient.swift` is one. Not public.
     let logger: Logger
     private let httpClient: HttpClient
+    /// The `performanceReporting` option resolved at construction (#7028).
+    let performanceSettings: PerformanceReportingSettings
+    /// Times each app-API request and request-shaped socket operation, and
+    /// emits its `requestTiming` event (#7028).
+    let requestTimer: RequestTimer
+    /// The reporting session the socket's credentials belong to; socket
+    /// operations are timed in it (#7028).
+    let socketReportingMark = SocketReportingMark()
+    /// Posts timings to `analytics/client-timings`; built only when
+    /// `performanceReporting` is on (#7028).
+    let performanceReporter: PerformanceReporter?
+    private let performanceReporterRelay: PerformanceReporterRelay
     /// `httpClient` behind the offline gate: every HTTP call the app makes
     /// through the client goes through it, so a call made while networking is
     /// not allowed throws `.offline` instead of going out. Authentication and
@@ -183,6 +204,10 @@ public final class JsBaoClient: @unchecked Sendable {
     /// `internal` so an agent session view reaches its attachments and
     /// artifacts through it rather than the public `documents`. Not public.
     let blobManager: BlobManager
+    /// The db3 share-link keys this client presents (`client.db3.useLink`),
+    /// in memory, one per db3, each answered only while the credential names
+    /// the user it was remembered for.
+    let db3LinkKeys: Db3LinkKeys
     /// `internal` so the record-log open path can ask the provider whether it
     /// can host one at all. Not public.
     let offlineStore: OfflineStore
@@ -190,6 +215,9 @@ public final class JsBaoClient: @unchecked Sendable {
     /// first use. A client that never opens one never mints a writer or
     /// creates a single record-log table.
     let recordLogState = RecordLogClientState()
+    /// Each user's record-log store on this device, a file of the user's own
+    /// beside the app file (#7212).
+    let recordLogStores = RecordLogStores()
     /// Internal (not `private`) so `@testable` integration tests can observe
     /// logged events via `AnalyticsQueue.onEventLogged` — the Swift analog of
     /// the JS tests poking `client.analyticsQueue` (#963 coverage).
@@ -221,6 +249,11 @@ public final class JsBaoClient: @unchecked Sendable {
     /// the stop that follows it can name it. Guarded by `lock`.
     private var lastWsAuthFailureReason: String?
     private var networkModeStorage: NetworkMode = .auto
+    /// The mode an explicit `unlockOffline()` replaced when it set `.offline`,
+    /// put back when reachability returns. `nil` when no unlock set the mode,
+    /// and cleared by the app's own `setNetworkMode`, so an app's pin is never
+    /// undone. Guarded by `lock`.
+    private var modeBeforeUnlock: NetworkMode?
     /// System reachability, driven by the optional `ConnectivityMonitor`
     /// (Phase 2). Separate from `networkMode` (user intent): the monitor
     /// updates this bit and never mutates the mode. Defaults `true`, so with
@@ -499,6 +532,11 @@ public final class JsBaoClient: @unchecked Sendable {
     /// anything: a test holds one rebind while the user changes again.
     /// Internal; never set in production code.
     var userScopeRebindHoldForTest: (@Sendable (String) async -> Void)?
+
+    /// Test seam: awaited by a wiping logout just before it purges the
+    /// record-log store of the user signing out (#7212), so a test can land a
+    /// sign-in inside the logout's cleanup. Never set in production code.
+    var logoutRecordLogWipeHoldForTest: (@Sendable () async -> Void)?
     /// The identity changes in progress, and the db3s each is releasing.
     let db3IdentityRelease = Db3IdentityRelease()
     /// Test seam told each time the client reads a db3's index list, with its
@@ -614,6 +652,10 @@ public final class JsBaoClient: @unchecked Sendable {
     /// Subscriptions for the emitter-driven auto-events (blob lifecycle,
     /// commit failures, auth success). Cancelled on `destroy()` / `deinit`.
     private var analyticsEventSubscriptions: [EventSubscription] = []
+    /// Carries each upload attempt's start from the blob manager to the
+    /// `blob_upload_started` auto-event. Its handler is cleared with the
+    /// subscriptions above.
+    private let blobUploadAttempts: BlobUploadAttemptRelay
 
     /// Subscription that fires the WebSocket auth recovery's pending reconnect
     /// when a token lands from any path. Cancelled on `destroy()` /
@@ -724,6 +766,15 @@ public final class JsBaoClient: @unchecked Sendable {
         )
         precondition(resolvedIdentity.refusal == nil, resolvedIdentity.refusal ?? "")
         let identity = resolvedIdentity.identity
+        // An illegal `performanceReporting` stops construction the same way,
+        // naming the value (#7028).
+        let performanceSettings: PerformanceReportingSettings
+        do {
+            performanceSettings = try options.performanceReporting.resolved()
+        } catch {
+            preconditionFailure("JsBaoClient: \((error as? JsBaoError)?.message ?? String(describing: error))")
+        }
+        self.performanceSettings = performanceSettings
         let versionHeaders = ClientVersionHeaders(version: identity.version, platform: identity.platform)
         self.versionHeaders = versionHeaders
         // A refusal can arrive on any request, before the controller below
@@ -766,7 +817,8 @@ public final class JsBaoClient: @unchecked Sendable {
             offlineStore: offlineStore,
             emitter: eventEmitter,
             refreshProxy: options.auth.refreshProxy,
-            persistConfig: options.auth
+            persistConfig: options.auth,
+            autoUnlockOfflineOnInit: options.autoUnlockOfflineOnInit
         )
         // With no constructor token the storage setup runs the launch
         // restore, which first checks for a signed-out record. Until it has,
@@ -774,6 +826,43 @@ public final class JsBaoClient: @unchecked Sendable {
         if options.token == nil {
             authController.armLaunchCheck()
         }
+
+        // Request timing (#7028). Every timed call's event goes to the app's
+        // listeners, then to the reporter, which exists only while reporting
+        // is on: with it off the client starts no timer for it and posts
+        // nothing. The reporter reaches the client through a weak relay,
+        // filled in once construction is done.
+        let reporterRelay = PerformanceReporterRelay()
+        self.performanceReporterRelay = reporterRelay
+        let timingAuth = self.authController
+        let reporter: PerformanceReporter? = performanceSettings.enabled
+            ? PerformanceReporter(
+                settings: performanceSettings,
+                platform: identity.platform,
+                currentCredentials: { [weak timingAuth] in RequestCredentials.current(timingAuth) },
+                networkingAllowed: { reporterRelay.client?.networkingAllowed() ?? false },
+                post: { body, token in
+                    guard let client = reporterRelay.client else { throw CancellationError() }
+                    return try await client.postClientTimings(body, token: token)
+                },
+                log: { [weak logger] line in logger?.warn(line) }
+            )
+            : nil
+        self.performanceReporter = reporter
+        let requestTimer = RequestTimer(
+            apiUrl: options.apiUrl,
+            appId: options.appId,
+            slowThresholdMs: performanceSettings.slowThresholdMs
+        ) { [weak eventEmitter] event, mark in
+            eventEmitter?.emit(event)
+            reporter?.record(event, mark)
+        }
+        self.requestTimer = requestTimer
+
+        // The db3 share-link keys, bound to the user the token names (#6686).
+        let linkKeyAuth = self.authController
+        let linkKeys = Db3LinkKeys(identity: { [weak linkKeyAuth] in linkKeyAuth?.identity().userId })
+        self.db3LinkKeys = linkKeys
 
         // WebSocket manager — created BEFORE the HTTP client so the HTTP
         // layer can forward the live connection id as `X-JB-Connection-Id`.
@@ -812,7 +901,13 @@ public final class JsBaoClient: @unchecked Sendable {
                 ) ?? .network(nil)
             },
             versionHeaders: versionHeaders,
-            onUpdateRequired: { refusalRelay.fire() }
+            onUpdateRequired: { refusalRelay.fire() },
+            // A request for a db3 carries the share-link key remembered for it,
+            // read at each send beside the token it goes with.
+            requestHeadersFor: { path in linkKeys.headers(forPath: path) },
+            // Each attempt is timed under the session read with its token (#7028).
+            requestTimer: requestTimer,
+            credentials: { [weak authController] in RequestCredentials.current(authController) }
         ))
         self.httpClient = httpClient
         let gatedTransport = NetworkGatedTransport(base: httpClient)
@@ -837,6 +932,8 @@ public final class JsBaoClient: @unchecked Sendable {
         // the offline store's database so it survives the process (#4592).
         let authController = self.authController
         let documentManager = self.documentManager
+        let uploadAttempts = BlobUploadAttemptRelay()
+        self.blobUploadAttempts = uploadAttempts
         self.blobManager = BlobManager(
             logger: logger,
             uploadConcurrency: options.blobUploadConcurrency,
@@ -846,6 +943,7 @@ public final class JsBaoClient: @unchecked Sendable {
             getToken: { [weak authController] in authController?.getToken() },
             getGlobalAdminAppId: { options.globalAdminAppId },
             emit: { [weak eventEmitter] payload in eventEmitter?.emitErased(payload) },
+            attemptStarted: { start in uploadAttempts.handler?(start) },
             currentIdentity: { [weak authController] in
                 guard let identity = authController?.identity() else { return UploadIdentity(token: nil, userId: nil) }
                 return UploadIdentity(token: identity.token, userId: identity.userId, epoch: identity.epoch)
@@ -854,7 +952,11 @@ public final class JsBaoClient: @unchecked Sendable {
             pendingDb3Create: { [weak documentManager] db3Id in documentManager?.isPendingCreate(db3Id) ?? false },
             offlineStore: offlineStore,
             versionHeaders: versionHeaders,
-            onUpdateRequired: { refusalRelay.fire() }
+            onUpdateRequired: { refusalRelay.fire() },
+            db3LinkHeaders: { db3Id in linkKeys.headers(for: db3Id) },
+            requestTiming: { [weak authController] in
+                RequestTiming(timer: requestTimer, mark: RequestCredentials.current(authController).mark)
+            }
         )
 
         // Analytics queue. Its collaborators are supplied here rather than
@@ -952,6 +1054,7 @@ public final class JsBaoClient: @unchecked Sendable {
         // the init stamp is the session origin.
         sessionStartAt = Date()
         registerLifecycleObservers()
+        reporterRelay.client = self
         registerAnalyticsAutoEventObservers()
         registerWsAuthRecoveryObserver()
         // Connectivity follows the token: every token the controller applies
@@ -971,7 +1074,13 @@ public final class JsBaoClient: @unchecked Sendable {
         // opens until a relaunch. Every interactive sign-in waits for it
         // before it returns.
         let blobManager = self.blobManager
-        authController.setIdentityChangedHandler { [weak self] _, byLogout in
+        let identityLinkKeys = self.db3LinkKeys
+        let identityAuth = self.authController
+        authController.setIdentityChangedHandler { [weak self, weak identityAuth] _, byLogout in
+            // #6686 — share links are one identity's: another user's are
+            // forgotten at the change, a token cleared included, and one
+            // remembered while no user was known becomes this user's.
+            identityLinkKeys.settle(identityAuth?.identity().userId)
             Task { await blobManager.syncIdentity() }
             self?.signedInUserChanged(byLogout: byLogout)
         }
@@ -1069,7 +1178,44 @@ public final class JsBaoClient: @unchecked Sendable {
     /// Disconnect from the WebSocket server
     /// - Stability: production
     public func disconnect() async {
-        await disconnect(reason: .turnedOffByApp)
+        // #7028 — what the reporter has queued is posted beside the socket's
+        // close; a post that does not answer in 2 s is left to finish alone.
+        guard let reporter = performanceReporter else {
+            await disconnect(reason: .turnedOffByApp)
+            return
+        }
+        async let closed: Void = disconnect(reason: .turnedOffByApp)
+        await reporter.flush(reason: .disconnect, within: 2)
+        await closed
+    }
+
+    /// The app entered the background: post what the reporter holds (#7028).
+    func performanceReporterEnteredBackground() async {
+        await performanceReporter?.flush(reason: .background)
+    }
+
+    /// The reporter's post: the one app-API call that is never timed, never
+    /// retried on a 401 and never refreshes a token (#7028).
+    func postClientTimings(_ body: String, token: String) async throws -> (status: Int, retryAfter: String?) {
+        guard var components = URLComponents(string: options.apiUrl) else {
+            throw JsBaoError(code: .invalidArgument, message: "Invalid API URL: \(options.apiUrl)")
+        }
+        components.percentEncodedPath = "/app/\(options.appId)/api/analytics/client-timings"
+        components.percentEncodedQuery = nil
+        guard let url = components.url else {
+            throw JsBaoError(code: .invalidArgument, message: "Invalid API URL: \(options.apiUrl)")
+        }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue(options.globalAdminAppId, forHTTPHeaderField: "X-Global-Admin-App-Id")
+        versionHeaders.apply(to: &request)
+        request.httpBody = Data(body.utf8)
+        let (_, response) = try await NetworkSession.data(for: request)
+        let http = response as? HTTPURLResponse
+        return (http?.statusCode ?? 0, http?.value(forHTTPHeaderField: "Retry-After"))
     }
 
     /// Disconnect and record why, so a later `CONNECTION_DISABLED` names it.
@@ -1160,6 +1306,9 @@ public final class JsBaoClient: @unchecked Sendable {
         // subscribes again from its error path starts a new generation rather
         // than racing this one.
         let waiting = channelRegistry.leave(channel)
+        // #7028 — a sent attempt cancelled by the leave ends unanswered; an
+        // unsent one has no probe and emits nothing.
+        for probe in channelRegistry.takeProbes(waiting) { probe.finish(ok: false) }
         // Nothing waiting means nothing to reject and no `channelSubscribeFailed`
         // to announce: leaving is what the app asked for.
         for join in waiting {
@@ -1237,8 +1386,11 @@ public final class JsBaoClient: @unchecked Sendable {
             // the frame on the wire: whichever sees the socket open first
             // sends, the other finds the attempt already sent.
             if wsManager.isSocketOpen {
-                if channelRegistry.claimSend(channel, id: join.id) {
-                    sendControlFrame(ChannelSubscribeFrame(channel: channel, grant: grant))
+                // Timed from the frame's dispatch, behind any control frame
+                // still queued ahead of it (#7028).
+                let probe = pendingSocketProbe(ClientSocketOperation.channelSubscribe)
+                if channelRegistry.claimSend(channel, id: join.id, probe: probe) {
+                    sendControlFrame(ChannelSubscribeFrame(channel: channel, grant: grant), probe: probe)
                 }
             } else {
                 // The receive limit is settled before the socket is built, as
@@ -1293,6 +1445,11 @@ public final class JsBaoClient: @unchecked Sendable {
     /// believing it was still in a channel it had just been removed from.
     private func settleChannelSubscribe(_ channel: String, _ outcome: Result<Int, Error>) {
         let waiting = channelRegistry.takePending(channel)
+        // #7028 — a sent attempt is answered by the ack, or ends unanswered
+        // with a refusal or its timeout.
+        let answered: Bool
+        if case .success = outcome { answered = true } else { answered = false }
+        for probe in channelRegistry.takeProbes(waiting) { probe.finish(ok: answered) }
         switch outcome {
         case .failure(let error):
             channelRegistry.removeGrant(channel)
@@ -1338,6 +1495,8 @@ public final class JsBaoClient: @unchecked Sendable {
         _ taken: [(channel: String, joins: [ChannelMembershipRegistry.PendingJoin])],
         reason: String
     ) {
+        // #7028 — a sent attempt whose socket went ends unanswered.
+        for probe in channelRegistry.takeProbes(taken.flatMap(\.joins)) { probe.finish(ok: false) }
         for (channel, joins) in taken {
             for join in joins {
                 join.continuation.resume(throwing: JsBaoError(
@@ -1359,9 +1518,10 @@ public final class JsBaoClient: @unchecked Sendable {
     private func resubscribeChannelsOnConnect() {
         guard wsManager.isSocketOpen else { return }
         var flushed: Set<String> = []
-        for (channel, grant) in channelRegistry.claimUnsentSends() {
+        let makeProbe = { [self] in pendingSocketProbe(ClientSocketOperation.channelSubscribe) }
+        for (channel, grant, probe) in channelRegistry.claimUnsentSends(makeProbe: makeProbe) {
             flushed.insert(channel)
-            sendControlFrame(ChannelSubscribeFrame(channel: channel, grant: grant))
+            sendControlFrame(ChannelSubscribeFrame(channel: channel, grant: grant), probe: probe)
             logger.debug("[channel] sent a subscribe held back by a closed socket", channel)
         }
         for (channel, held) in channelRegistry.heldGrants() where !flushed.contains(channel) {
@@ -1381,20 +1541,47 @@ public final class JsBaoClient: @unchecked Sendable {
     /// and the server would then remove the membership it had just granted
     /// (CSO-002). JS gets the order from `ws.send` for free; here
     /// every send waits for the one before it.
-    private func sendControlFrame<Frame: Encodable & Sendable>(_ frame: Frame) {
+    ///
+    /// `probe` times the frame from its dispatch, after the frames ahead of
+    /// it, and is abandoned when the frame is never dispatched (#7028).
+    private func sendControlFrame<Frame: Encodable & Sendable>(_ frame: Frame, probe: SocketOperationProbe? = nil) {
         guard let data = try? JSONCoding.encodeData(frame),
               let text = String(data: data, encoding: .utf8) else {
             logger.debug("[channel] failed to encode control frame")
+            probe?.abandon()
             return
         }
         lock.withLock {
             let previous = channelControlSendChain
             channelControlSendChain = Task { [weak self] in
                 await previous?.value
-                try? await self?.wsManager.send(text)
+                guard let self else {
+                    probe?.abandon()
+                    return
+                }
+                if let probe { self.markSocketProbeSent(probe) }
+                do {
+                    try await self.wsManager.send(text)
+                } catch {
+                    probe?.abandon()
+                }
             }
         }
     }
+
+    #if DEBUG
+    /// Test-only: put `task` at the end of the control-frame send chain, so
+    /// the next control frame waits for it.
+    func enqueueControlSendForTest(_ task: Task<Void, Never>) {
+        lock.withLock {
+            let previous = channelControlSendChain
+            channelControlSendChain = Task {
+                await previous?.value
+                await task.value
+            }
+        }
+    }
+    #endif
 
     /// A frame's `payload`: the function's own value, as `JSONValue`; `nil`
     /// when absent or JSON `null`.
@@ -1517,6 +1704,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// `rootDocId` straight from the JWT payload (no network, no
     /// async).
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "Root documents are a documents feature with no db3 counterpart: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func isRootDocument(_ documentId: String) -> Bool {
         guard let root = rootDocIdFromJwt() else { return false }
@@ -1544,6 +1732,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// `notFound` if the doc isn't open. Matches js-bao's
     /// `client.getDocHash(documentId)`.
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "A Yjs document hash has no db3 counterpart; client.db3.state reports a db3's state: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func getDocHash(documentId: String) throws -> String {
         guard let hash = documentManager.getDocHash(documentId: documentId) else {
@@ -1560,6 +1749,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// this on the client root, which is the call site cross-platform
     /// code tends to use.
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/permissions
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.state(_:) and its permission. It keeps answering until a later removal project. (api-surface-stability)")
     public func getDocumentPermission(_ documentId: String) -> DocumentPermission? {
         documentManager.getPermission(documentId)
@@ -1577,6 +1767,7 @@ public final class JsBaoClient: @unchecked Sendable {
     ///
     /// Returns `nil` if the doc isn't open.
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/schema
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.schema(_:). It keeps answering until a later removal project. (api-surface-stability)")
     public func getDocumentSchema(
         documentId: String,
@@ -1606,6 +1797,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// `notFound` if the doc isn't open. Mirrors js-bao's
     /// `client.addDocumentModelMapping(modelName, documentId)`.
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.setModelDefaultDb3(_:_:). It keeps answering until a later removal project. (api-surface-stability)")
     public func addDocumentModelMapping(
         modelName: String, documentId: String
@@ -1669,6 +1861,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// whose store is bound here: a resident one is accepted, one whose rows
     /// have not loaded is refused `DB3_NOT_RESIDENT`.
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.setDefaultDb3(_:). It keeps answering until a later removal project. (api-surface-stability)")
     public func setDefaultDocumentId(_ documentId: String) throws {
         try applyDefaultDocumentId(documentId)
@@ -1928,12 +2121,86 @@ public final class JsBaoClient: @unchecked Sendable {
         return client
     }
 
+    // MARK: - Stale offline writes
+
+    /// The saves of a db3 the room refused for coming back after the offline
+    /// window that wait for an answer: each in conflict with another client's
+    /// change, in the order they were made, with every record it writes and
+    /// the later saves waiting behind it. Read from this device's copy,
+    /// whether or not the db3 is open; empty when there is none.
+    ///
+    /// ```swift
+    /// for conflict in try await client.staleWriteConflicts(documentId: db3Id) {
+    ///     print(conflict.saveId, conflict.records.compactMap(\.reason))
+    /// }
+    /// ```
+    /// - Stability: beta
+    public func staleWriteConflicts(documentId: String) async throws -> [StaleWriteConflict] {
+        try await db3StaleConflicts(documentId)
+    }
+
+    /// Register the resolver that saves in conflict go to: each judging pass
+    /// in a db3 that finds conflicts calls it once, with every save in
+    /// conflict, and applies the answers it returns. Until it returns, the
+    /// rows show this client's values and each save's call stays suspended.
+    /// A save it leaves out, or every save when it throws, enters the
+    /// conflict list. The client holds one resolver: ``setStaleWriteResolver(_:)``
+    /// fills the same slot, and the later registration replaces the earlier.
+    ///
+    /// ```swift
+    /// let stop = client.onStaleWriteConflict { event in
+    ///     event.conflicts.map { .mine($0.saveId) }
+    /// }
+    /// ```
+    ///
+    /// - Parameter resolver: The function that answers conflicts.
+    /// - Returns: A closure that empties the slot, if it still holds `resolver`.
+    /// - Stability: beta
+    @discardableResult
+    public func onStaleWriteConflict(_ resolver: @escaping StaleWriteResolver) -> @Sendable () -> Void {
+        let state = recordLogState
+        let token = state.setStaleWriteResolver(resolver)
+        return { state.clearStaleWriteResolver(ifStill: token) }
+    }
+
+    /// Fill the resolver slot ``onStaleWriteConflict(_:)`` fills, or empty it
+    /// with `nil`: then saves in conflict go straight to the conflict list.
+    ///
+    /// ```swift
+    /// client.setStaleWriteResolver { event in event.conflicts.map { .theirs($0.saveId) } }
+    /// client.setStaleWriteResolver(nil)
+    /// ```
+    /// - Stability: beta
+    public func setStaleWriteResolver(_ resolver: StaleWriteResolver?) {
+        recordLogState.setStaleWriteResolver(resolver)
+    }
+
+    /// Answer saves in a db3's conflict list (``staleWriteConflicts(documentId:)``),
+    /// each by its `saveId`, as the resolver would. Returns once the answers
+    /// are stored: a re-sent save leaves when the db3 is next live, and the
+    /// saves waiting behind an answered one are judged again. Answers given
+    /// while the db3 is not open are kept on this device and applied when it
+    /// next opens.
+    ///
+    /// ```swift
+    /// let conflicts = try await client.staleWriteConflicts(documentId: db3Id)
+    /// try await client.resolveStaleWriteConflicts(documentId: db3Id, conflicts.map { .theirs($0.saveId) })
+    /// ```
+    ///
+    /// - Throws: `JsBaoError(.invalidArgument)` naming each `saveId` that is
+    ///   not in the list; nothing is answered.
+    /// - Stability: beta
+    public func resolveStaleWriteConflicts(documentId: String, _ resolutions: [StaleWriteResolution]) async throws {
+        try await db3ResolveStaleConflicts(documentId, resolutions)
+    }
+
     // MARK: - Top-level offline-metadata browsing (gap 14)
 
     /// List metadata for all docs the local store has persisted.
     /// Returns one entry per documentId. Matches js-bao's
     /// `client.listLocalDocuments()`.
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.stored(). It keeps answering until a later removal project. (api-surface-stability)")
     public func listLocalDocuments() -> [String: LocalMetadataEntry] {
         documentManager.getMetadataIndex()
@@ -1944,6 +2211,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// only on this device is kept (its only copy is here): remove it with
     /// `client.db3.delete`.
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.evict(_:options:). It keeps answering until a later removal project. (api-surface-stability)")
     public func evictLocalDocument(_ documentId: String) async {
         if await isLocalOnlyDb3(documentId) || isOtherUsersLocalOnlyDb3Row(documentId) {
@@ -2051,6 +2319,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// cross-platform code, call this method conditionally on the
     /// platform.
     /// - Stability: production
+    /// - Serves: DELETE /app/{appId}/api/documents/{documentId}
     @available(*, deprecated, message: "Document metadata sync has no db3 counterpart: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func markMetadataDeleted(_ documentId: String) async {
         await documentManager.evictLocalData(documentId: documentId)
@@ -2068,6 +2337,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// Wait until `isSynced(documentId)` reports true (initial sync
     /// completed for the doc). Throws `unavailable` on timeout.
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.subscribe(_:options:) and its ready(). It keeps answering until a later removal project. (api-surface-stability)")
     public func waitForInitialSync(
         documentId: String,
@@ -2173,6 +2443,26 @@ public final class JsBaoClient: @unchecked Sendable {
     private struct StateVectorWaiter {
         let id: UUID
         let continuation: CheckedContinuation<(includesWrites: Bool, inSync: Bool), Never>
+        /// Times the check from its frame's send (#7028); nil until then.
+        var probe: SocketOperationProbe?
+    }
+
+    /// How a socket waiter was resolved, for its timing (#7028).
+    private enum SocketWaiterOutcome {
+        /// The answering frame arrived.
+        case answered
+        /// No answer in time.
+        case timedOut
+        /// The frame was never sent.
+        case unsent
+
+        func settle(_ probe: SocketOperationProbe?) {
+            switch self {
+            case .answered: probe?.finish(ok: true)
+            case .timedOut: probe?.finish(ok: false)
+            case .unsent: probe?.abandon()
+            }
+        }
     }
 
     private let stateVectorLock = NSLock()
@@ -2223,15 +2513,25 @@ public final class JsBaoClient: @unchecked Sendable {
 
             // Resolve to a failure verdict if no response lands in time.
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-                self?.resolveStateVectorWaiter(id: waiterId, documentId: documentId, result: (false, false))
+                self?.resolveStateVectorWaiter(id: waiterId, documentId: documentId, result: (false, false), outcome: .timedOut)
             }
 
             // Fire the request; a send failure also resolves to failure.
             Task { [weak self] in
+                guard let self else { return }
+                // #7028 — timed from the frame's send; a waiter already
+                // resolved by its timeout sends a frame nobody times.
+                let probe = self.startSocketProbe(ClientSocketOperation.stateVectorCheck)
+                let attached: Bool = self.stateVectorLock.withLock {
+                    guard let index = self.stateVectorWaiters[documentId]?.firstIndex(where: { $0.id == waiterId }) else { return false }
+                    self.stateVectorWaiters[documentId]?[index].probe = probe
+                    return true
+                }
+                if !attached { probe.abandon() }
                 do {
-                    try await self?.wsManager.send(jsonString)
+                    try await self.wsManager.send(jsonString)
                 } catch {
-                    self?.resolveStateVectorWaiter(id: waiterId, documentId: documentId, result: (false, false))
+                    self.resolveStateVectorWaiter(id: waiterId, documentId: documentId, result: (false, false), outcome: .unsent)
                 }
             }
         }
@@ -2243,7 +2543,8 @@ public final class JsBaoClient: @unchecked Sendable {
     private func resolveStateVectorWaiter(
         id: UUID,
         documentId: String,
-        result: (includesWrites: Bool, inSync: Bool)
+        result: (includesWrites: Bool, inSync: Bool),
+        outcome: SocketWaiterOutcome
     ) {
         let resolved: StateVectorWaiter? = stateVectorLock.withLock {
             guard var waiters = stateVectorWaiters[documentId],
@@ -2258,6 +2559,7 @@ public final class JsBaoClient: @unchecked Sendable {
             }
             return waiter
         }
+        outcome.settle(resolved?.probe)
         resolved?.continuation.resume(returning: result)
     }
 
@@ -2277,6 +2579,8 @@ public final class JsBaoClient: @unchecked Sendable {
     private struct UploadUrlWaiter {
         let id: String
         let continuation: CheckedContinuation<(uploadId: String, url: String)?, Never>
+        /// Times the request from its frame's send (#7028); nil until then.
+        var probe: SocketOperationProbe?
     }
 
     private let uploadUrlLock = NSLock()
@@ -2311,13 +2615,22 @@ public final class JsBaoClient: @unchecked Sendable {
                 )
             }
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-                self?.resolveUploadUrlWaiter(requestId: requestId, result: nil)
+                self?.resolveUploadUrlWaiter(requestId: requestId, result: nil, outcome: .timedOut)
             }
             Task { [weak self] in
+                guard let self else { return }
+                // #7028 — timed from the frame's send.
+                let probe = self.startSocketProbe(ClientSocketOperation.uploadUrl)
+                let attached: Bool = self.uploadUrlLock.withLock {
+                    guard self.uploadUrlWaiters[requestId] != nil else { return false }
+                    self.uploadUrlWaiters[requestId]?.probe = probe
+                    return true
+                }
+                if !attached { probe.abandon() }
                 do {
-                    try await self?.wsManager.send(jsonString)
+                    try await self.wsManager.send(jsonString)
                 } catch {
-                    self?.resolveUploadUrlWaiter(requestId: requestId, result: nil)
+                    self.resolveUploadUrlWaiter(requestId: requestId, result: nil, outcome: .unsent)
                 }
             }
         }
@@ -2328,11 +2641,13 @@ public final class JsBaoClient: @unchecked Sendable {
     /// from both resuming the same continuation.
     private func resolveUploadUrlWaiter(
         requestId: String,
-        result: (uploadId: String, url: String)?
+        result: (uploadId: String, url: String)?,
+        outcome: SocketWaiterOutcome
     ) {
         let waiter: UploadUrlWaiter? = uploadUrlLock.withLock {
             uploadUrlWaiters.removeValue(forKey: requestId)
         }
+        outcome.settle(waiter?.probe)
         waiter?.continuation.resume(returning: result)
     }
 
@@ -2416,6 +2731,7 @@ public final class JsBaoClient: @unchecked Sendable {
             stateVectorWaiters.removeValue(forKey: documentId) ?? []
         }
         for waiter in waiters {
+            waiter.probe?.finish(ok: true)
             waiter.continuation.resume(returning: (includesWrites, inSync))
         }
     }
@@ -2554,7 +2870,11 @@ public final class JsBaoClient: @unchecked Sendable {
     /// Everything the client tears down for a logout, awaited by
     /// `AuthController.logout` through `onLogoutCleanup`. Mirrors the
     /// JS client's `handleLogoutCleanup`.
-    private func runLogoutCleanup(options: LogoutOptions) async {
+    ///
+    /// `signingOutUser` is the user the logout signs out, fixed by the auth
+    /// controller before the logout first suspended; a wipe purges that
+    /// user's record-log store and no other (#7212).
+    private func runLogoutCleanup(options: LogoutOptions, signingOutUser: String?) async {
         // The signed-out user's db3s are released from here: nothing is sent
         // for them, and a db3 open or bind waits until the cleanup settled.
         let db3Release = beginDb3IdentityRelease()
@@ -2633,6 +2953,8 @@ public final class JsBaoClient: @unchecked Sendable {
         // The signed-out user's session uploads go inert, kept in memory for
         // their user's next sign-in in this process; waits on them end.
         await blobManager.identityChanged()
+        // A signed-out user's share links are forgotten.
+        db3LinkKeys.clear()
 
         // The wipe runs AFTER the sweep, and the order is required — this is
         // the one deliberate departure from JS, which wipes first.
@@ -2651,7 +2973,12 @@ public final class JsBaoClient: @unchecked Sendable {
             // previous account's records behind is what the wipe exists to
             // prevent.
             await purgeLegacyLargeDocumentTables()
-            await purgeAllRecordLogDocuments()
+            // The signing-out user's own store only (#7212): the user fixed
+            // when the logout began, not whoever is signed in by now. A
+            // sign-in overlapping this cleanup never makes it purge the
+            // incoming user's store.
+            if let hold = logoutRecordLogWipeHoldForTest { await hold() }
+            await purgeAllRecordLogDocuments(for: signingOutUser)
         }
     }
 
@@ -3139,6 +3466,7 @@ public final class JsBaoClient: @unchecked Sendable {
         _ mode: NetworkMode,
         options: SetNetworkModeOptions = SetNetworkModeOptions()
     ) {
+        lock.withLock { modeBeforeUnlock = nil }
         applyNetworkMode(mode, options: options)
         if mode == .online {
             Task { [weak self] in
@@ -3311,15 +3639,34 @@ public final class JsBaoClient: @unchecked Sendable {
     /// the bit but stay user-pinned.
     internal func applyReachability(_ reachable: Bool, reason: String) {
         enum Action { case noop, pause, restore }
+        var unpin: NetworkMode?
         let decision: (action: Action, mode: NetworkMode)? = lock.withLock {
             if isDestroyed { return nil }
             if self.reachable == reachable { return nil } // dedup
             self.reachable = reachable
             self.lastReason = reason
+            // The `.offline` an explicit `unlockOffline()` set lasts only
+            // until the network is back: the mode it replaced is put back.
+            if reachable, networkModeStorage == .offline, let before = modeBeforeUnlock {
+                modeBeforeUnlock = nil
+                unpin = before
+                return nil
+            }
             let act: Action = (networkModeStorage == .auto)
                 ? (reachable ? .restore : .pause)
                 : .noop
             return (act, networkModeStorage)
+        }
+        if let unpin {
+            // Entering `.auto` reconciles the socket to the reachability bit
+            // (refresh, then connect); an `.online` mode runs the handoff.
+            applyNetworkMode(unpin, options: SetNetworkModeOptions(reason: reason))
+            if unpin == .online {
+                Task { [weak self] in
+                    await self?.runOnlineAuthHandoff(cause: OnlineHandoffCause.reachabilityRestore)
+                }
+            }
+            return
         }
         guard let decision else { return }
         let blobManager = self.blobManager
@@ -3512,13 +3859,67 @@ public final class JsBaoClient: @unchecked Sendable {
 
     /// Unlock offline access by reading the stored grant.
     /// If biometric-protected, this triggers Face ID / Touch ID.
+    ///
+    /// On success the grant's user is signed in without a token
+    /// (`isAuthenticated()` is true, `authState.offline` is true), their
+    /// storage and stored db3s are bound before the call returns, and the
+    /// mode is `.offline` until the network is back, when the mode it
+    /// replaced is put back and the client refreshes. A PIN-protected grant
+    /// is refused (`OfflineAuthFailedEvent` reason `"pin_required"`): unlock
+    /// it with `unlockOffline(pinProvider:)`. Also refused: a `pin` grant an
+    /// earlier build stored without PIN protection (`"pin_unverified"`), and
+    /// another user's grant while a token is held (`"user_mismatch"`).
     /// - Stability: production
     public func unlockOffline() async throws -> Bool {
-        let result = try await authController.unlockOffline()
+        try await finishUnlock(authController.unlockOffline(pinProvider: nil))
+    }
+
+    /// Unlock offline access, asking `pinProvider` for the user's PIN when
+    /// the stored grant is PIN-protected (enabled with `allowPinFallback`).
+    /// Any other grant unlocks as `unlockOffline()` unlocks it, without
+    /// asking.
+    ///
+    /// ```swift
+    /// let unlocked = try await client.unlockOffline(pinProvider: { await pinPrompt.ask() })
+    /// ```
+    ///
+    /// The provider is asked once, after every check that needs no PIN. A
+    /// wrong or empty PIN returns `false` with an `OfflineAuthFailedEvent`
+    /// of reason `"pin_incorrect"` and leaves the grant stored, so the app
+    /// can ask again. Success is the same as `unlockOffline()`'s, with the
+    /// identity's `method` `"pin"`.
+    /// - Stability: production
+    public func unlockOffline(pinProvider: @escaping @Sendable () async -> String) async throws -> Bool {
+        try await finishUnlock(authController.unlockOffline(pinProvider: pinProvider))
+    }
+
+    /// After a successful explicit unlock: wait for the user's storage to
+    /// bind and pin the mode `.offline`, remembering the mode it replaced.
+    private func finishUnlock(_ result: Bool) async -> Bool {
         if result {
-            setNetworkMode(.offline)
+            await userScopeRebindsSettled()
+            let replaced: NetworkMode? = lock.withLock {
+                // A repeated unlock keeps the mode the first one replaced.
+                if networkModeStorage == .offline { return modeBeforeUnlock }
+                return networkModeStorage
+            }
+            applyNetworkMode(.offline)
+            lock.withLock { modeBeforeUnlock = replaced }
         }
         return result
+    }
+
+    /// Put back the mode an explicit `unlockOffline()` pinned `.offline`
+    /// over, if that pin is still in force. Entering `.auto` reconciles the
+    /// socket; an `.online` mode connects through the applied token.
+    private func restoreModeBeforeUnlock(reason: String) {
+        let mode: NetworkMode? = lock.withLock {
+            guard networkModeStorage == .offline, let before = modeBeforeUnlock else { return nil }
+            modeBeforeUnlock = nil
+            return before
+        }
+        guard let mode else { return }
+        applyNetworkMode(mode, options: SetNetworkModeOptions(reason: reason))
     }
 
     /// Check if an offline access grant is available.
@@ -4373,6 +4774,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// The document id rides inside `metadata.documentId`. Previously
     /// this returned a Swift-only `(documentId, doc)` tuple.
     /// - Stability: beta
+    /// - Serves: POST /app/{appId}/api/documents
     @discardableResult
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.create(title:). It keeps answering until a later removal project. (api-surface-stability)")
     public func createDocument(options: CreateDocumentOptions = CreateDocumentOptions()) async throws -> CreateDocumentResult {
@@ -4436,6 +4838,7 @@ public final class JsBaoClient: @unchecked Sendable {
 
     /// Get a Y.Doc for an open document
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "A YDocument has no db3 counterpart; a db3 is read through its models: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func getDoc(_ documentId: String) -> YDocument? {
         documentManager.getDocument(documentId)
@@ -4519,6 +4922,7 @@ public final class JsBaoClient: @unchecked Sendable {
 
     /// Check if a document is synced
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.state(_:) and its phase. It keeps answering until a later removal project. (api-surface-stability)")
     public func isSynced(_ documentId: String) -> Bool {
         documentManager.isSynced(documentId)
@@ -4526,6 +4930,7 @@ public final class JsBaoClient: @unchecked Sendable {
 
     /// Check if a document is open
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.state(_:) and its subscribed. It keeps answering until a later removal project. (api-surface-stability)")
     public func isDocumentOpen(_ documentId: String) -> Bool {
         documentManager.isOpen(documentId)
@@ -4533,6 +4938,7 @@ public final class JsBaoClient: @unchecked Sendable {
 
     /// List open document IDs
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.stored(). It keeps answering until a later removal project. (api-surface-stability)")
     public func listOpenDocuments() -> [String] {
         documentManager.listOpenDocuments()
@@ -4540,6 +4946,7 @@ public final class JsBaoClient: @unchecked Sendable {
 
     /// Check if document is read-only
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/permissions
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.state(_:) and its permission. It keeps answering until a later removal project. (api-surface-stability)")
     public func isDocumentReadOnly(_ documentId: String) -> Bool {
         documentManager.isReadOnly(documentId)
@@ -4554,6 +4961,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// (OTP / OAuth / magic link / offline grant). The former
     /// `async throws` + `refresh:` surface is gone: there is nothing
     /// to refetch.
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "Root documents are a documents feature with no db3 counterpart: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public var rootDocId: String? { currentRootDocId }
 
@@ -4600,6 +5008,7 @@ public final class JsBaoClient: @unchecked Sendable {
 
     /// Check if a document is a pending create
     /// - Stability: production
+    /// - Serves: POST /app/{appId}/api/documents
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.state(_:) and its pendingCreate. It keeps answering until a later removal project. (api-surface-stability)")
     public func isPendingCreate(_ documentId: String) -> Bool {
         documentManager.isPendingCreate(documentId)
@@ -4669,6 +5078,7 @@ public final class JsBaoClient: @unchecked Sendable {
 
     /// Check if a document is local-only (never syncs to server)
     /// - Stability: production
+    /// - Serves: POST /app/{appId}/api/documents
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.state(_:) and its localOnly. It keeps answering until a later removal project. (api-surface-stability)")
     public func isLocalOnly(_ documentId: String) -> Bool {
         documentManager.isLocalOnly(documentId)
@@ -4676,6 +5086,7 @@ public final class JsBaoClient: @unchecked Sendable {
 
     /// Check if document has local copy
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.state(_:) and its resident. It keeps answering until a later removal project. (api-surface-stability)")
     public func hasLocalCopy(_ documentId: String) -> Bool {
         documentManager.hasLocalCopy(documentId)
@@ -4696,6 +5107,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// "not_pending"]` when its create had already landed. A transient
     /// failure throws, and the client keeps retrying it with backoff.
     /// - Stability: beta
+    /// - Serves: POST /app/{appId}/api/documents
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.commitCreate(_:). It keeps answering until a later removal project. (api-surface-stability)")
     public func commitOfflineCreate(documentId: String, onExists: String = "fail") async throws -> [String: Any] {
         try await commitPendingCreateNow(documentId, onExists: onExists)
@@ -4719,6 +5131,7 @@ public final class JsBaoClient: @unchecked Sendable {
 
     /// List all documents pending server creation.
     /// - Stability: production
+    /// - Serves: POST /app/{appId}/api/documents
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.stored() and each db3's pendingCreate. It keeps answering until a later removal project. (api-surface-stability)")
     public func listPendingCreates() -> [String] {
         documentManager.listPendingCreates()
@@ -4730,6 +5143,7 @@ public final class JsBaoClient: @unchecked Sendable {
     ///   - documentId: The document to cancel.
     ///   - evictLocal: If true, also removes the local copy.
     /// - Stability: production
+    /// - Serves: POST /app/{appId}/api/documents
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.cancelPendingCreate(_:evictLocal:). It keeps answering until a later removal project. (api-surface-stability)")
     public func cancelPendingCreate(_ documentId: String, evictLocal: Bool = false) async {
         await cancelPendingCreateLocally(documentId, evictLocal: evictLocal)
@@ -5361,6 +5775,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// Get all awareness states for a document (local + remote).
     /// Returns a dictionary keyed by client ID.
     /// - Stability: production
+    /// - Serves: inbound awareness
     @available(*, deprecated, message: "Awareness is a Yjs document feature with no db3 counterpart: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func getAwarenessStates(documentId: String) -> [String: [String: JSONValue]] {
         guard let snapshot = documentManager.getAwarenessSnapshot(documentId) else { return [:] }
@@ -5522,6 +5937,7 @@ public final class JsBaoClient: @unchecked Sendable {
 
     /// Get offline info for a document
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "Documents are deprecated: for a db3 use client.db3.state(_:). It keeps answering until a later removal project. (api-surface-stability)")
     public func getOfflineInfo(_ documentId: String) -> [String: Any] {
         return [
@@ -5593,6 +6009,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// the document is gone. That is how a document deleted — or revoked —
     /// while this client was offline leaves the device.
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "Document metadata sync has no db3 counterpart; client.db3.listMine and client.db3.stored list db3s: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func syncMetadata(
         options: SyncMetadataOptions = SyncMetadataOptions()
@@ -5901,7 +6318,7 @@ public final class JsBaoClient: @unchecked Sendable {
         await analyticsQueue.logEvent(
             AnalyticsEventInput(
                 action: "session_end",
-                feature: "_session",
+                feature: "session",
                 context_json: .object([
                     "reason": .string(reason),
                     "duration_ms": .number(Double(durationMs)),
@@ -5928,6 +6345,8 @@ public final class JsBaoClient: @unchecked Sendable {
                 await self.logSessionEndEvent(reason: "background")
                 await self.analyticsQueue.flushAndWait()
             }
+            // #7028 — what the reporter holds is posted on its own.
+            Task { await self.performanceReporterEnteredBackground() }
         }
         let terminate = center.addObserver(
             forName: UIApplication.willTerminateNotification,
@@ -6035,7 +6454,14 @@ public final class JsBaoClient: @unchecked Sendable {
 
         // blobUploads — start/success/failure, each one-shot per upload.
         // js-bao gates on `blobUploads.{start,success,failure}` and dedupes
-        // by queueId/blobId; Swift mirrors that via the blob emitter events.
+        // by queueId/blobId. Success and failure follow the blob emitter
+        // events; start follows the blob manager's attempts, because a document
+        // upload's first attempt emits no progress event.
+        if auto.blobUploadsStart {
+            blobUploadAttempts.handler = { [weak self] start in
+                self?.handleBlobUploadStarted(start)
+            }
+        }
         if auto.blobUploadsSuccess {
             subs.append(eventEmitter.subscribe(BlobUploadCompletedEvent.self) { [weak self] event in
                 self?.handleBlobUploadComplete(event)
@@ -6046,11 +6472,6 @@ public final class JsBaoClient: @unchecked Sendable {
                 self?.handleBlobUploadFailed(event)
             })
         }
-        // NOTE: blobUploads.start has no faithful Swift surface yet — the
-        // Swift BlobManager does not emit a "started/uploading" progress
-        // event the way js-bao's queue does (`blobs:upload-progress` carries
-        // download-only `bytesTransferred/totalBytes`, not an upload-start
-        // signal). Left unwired; flagged in the report.
 
         lock.withLock {
             analyticsEventSubscriptions = subs
@@ -6096,6 +6517,10 @@ public final class JsBaoClient: @unchecked Sendable {
         // a deadlock risk. The Task has no such constraint.
         let task = Task { [weak self] in
             guard let self, !self.lock.withLock({ self.isDestroyed }) else { return }
+            // A token ends the `.offline` an explicit `unlockOffline()` set,
+            // as a reachability restore does: the mode it replaced is put
+            // back before connecting. An app's own pin is not touched.
+            self.restoreModeBeforeUnlock(reason: "token_applied")
             // Open counts from the socket's open, not from the server's
             // `ready` (#5578): a token for another user that lands while the
             // socket waits for it must rebuild the socket too.
@@ -6177,6 +6602,7 @@ public final class JsBaoClient: @unchecked Sendable {
     }
 
     private func removeAnalyticsAutoEventObservers() {
+        blobUploadAttempts.handler = nil
         let subs = lock.withLock { () -> [EventSubscription] in
             let current = analyticsEventSubscriptions
             analyticsEventSubscriptions = []
@@ -6305,6 +6731,15 @@ public final class JsBaoClient: @unchecked Sendable {
         }
     }
 
+    /// Log an auto-event of the user signed in now. They are read before the
+    /// task is made: when another user has signed in by the time it runs, the
+    /// event is dropped, never logged as theirs.
+    private func logForSignedInUser(_ event: AnalyticsEventInput) {
+        let origin = authController.getUserId()
+        let queue = analyticsQueue
+        Task { await queue.logEvent(event, origin: origin) }
+    }
+
     /// syncErrors: emit `sync_error` (feature `sync`), rate-limited to one
     /// event per `syncErrorsMinInterval`. Mirrors js-bao's
     /// `maybeLogSyncErrorEvent`.
@@ -6332,8 +6767,29 @@ public final class JsBaoClient: @unchecked Sendable {
                 "reason": .string(reason),
             ])
         )
+        logForSignedInUser(logged)
+    }
+
+    /// blobUploads.start: emit `blob_upload_started` (feature `blobs`) once
+    /// per upload, at its first attempt. Mirrors js-bao's
+    /// `handleBlobUploadProgress`.
+    private func handleBlobUploadStarted(_ start: BlobUploadAttemptStart) {
+        let firstAttempt = lock.withLock { blobUploadStartLogged.insert(start.blobId).inserted }
+        guard firstAttempt else { return }
+
+        let logged = AnalyticsEventInput(
+            action: "blob_upload_started",
+            feature: "blobs",
+            context_json: .object([
+                "documentId": .string(start.documentId),
+                "blobId": .string(start.blobId),
+                "attempts": .number(Double(start.attempt)),
+                "numBytes": .number(Double(start.numBytes)),
+            ])
+        )
         let queue = analyticsQueue
-        Task { await queue.logEvent(logged) }
+        // The user may change before the task runs: the event stays its uploader's.
+        Task { await queue.logEvent(logged, origin: start.userId) }
     }
 
     /// blobUploads.success: emit `blob_upload_succeeded` (feature `blobs`)
@@ -6354,11 +6810,11 @@ public final class JsBaoClient: @unchecked Sendable {
             context_json: .object([
                 "documentId": .string(event.documentId),
                 "blobId": .string(event.blobId),
+                "attempts": .number(Double(event.attempts)),
                 "numBytes": .number(Double(event.numBytes)),
             ])
         )
-        let queue = analyticsQueue
-        Task { await queue.logEvent(logged) }
+        logForSignedInUser(logged)
     }
 
     /// blobUploads.failure: emit `blob_upload_failed` (feature `blobs`) once
@@ -6379,12 +6835,12 @@ public final class JsBaoClient: @unchecked Sendable {
             context_json: .object([
                 "documentId": .string(event.documentId),
                 "blobId": .string(event.blobId),
+                "attempts": .number(Double(event.attempts)),
                 "willRetry": .bool(event.willRetry),
                 "lastError": .string(String((event.lastError ?? "").prefix(256))),
             ])
         )
-        let queue = analyticsQueue
-        Task { await queue.logEvent(logged) }
+        logForSignedInUser(logged)
     }
 
     /// UTC `YYYY-MM-DD` day key, matching js-bao's
@@ -6402,6 +6858,7 @@ public final class JsBaoClient: @unchecked Sendable {
 
     /// Get a scoped document context
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "The documents family is deprecated, its document-scoped handle with it; db3 calls take the db3 id: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func document(_ documentId: String) -> DocumentContext {
         DocumentContext(
@@ -6475,6 +6932,10 @@ public final class JsBaoClient: @unchecked Sendable {
         // queued may register on the way down (#3278).
         destroyChannelSubscriptions()
         await disconnect()
+        // #7028 — the reporter goes with the client: its timer is cancelled,
+        // what is left queued is discarded, and a call that finishes after
+        // this queues nothing.
+        performanceReporter?.dispose()
         await documentManager.destroy()
         // Stop listening for app-lifecycle notifications and emit a final
         // `session_end` before the queue drains (#963). The event lands in
@@ -6498,6 +6959,8 @@ public final class JsBaoClient: @unchecked Sendable {
         await blobManager.awaitPendingPersistence()
         // And the version policy's load or write (its fetch was cancelled above).
         await appVersionController.awaitPendingPersistence()
+        // The open record-log store of the user known last (#7212), with the app file.
+        await recordLogStores.closeAll()
         await offlineStore.closeStorage()
         eventEmitter.removeAll()
         // End every open `stream(for:)` so a `for await` loop exits instead of
@@ -6539,6 +7002,9 @@ public final class JsBaoClient: @unchecked Sendable {
         // same source JS uses (`fetchDocumentInfo: () => this.documents.get(id)`).
         documentManager.fetchDocumentInfo = { [weak self] documentId in
             guard let self = self else { throw JsBaoError(code: .unavailable) }
+            // A db3 this client holds a share link for is read through
+            // `GET db3/:id`, which carries the key; a `documents/*` read does not (#6686).
+            if self.db3LinkKeys.key(for: documentId) != nil { return try await self.linkHeldDb3Info(documentId) }
             return try await self._documents.fetchDocumentInfo(documentId: documentId)
         }
         documentManager.createRemoteDocument = { [weak self] body in
@@ -6665,7 +7131,7 @@ public final class JsBaoClient: @unchecked Sendable {
         self.db3IndexRefresher = RecordLogIndexRefresher(deps: makeDb3IndexRefresherDeps())
         self.db3VectorModels = Db3VectorModels(deps: makeDb3VectorModelsDeps())
         self._db3Lifecycle = Db3Lifecycle(deps: makeDb3LifecycleDeps())
-        self._db3 = Db3API(lifecycle: _db3Lifecycle, transport: gatedTransport, client: self, blobManager: blobManager)
+        self._db3 = Db3API(lifecycle: _db3Lifecycle, transport: gatedTransport, client: self, blobManager: blobManager, linkKeys: db3LinkKeys)
         self._agents = AgentsAPI(transport: gatedTransport, client: self)
 
         let cacheFacade = CacheFacade(
@@ -6836,6 +7302,10 @@ public final class JsBaoClient: @unchecked Sendable {
                 // attempt the new token started finished.
                 if result.method == .oauth { await self.awaitPendingTokenConnect() }
                 return result
+            },
+            unlockOfflineWithPin: { [weak self] pinProvider in
+                guard let self = self else { throw JsBaoError(code: .unavailable) }
+                return try await self.authController.unlockOffline(pinProvider: pinProvider)
             }
         )
         // The sign-in rules read `links.appBaseURL` at call time.
@@ -6854,9 +7324,9 @@ public final class JsBaoClient: @unchecked Sendable {
         // `deps.onLogoutCleanup`). Without it the shared cross-document store
         // kept the previous user's members connected, and the next user's
         // unscoped `Model.query()` read their rows.
-        authController.onLogoutCleanup = { [weak self] options in
+        authController.onLogoutCleanup = { [weak self] options, signingOutUser in
             guard let self else { return }
-            await self.runLogoutCleanup(options: options)
+            await self.runLogoutCleanup(options: options, signingOutUser: signingOutUser)
         }
         // The refresh-retry backoff hitting its cap gives up on reconnecting
         // and takes the whole client offline (#2022), the same way the JS
@@ -6934,8 +7404,9 @@ public final class JsBaoClient: @unchecked Sendable {
             } else {
                 // Restore from persisted JWT — and, if it's aged out,
                 // attempt a cookie-based refresh before declaring the
-                // session dead. Access tokens live 1h; the refresh cookie
-                // persisted by URLSession lives 7d.
+                // session dead. Access tokens live 30 minutes; the refresh
+                // cookie persisted by URLSession lives 7d. A launch that cannot
+                // reach the server resumes the last signed-in user offline.
                 await authController.tryRestoreSession()
             }
 
@@ -7003,8 +7474,7 @@ public final class JsBaoClient: @unchecked Sendable {
             try? await offlineStore.ensureMetadataDb(appId: options.appId, userId: userId)
             await documentManager.loadLocalMetadata()
         }
-        // The record-log store is one per app file: reset it when it belongs
-        // to another user than the one signed in.
+        // The record-log store is one per user: bind the signed-in user's.
         await checkRecordLogOwnerAtSignIn()
         releaseHeldOutboundClassifications()
     }
@@ -7080,6 +7550,9 @@ public final class JsBaoClient: @unchecked Sendable {
     /// changes: an older one never applies its user over a newer one's.
     private func signedInUserChanged(byLogout: Bool) {
         guard !lock.withLock({ isDestroyed }) else { return }
+        // #7028 — nothing queued under the previous user is posted with this
+        // one's token. The epoch checks hold the rule before this runs.
+        performanceReporter?.sessionChanged()
         let userId = authController.getUserId() ?? ""
         if userId.isEmpty && byLogout { return }
         let scoped = documentManager.userId
@@ -7132,8 +7605,9 @@ public final class JsBaoClient: @unchecked Sendable {
     /// one and reads the user signed in then: this one leaves it the work.
     /// Another user than the storage is bound for: the previous user's db3s
     /// are released and unbound (the subscriptions made before the change
-    /// end), the record-log store is reset when its owner is not the new user,
-    /// and the in-memory metadata is the new user's. Signed out (not by
+    /// end), the record-log store is the new user's own (the previous user's
+    /// is kept for their next sign-in), and the in-memory metadata is the new
+    /// user's. Signed out (not by
     /// `logout()`): the previous user's db3s are released and their pending
     /// creates stop retrying; the storage stays theirs, so their next sign-in
     /// reloads it. The same user (a sign-in after a logout): the metadata a
@@ -7191,7 +7665,7 @@ public final class JsBaoClient: @unchecked Sendable {
             db3IdentityRelease.end(release)
             return false
         }
-        // The record-log store is reset when another user than its owner signs in.
+        // The new user's own record-log store; the previous user's is kept.
         await checkRecordLogOwnerAtSignIn()
         await documentManager.resetInMemoryUserState(userId: newUserId)
         lock.withLock { userScopeBinds += 1 }
@@ -7251,7 +7725,7 @@ public final class JsBaoClient: @unchecked Sendable {
     /// if the surrounding task is cancelled (e.g. the timeout child in
     /// `waitForStorageReady`), the parked continuation resumes promptly rather
     /// than stranding the caller until storage finishes.
-    private func awaitStorageReady() async {
+    func awaitStorageReady() async {
         let id = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -7296,7 +7770,7 @@ public final class JsBaoClient: @unchecked Sendable {
         let elapsedMs = { Int(Date().timeIntervalSince(startedAt) * 1000) }
         logger.debug(tag, "download start", documentId, "for", frame)
         do {
-            let (data, response) = try await NetworkSession.data(from: url)
+            let (data, response) = try await NetworkSession.data(from: url, timing: currentRequestTiming())
             guard let http = response as? HTTPURLResponse else {
                 logger.warn("Non-HTTP response downloading update for doc:", documentId)
                 return nil
@@ -7816,7 +8290,7 @@ public final class JsBaoClient: @unchecked Sendable {
             guard let requestId = json["requestId"] as? String,
                   let uploadId = json["uploadId"] as? String,
                   let url = json["url"] as? String else { return }
-            resolveUploadUrlWaiter(requestId: requestId, result: (uploadId, url))
+            resolveUploadUrlWaiter(requestId: requestId, result: (uploadId, url), outcome: .answered)
 
         case "stateVectorCheckResponse":
             // Server's verdict for a `checkStateVector` round-trip. The
@@ -7948,6 +8422,23 @@ public final class JsBaoClient: @unchecked Sendable {
                 eventEmitter.emit(Db3AccessRequestCreatedEvent(event))
             } else {
                 eventEmitter.emit(event)
+            }
+
+        case "db3:changed":
+            // The change feed (#6886): one event per frame. An entry missing a
+            // required field is left out and sets `more`; a frame without its
+            // list is dropped. Nothing else happens: `db3.changes` is the truth.
+            switch Db3FeedFrameRead.read(json["changes"], more: json["more"], entry: Db3LiveChange.fromFrameEntry, build: Db3ChangedEvent.init) {
+            case .event(let event): eventEmitter.emit(event)
+            case .noList: logger.warn("Dropping a db3:changed frame: its changes are not a list")
+            case .empty: break
+            }
+
+        case "source:changed":
+            switch Db3FeedFrameRead.read(json["sources"], more: json["more"], entry: Db3LiveSourceChange.fromFrameEntry, build: SourceChangedEvent.init) {
+            case .event(let event): eventEmitter.emit(event)
+            case .noList: logger.warn("Dropping a source:changed frame: its sources are not a list")
+            case .empty: break
             }
 
         case "document:access-request-resolved", "db3:access-request-resolved":
@@ -8217,6 +8708,11 @@ public final class JsBaoClient: @unchecked Sendable {
               let text = String(data: data, encoding: .utf8) else { return }
         do {
             try await wsManager.sendOnOpenSocket(text)
+            // #7028 — the socket now carries `token`: its operations belong
+            // to that token's session when it is still the one in force, and
+            // are never reported otherwise.
+            let credentials = RequestCredentials.current(authController)
+            socketReportingMark.set(credentials.token == token ? credentials.mark : credentials.mark.unreportable)
             logger.debug("Pushed refreshed token to the server")
         } catch {
             // The socket died between the check and the send. The reconnect
@@ -8884,7 +9380,12 @@ extension JsBaoClient: WebSocketManagerDelegate {
         var queryItems = [
             URLQueryItem(name: "connectionId", value: connectionId),
         ]
-        if let token = authController.getToken() {
+        // #7028 — the token and its reporting session from one snapshot, so
+        // the socket's operations are reported only in the session whose
+        // credentials authenticated it.
+        let credentials = RequestCredentials.current(authController)
+        socketReportingMark.set(credentials.mark)
+        if let token = credentials.token {
             queryItems.append(URLQueryItem(name: "token", value: token))
         }
 
@@ -9232,6 +9733,7 @@ extension JsBaoClient: WsAuthRecoveryHost {
 /// Scoped helper for operations on a single document.
 public final class DocumentContext: @unchecked Sendable {
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public var documentId: String { _documentId }
     private let _documentId: String
@@ -9284,18 +9786,21 @@ public final class DocumentContext: @unchecked Sendable {
 
     /// The open `YDocument`, or `nil` when the document is not open.
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public var doc: YDocument? {
         client?.getDoc(documentId)
     }
 
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func isSynced() -> Bool {
         client?.isSynced(documentId) ?? false
     }
 
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/blobs
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func blobs() -> DocumentBlobContext {
         DocumentBlobContext(

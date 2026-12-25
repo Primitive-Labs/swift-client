@@ -28,7 +28,7 @@ final class LoopbackHTTPServer: @unchecked Sendable {
     init(body: Data, headers: [String: String] = [:]) throws {
         self.body = body
         self.headers = headers
-        listener = try NWListener(using: .tcp, on: .any)
+        listener = try NWListener.loopbackOnly()
     }
 
     /// Starts the listener and blocks until it is ready (bounded), returning

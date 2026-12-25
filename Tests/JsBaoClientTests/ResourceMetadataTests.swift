@@ -5,9 +5,9 @@ import XCTest
 #if PRIMITIVE_EXPERIMENTAL_APIS
 // Resource metadata for users, groups and collections is soft-deleted
 // (#5396): its type-generic members compile only under the condition no
-// variant defines. Database metadata keeps members of its own, tested by
-// `DatabaseMetadataTests` below.
-#if PRIMITIVE_SOFT_DELETED_APIS
+// variant defines, and so do their tests here. Database metadata keeps members
+// of its own, whose test always compiles.
+
 /// Live tests for the resource-metadata value API (`client.resourceMetadata.*`)
 /// against the local dev server — the Swift mirror of the JS client's
 /// `tests/client/js-bao-client-resource-metadata.test.ts` (#1352 / #1402 /
@@ -19,12 +19,9 @@ import XCTest
 /// `InitialMetadataCreateTests` uses). Everything after that goes through the
 /// Swift client.
 ///
-/// These run as the app owner, which carries the app-level rule bypass, so the
-/// per-category *rule denial* arms are not exercised here — a second app
-/// identity would be needed and `TestContext.createTestUser` currently fails
-/// server-side on this environment (`add-by-email` 500, #1951/#2070, which also
-/// fails on untouched tests such as `DocumentPermissionsTests`). The denial
-/// shapes are pinned instead by `ResourceMetadataAPITests` (single-call 403 →
+/// These run as the app's first user, a member every category's `true` rules
+/// admit, so the per-category *rule denial* arms are not exercised here. The
+/// denial shapes are pinned instead by `ResourceMetadataAPITests` (single-call 403 →
 /// `HttpError`; per-category `ok: false` decode; a rule-denied `resolve`
 /// decoding identically to a miss) and by the JS client suite, which exercises
 /// them against the same endpoints. The partial-success behavior itself IS
@@ -35,16 +32,69 @@ final class ResourceMetadataTests: XCTestCase {
     var testApp: TestApp!
     var client: JsBaoClient!
 
-    /// A resource id that exists (the app owner's user).
-    private var subjectId: String { testApp.ownerUserId }
-    /// A second, never-written resource id — for the "nothing stored" reads.
-    private let untouchedId = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
-
     override func setUp() async throws {
         ctx = TestContext()
         try await ctx.initialize()
         testApp = try await ctx.createTestApp(name: "swift-resource-metadata")
+        client = createTestClient(appId: testApp.appId, token: testApp.ownerJWT)
+    }
 
+    override func tearDown() async throws {
+        await client?.destroy()
+        await ctx.cleanup()
+    }
+
+    // MARK: - Databases
+
+    /// `client.resourceMetadata.…ForDatabase` (#5396). The console creates the
+    /// category over the literal `metadata-categories/database/{category}`
+    /// route, and a member uses it; a metadata write does not check that the
+    /// database exists, so any id works.
+    func testDatabaseMembersRoundTripAValue() async throws {
+        let databaseId = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+        _ = try await ctx.appRequest(
+            method: "PUT",
+            appId: testApp.appId,
+            path: "/metadata-categories/database/settings",
+            body: [
+                "schema": ["fields": ["tier": ["type": "string"]]],
+                "readRule": "true",
+                "writeRule": "true",
+            ],
+            jwt: testApp.consoleJWT
+        )
+        let written = try await client.resourceMetadata.setForDatabase(
+            databaseId: databaseId,
+            category: "settings",
+            data: ["tier": "pro"]
+        )
+        XCTAssertEqual(written.resourceType, "database")
+        XCTAssertEqual(written.data["tier"], .string("pro"))
+
+        let read = try await client.resourceMetadata.getForDatabase(databaseId: databaseId, category: "settings")
+        XCTAssertTrue(read.exists)
+        XCTAssertEqual(read.data["tier"], .string("pro"))
+
+        let listed = try await client.resourceMetadata.listForDatabase(databaseId: databaseId)
+        XCTAssertEqual(listed.categories.map(\.category), ["settings"])
+
+        let deleted = try await client.resourceMetadata.deleteForDatabase(databaseId: databaseId, category: "settings")
+        XCTAssertTrue(deleted.deleted)
+        let gone = try await client.resourceMetadata.getForDatabase(databaseId: databaseId, category: "settings")
+        XCTAssertFalse(gone.exists)
+    }
+
+    // MARK: - Users, groups and collections (soft-deleted, #5396)
+
+    #if PRIMITIVE_SOFT_DELETED_APIS
+    /// A resource id that exists (the first user's).
+    private var subjectId: String { testApp.ownerUserId }
+    /// A second, never-written resource id — for the "nothing stored" reads.
+    private let untouchedId = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+
+    /// The categories these tests read and write; each creates them first, so
+    /// `setUp` holds nothing of the soft-deleted types.
+    private func createSoftDeletedTypeCategories() async throws {
         try await createCategory(
             category: "profile",
             fields: [
@@ -66,13 +116,6 @@ final class ResourceMetadataTests: XCTestCase {
                 "status": ["type": "string"],
             ]
         )
-
-        client = createTestClient(appId: testApp.appId, token: testApp.ownerJWT)
-    }
-
-    override func tearDown() async throws {
-        await client?.destroy()
-        await ctx.cleanup()
     }
 
     private func createCategory(
@@ -93,13 +136,14 @@ final class ResourceMetadataTests: XCTestCase {
                 "readRule": readRule,
                 "writeRule": writeRule,
             ],
-            jwt: testApp.ownerJWT
+            jwt: testApp.consoleJWT
         )
     }
 
     // MARK: - set / get round trip (behaviors 1, 2)
 
     func testSetThenGetRoundTripsTheStoredValue() async throws {
+        try await createSoftDeletedTypeCategories()
         let written = try await client.resourceMetadata.set(
             resourceType: "user",
             resourceId: subjectId,
@@ -139,6 +183,7 @@ final class ResourceMetadataTests: XCTestCase {
     // MARK: - Empty read (behavior 3)
 
     func testGetOnAResourceWithNothingStoredSucceedsWithExistsFalse() async throws {
+        try await createSoftDeletedTypeCategories()
         let read = try await client.resourceMetadata.get(
             resourceType: "user", resourceId: untouchedId, category: "profile"
         )
@@ -151,6 +196,7 @@ final class ResourceMetadataTests: XCTestCase {
     // MARK: - Batch (behaviors 4, 5, 6)
 
     func testGetBatchReturnsPerResourcePerCategoryResults() async throws {
+        try await createSoftDeletedTypeCategories()
         _ = try await client.resourceMetadata.set(
             resourceType: "user", resourceId: subjectId,
             category: "profile", data: ["tier": "pro"]
@@ -190,6 +236,7 @@ final class ResourceMetadataTests: XCTestCase {
     /// for the resource type) is reported as an `ok: false` entry inside a
     /// successful call, and its readable sibling still resolves.
     func testGetBatchIsPartialSuccessWhenOneCategoryFails() async throws {
+        try await createSoftDeletedTypeCategories()
         _ = try await client.resourceMetadata.set(
             resourceType: "user", resourceId: subjectId,
             category: "profile", data: ["tier": "pro"]
@@ -223,6 +270,7 @@ final class ResourceMetadataTests: XCTestCase {
     /// per-resource `ok: false` entry with no `categories` map, still inside a
     /// 200.
     func testGetBatchReportsWholeItemFaultsWithoutFailingTheCall() async throws {
+        try await createSoftDeletedTypeCategories()
         let batch = try await client.resourceMetadata.getBatch(requests: [
             .init(resourceType: "user", resourceId: subjectId, categories: []),
         ])
@@ -238,6 +286,7 @@ final class ResourceMetadataTests: XCTestCase {
     // MARK: - list (behavior 7)
 
     func testListReturnsEveryReadableStoredCategory() async throws {
+        try await createSoftDeletedTypeCategories()
         _ = try await client.resourceMetadata.set(
             resourceType: "user", resourceId: subjectId,
             category: "profile", data: ["tier": "pro"]
@@ -262,6 +311,7 @@ final class ResourceMetadataTests: XCTestCase {
     }
 
     func testListOnAResourceWithNoMetadataReturnsAnEmptyArray() async throws {
+        try await createSoftDeletedTypeCategories()
         let listed = try await client.resourceMetadata.list(
             resourceType: "user", resourceId: untouchedId
         )
@@ -271,6 +321,7 @@ final class ResourceMetadataTests: XCTestCase {
     // MARK: - delete (behavior 8)
 
     func testDeleteRemovesTheCategoryAndIsIdempotent() async throws {
+        try await createSoftDeletedTypeCategories()
         _ = try await client.resourceMetadata.set(
             resourceType: "user", resourceId: subjectId,
             category: "profile", data: ["tier": "pro"]
@@ -299,6 +350,7 @@ final class ResourceMetadataTests: XCTestCase {
     /// A written unique value resolves back to the resource that owns it, and a
     /// value nobody owns is a SUCCESS with `resourceId == nil` — not an error.
     func testResolveReturnsTheOwningResourceAndNilForAMiss() async throws {
+        try await createSoftDeletedTypeCategories()
         _ = try await client.resourceMetadata.set(
             resourceType: "user", resourceId: subjectId,
             category: "billing", data: ["stripeCustomerId": "cus_SWIFT_A"]
@@ -332,6 +384,7 @@ final class ResourceMetadataTests: XCTestCase {
     /// write, so it must resolve like any other value rather than reading as a
     /// miss.
     func testResolveFindsAnEmptyStringValue() async throws {
+        try await createSoftDeletedTypeCategories()
         _ = try await client.resourceMetadata.set(
             resourceType: "user", resourceId: subjectId,
             category: "billing", data: ["stripeCustomerId": ""]
@@ -351,6 +404,7 @@ final class ResourceMetadataTests: XCTestCase {
     /// configuration error (`400 NOT_UNIQUE_FIELD`), deliberately distinct from
     /// a miss, and surfaces through the namespace's usual `HttpError` mapping.
     func testResolveOnANonUniqueKeyThrowsNotUniqueField() async throws {
+        try await createSoftDeletedTypeCategories()
         _ = try await client.resourceMetadata.set(
             resourceType: "user", resourceId: subjectId,
             category: "billing",
@@ -375,6 +429,7 @@ final class ResourceMetadataTests: XCTestCase {
     /// resolve path too — a third outcome, distinct from both a miss and the
     /// non-unique-key error.
     func testResolveOnAnUndefinedCategoryThrowsHttpError404() async throws {
+        try await createSoftDeletedTypeCategories()
         do {
             _ = try await client.resourceMetadata.resolve(
                 resourceType: "user",
@@ -395,6 +450,7 @@ final class ResourceMetadataTests: XCTestCase {
     /// server errors rather than folding them into the result, which is what
     /// makes the batch's per-item entries the deliberate exception.
     func testUndefinedCategoryThrowsHttpError404() async throws {
+        try await createSoftDeletedTypeCategories()
         do {
             _ = try await client.resourceMetadata.get(
                 resourceType: "user", resourceId: subjectId, category: "no-such-category"
@@ -404,63 +460,6 @@ final class ResourceMetadataTests: XCTestCase {
             XCTAssertEqual(error.status, 404)
         }
     }
-}
-#endif
-
-/// Live tests for database metadata (`client.resourceMetadata.…ForDatabase`)
-/// against the local dev server (#5396). The category is created over the
-/// literal `metadata-categories/database/{category}` route as the app owner;
-/// a metadata write does not check that the database exists, so any id works.
-@available(*, deprecated)
-final class DatabaseMetadataTests: XCTestCase {
-    var ctx: TestContext!
-    var testApp: TestApp!
-    var client: JsBaoClient!
-    private let databaseId = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
-
-    override func setUp() async throws {
-        ctx = TestContext()
-        try await ctx.initialize()
-        testApp = try await ctx.createTestApp(name: "swift-database-metadata")
-        _ = try await ctx.appRequest(
-            method: "PUT",
-            appId: testApp.appId,
-            path: "/metadata-categories/database/settings",
-            body: [
-                "schema": ["fields": ["tier": ["type": "string"]]],
-                "readRule": "true",
-                "writeRule": "true",
-            ],
-            jwt: testApp.ownerJWT
-        )
-        client = createTestClient(appId: testApp.appId, token: testApp.ownerJWT)
-    }
-
-    override func tearDown() async throws {
-        await client?.destroy()
-        await ctx.cleanup()
-    }
-
-    func testDatabaseMembersRoundTripAValue() async throws {
-        let written = try await client.resourceMetadata.setForDatabase(
-            databaseId: databaseId,
-            category: "settings",
-            data: ["tier": "pro"]
-        )
-        XCTAssertEqual(written.resourceType, "database")
-        XCTAssertEqual(written.data["tier"], .string("pro"))
-
-        let read = try await client.resourceMetadata.getForDatabase(databaseId: databaseId, category: "settings")
-        XCTAssertTrue(read.exists)
-        XCTAssertEqual(read.data["tier"], .string("pro"))
-
-        let listed = try await client.resourceMetadata.listForDatabase(databaseId: databaseId)
-        XCTAssertEqual(listed.categories.map(\.category), ["settings"])
-
-        let deleted = try await client.resourceMetadata.deleteForDatabase(databaseId: databaseId, category: "settings")
-        XCTAssertTrue(deleted.deleted)
-        let gone = try await client.resourceMetadata.getForDatabase(databaseId: databaseId, category: "settings")
-        XCTAssertFalse(gone.exists)
-    }
+    #endif
 }
 #endif

@@ -46,17 +46,13 @@ public struct BlobBucketInfo: Decodable, Sendable, Equatable {
     public let description: String?
     public let ttlTier: BlobBucketTtlTier
     public let preset: BlobBucketPreset
-    /// True for a bucket stored with a rule set. Such a bucket is served as
-    /// `.adminOnly` until `updateBucket` names a preset, which clears the
-    /// mark. Decodes as `false` when the server omits it.
-    public let convertedFromRuleSet: Bool
     public let createdBy: String
     public let createdAt: String
     public let modifiedAt: String
 
     private enum CodingKeys: String, CodingKey {
         case bucketId, appId, bucketKey, name, description, ttlTier, preset
-        case convertedFromRuleSet, createdBy, createdAt, modifiedAt
+        case createdBy, createdAt, modifiedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -68,8 +64,6 @@ public struct BlobBucketInfo: Decodable, Sendable, Equatable {
         description = try c.decodeIfPresent(String.self, forKey: .description)
         ttlTier = try c.decode(BlobBucketTtlTier.self, forKey: .ttlTier)
         preset = try c.decode(BlobBucketPreset.self, forKey: .preset)
-        convertedFromRuleSet =
-            try c.decodeIfPresent(Bool.self, forKey: .convertedFromRuleSet) ?? false
         createdBy = try c.decode(String.self, forKey: .createdBy)
         createdAt = try c.decode(String.self, forKey: .createdAt)
         modifiedAt = try c.decode(String.self, forKey: .modifiedAt)
@@ -111,8 +105,7 @@ public struct CreateBlobBucketParams: Encodable, Sendable {
 
 /// Parameters for `updateBucket`. Mirrors JS `UpdateBlobBucketParams`.
 public struct UpdateBlobBucketParams: Encodable, Sendable {
-    /// New access preset. On a bucket with `convertedFromRuleSet`, naming a
-    /// preset clears the mark.
+    /// New access preset.
     public var preset: BlobBucketPreset?
     public var name: String?
     public var description: Updatable<String>?

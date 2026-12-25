@@ -31,7 +31,7 @@ final class Db3GeoIndexTests: XCTestCase {
     func testAGeoIndexRegistersOnEachPlacementListsSkippedAndDrops() async throws {
         let type = "swift-geo-index-\(UUID().uuidString.prefix(6).lowercased())"
         _ = try await ctx.appRequest(
-            method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)", body: ["schema": Self.placeType], jwt: live.app.ownerJWT
+            method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)", body: ["schema": Self.placeType], jwt: live.app.consoleJWT
         )
         let x = try await live.client("geo-index", models: [])
         let info = try await x.db3.create(title: "Places", type: type)

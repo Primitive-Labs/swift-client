@@ -6,7 +6,7 @@ import XCTest
 ///
 /// A member binds, resolves (the db3's row and the alias), deletes, and then
 /// resolves `nil`; resolving an alias that names a plain document throws
-/// `HttpError` 409 `NOT_A_DB3`; an app owner binds for a member by `userId`
+/// `HttpError` 409 `NOT_A_DB3`; the console binds for a member by `userId`
 /// and the member resolves it; a member naming another user gets the 403; a
 /// mixed-case key binds lowercased; an unknown key resolves `nil`.
 final class Db3AliasesLiveTests: XCTestCase {
@@ -94,16 +94,16 @@ final class Db3AliasesLiveTests: XCTestCase {
         XCTAssertEqual(error?.serverCode, "NOT_A_DB3")
     }
 
-    func testAnOwnerBindsForAMemberWhoResolvesItAndAnotherMemberIsRefused() async throws {
+    func testTheConsoleBindsForAMemberWhoResolvesItAndAnotherMemberIsRefused() async throws {
         let (alice, aliceClient) = try await member("alice")
         let (_, bobClient) = try await member("bob")
-        let owner = try await live.client("owner", models: [Self.note])
+        let console = try await live.console()
         let created = try await aliceClient.db3.create(title: "For Alice")
         // Another client cannot wait for Alice's create: read it once it has committed.
         _ = try await aliceClient.db3.get(created.id)
         let key = aliasKey("for-alice")
 
-        let bound = try await owner.db3.aliases.set(
+        let bound = try await console.db3.aliases.set(
             SetAliasParams(scope: .user, aliasKey: key, documentId: created.id, userId: alice.userId)
         )
         XCTAssertEqual(bound.userId, alice.userId)
@@ -118,7 +118,7 @@ final class Db3AliasesLiveTests: XCTestCase {
             try await bobClient.db3.aliases.delete(AliasRef(scope: .user, aliasKey: key, userId: alice.userId))
         }
         XCTAssertEqual(refusedDelete?.status, 403)
-        try await owner.db3.aliases.delete(AliasRef(scope: .user, aliasKey: key, userId: alice.userId))
+        try await console.db3.aliases.delete(AliasRef(scope: .user, aliasKey: key, userId: alice.userId))
         let gone = try await aliceClient.db3.aliases.resolve(AliasRef(scope: .user, aliasKey: key))
         XCTAssertNil(gone)
     }

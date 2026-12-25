@@ -1,0 +1,23 @@
+{
+  "name": "collections.listPendingInvitations",
+  "removal": "#7034",
+  "recordedFrom": "local dev",
+  "method": "GET",
+  "path": "/app/<appId>/api/collections/<ulid>/pending-invitations",
+  "caller": "owner",
+  "request": null,
+  "status": 200,
+  "body": {
+    "items": [
+      {
+        "email": "<email>",
+        "role": "viewer",
+        "permission": "reader",
+        "invitationId": "<ulid>",
+        "createdAt": "<iso>",
+        "expiresAt": "<iso>",
+        "addedBy": "<ulid>"
+      }
+    ]
+  }
+}

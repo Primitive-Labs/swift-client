@@ -50,6 +50,7 @@ public final class DocumentIngestsAPI: @unchecked Sendable {
     ///   twice, a row too large for any chunk, or an artifact past a load's
     ///   limits.
     /// - Stability: production
+    /// - Serves: POST /app/{appId}/api/documents/{documentId}/ingest/{sessionId}/chunks
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func buildChunks(
         rows: [DocumentIngestRow],

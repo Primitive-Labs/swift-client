@@ -115,6 +115,12 @@ extension JsBaoClient {
             noteDb3(documentId)
             return RecordLogTransport.documentFormat
         }
+        // A share link names a db3 (#6686): its holder may read no
+        // `documents/*` route, so its format is not asked of the server.
+        if db3LinkKeys.key(for: documentId) != nil {
+            noteDb3(documentId)
+            return RecordLogTransport.documentFormat
+        }
         guard networkingAllowed(), wsManager.isSocketOpen || isConnected else { return nil }
         // A final refusal of the lookup (403, 404, another 4xx) is kept for
         // the lifecycle, which fails the subscription.
@@ -145,10 +151,13 @@ extension JsBaoClient {
         }
     }
 
-    /// The store host, when this client's storage can hold record-log tables.
+    /// The known user's record-log store (the signed-in user, or with no
+    /// token the offline identity's), when this client's storage can hold
+    /// record-log tables; `nil` when it cannot, no user is known, the user has
+    /// no store on this device yet, or it cannot be opened. Never another
+    /// user's store (#7212).
     func db3Host() async -> (any Format2SqlHost)? {
-        guard let provider = await offlineStore.getStorageProvider() else { return nil }
-        return provider as? any Format2SqlHost
+        (try? await recordLogUserStore()) ?? nil
     }
 
     /// Record that `documentId` is a db3: its format, in memory and on its
@@ -157,6 +166,19 @@ extension JsBaoClient {
     func noteDb3(_ documentId: String) {
         recordLogState.noteResolvedFormat(documentId, RecordLogTransport.documentFormat)
         documentManager.noteDocumentFormat(documentId, RecordLogTransport.documentFormat)
+    }
+
+    /// The caller's level on a db3 this client holds a share link for, read
+    /// through `GET db3/:id` (which carries the key) as the document info the
+    /// open-time permission refresh reads (#6686).
+    func linkHeldDb3Info(_ db3Id: String) async throws -> DocumentInfo {
+        let answer: JSONValue = try await gatedTransport.request(
+            method: .get, path: "/db3/\(try URLEncoding.pathSegment(db3Id, name: "db3Id"))"
+        )
+        var object = answer.objectValue ?? [:]
+        object["documentId"] = .string(db3Id)
+        object["documentFormat"] = .number(Double(RecordLogTransport.documentFormat))
+        return try JSONCoding.decoder.decode(DocumentInfo.self, from: JSONCoding.encodeData(JSONValue.object(object)))
     }
 
     /// Open a db3 on the socket for its subscriptions: the client's own open,
@@ -175,7 +197,7 @@ extension JsBaoClient {
     /// The user a create is made for, once no identity change is in progress
     /// (a sign-out, another user's sign-in), so what it keeps here is kept in
     /// that user's storage, never in the previous user's that the change is
-    /// about to reset. The user is read when the create is called: a
+    /// about to leave. The user is read when the create is called: a
     /// further change beginning meanwhile is waited for too while the same
     /// user stays signed in, and one that signs another user in, or signs out,
     /// throws `.invalidArgument`, so nothing of the create reaches that user.
@@ -783,6 +805,74 @@ extension JsBaoClient {
         guard let host = await db3Host(), (try? RecordLogStore.hasTables(host: host)) == true else { return nil }
         guard (try? RecordLogStore.isVisible(host: host, documentId: documentId, userId: userId)) == true else { return nil }
         return try? RecordLogStore(host: host, documentId: documentId, clientId: recordLogState.clientId, logger: logger).storedTypeName()
+    }
+
+    /// The store host the stale-write conflict calls of `userId` may read and
+    /// answer through, or `nil` when there is none of theirs. Waits first for
+    /// storage to be ready and for every rebind of the user-scoped storage
+    /// started so far (an identity change releases the previous user's
+    /// bindings and moves the binds to the new user's own store),
+    /// then answers only while `userId` is still signed in, the storage is
+    /// bound for them, and the record-log store's owner is them (6918-C12).
+    /// Nothing between the check and the caller's read awaits.
+    private func db3StaleConflictHost(for userId: String) async -> (any Format2SqlHost)? {
+        await awaitStorageReady()
+        await userScopeRebindsSettled()
+        guard let host = await db3Host() else { return nil }
+        guard db3StaleConflictOwnerHolds(userId, host: host) else { return nil }
+        return host
+    }
+
+    /// Whether `userId` is the signed-in user, the user-scoped storage is
+    /// theirs, and the record-log store on `host` is theirs.
+    private func db3StaleConflictOwnerHolds(_ userId: String, host: any Format2SqlHost) -> Bool {
+        guard authController.getUserId() == userId, !db3IdentityOutgoing, documentManager.userId == userId else { return false }
+        return (try? RecordLogStore.owner(host: host)) == userId
+    }
+
+    /// The conflict list of a db3's saves refused as stale, bound or not,
+    /// read under the same rules as ``db3StoredState(_:)``, once an identity
+    /// change in progress settled and only from a store the signed-in user
+    /// owns; empty when the store holds none or is nobody's to read.
+    func db3StaleConflicts(_ documentId: String) async throws -> [StaleWriteConflict] {
+        guard let userId = authController.getUserId(), !userId.isEmpty else { return [] }
+        guard let host = await db3StaleConflictHost(for: userId) else { return [] }
+        if let binding = recordLogBinding(documentId), !binding.isClosed {
+            return try binding.store.staleConflicts()
+        }
+        guard try RecordLogStore.hasTables(host: host) else { return [] }
+        guard try RecordLogStore.isVisible(host: host, documentId: documentId, userId: userId) else { return [] }
+        return try RecordLogStore(host: host, documentId: documentId, clientId: recordLogState.clientId, logger: logger).staleConflicts()
+    }
+
+    /// Answer saves in a db3's conflict list: through its session while the
+    /// db3 is open (applied now while it is live, else at its next open);
+    /// otherwise stored in the signed-in user's copy, applied at the next open.
+    /// An unknown `saveId` throws, naming it, and nothing is stored.
+    func db3ResolveStaleConflicts(_ documentId: String, _ answers: [StaleWriteResolution]) async throws {
+        if answers.isEmpty { return }
+        // Only through a store the signed-in user owns, once an identity change in progress settled (6918-C12).
+        let userId = authController.getUserId() ?? ""
+        let host = userId.isEmpty ? nil : await db3StaleConflictHost(for: userId)
+        if host != nil, let binding = recordLogBinding(documentId), !binding.isClosed, let session = recordLogState.session(documentId) {
+            try await session.resolveStaleWriteConflicts(answers)
+            return
+        }
+        if let host, try RecordLogStore.hasTables(host: host),
+           try RecordLogStore.isVisible(host: host, documentId: documentId, userId: userId) {
+            let store = RecordLogStore(host: host, documentId: documentId, clientId: recordLogState.clientId, logger: logger)
+            let recorded = try store.recordStaleAnswers(answers)
+            try store.flush()
+            logger.log("[record-log] stale-resolution \(documentId): the app answered \(recorded) listed save(s); applied at the next open")
+            return
+        }
+        // No copy of the db3 on this device for this user: no save is listed.
+        let ids = answers.map { "\"\($0.saveId)\"" }.joined(separator: ", ")
+        throw JsBaoError(
+            code: .invalidArgument,
+            message: "[record-log] \(documentId): no listed conflict has the saveId \(ids); nothing was answered",
+            details: ["documentId": .string(documentId), "saveIds": .array(answers.map { .string($0.saveId) })]
+        )
     }
 
     /// Clear the device's index policy for a db3 deleted by this client:

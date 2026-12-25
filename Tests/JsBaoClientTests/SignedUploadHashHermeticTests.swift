@@ -35,7 +35,7 @@ final class SignedUploadHashHermeticTests: XCTestCase {
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
-        return "https://api.example.com/blob-upload/v2.\(b64).c2lnbmF0dXJl"
+        return "https://api.example.com/blob-upload/v3.\(b64).c2lnbmF0dXJl"
     }
 
     private static let bucketAnswer = Data(#"{"blobId":"01JD6253BLOBXXXXXXXXXXXXXX","bucketId":"b1","tokenId":"t1","filename":"f.bin","contentType":"application/octet-stream","numBytes":5,"createdAt":"2026-12-07T00:00:00.000Z"}"#.utf8)

@@ -220,9 +220,9 @@ public struct ModelStringSetField<Model>: SubstringModelField, SortableModelFiel
     /// The set holds `member` exactly: `["$contains": member]`.
     public func contains(_ member: String) -> ModelFilter<Model> { .on(name, "$contains", .string(member)) }
     /// The set does not hold `member`: `["$notContains": member]`. An absent
-    /// or null set holds no member, so it matches. The server's queries and
-    /// write conditions answer it; this client's own device queries do not
-    /// yet, and throw `Unsupported operator` for it.
+    /// or null set holds no member, so it matches; a field holding a value
+    /// that is not a set does not. Device queries, the server's queries and
+    /// write conditions all answer it.
     public func notContains(_ member: String) -> ModelFilter<Model> { .on(name, "$notContains", .string(member)) }
     /// The set holds every one of `members`: `["$all": [...]]`. An empty
     /// list matches nothing.

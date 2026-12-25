@@ -611,6 +611,19 @@ public struct LinkAccessResult: Decodable, Sendable, Equatable {
     public let linkAccess: DocumentLinkAccessLevel?
     public let linkAccessUpdatedBy: String?
     public let linkAccessUpdatedAt: String?
+    /// The db3's share link, `<db3Id>.<key>`: answered by a db3's
+    /// `setLinkAccess`, `getLinkAccess` and `rotateLink` to a caller who
+    /// manages the link (the db3's owner, an explicit `read-write` editor,
+    /// an app owner or admin, a function under system authority), and only
+    /// while the link is keyed. Hand it to the people you share with; they
+    /// open the db3 with `client.db3.useLink(_:)`.
+    /// - Stability: beta
+    public let link: String?
+    /// Whether the db3's link is keyed: `true` when only the link opens it,
+    /// `false` for a link shared before keyed links, which the db3's id alone
+    /// still opens until it is rotated. Absent on a document that is not a db3.
+    /// - Stability: beta
+    public let linkKeyed: Bool?
 }
 
 /// A user's permission entry on a document.
@@ -630,7 +643,7 @@ public struct DocumentPermissionEntry: Decodable, Sendable, Equatable {
 /// A group's permission entry on a document.
 public struct DocumentGroupPermissionEntry: Decodable, Sendable, Equatable {
     public let documentId: String
-    // DEPRECATED(#4718): the fallback goes when the server stops sending groupType.
+    // DEPRECATED(#7034): the fallback goes when the server stops sending groupType.
     let groupTypeSent: String?
     /// The group's stored type; `""` when the server does not send it.
     public var groupType: String {
@@ -652,7 +665,8 @@ public struct DocumentGroupPermissionEntry: Decodable, Sendable, Equatable {
 /// permission it gets.
 public struct GrantGroupPermissionParams: Encodable, Sendable {
     /// The group's stored type; sent only by the deprecated init.
-    @available(*, deprecated, message: "Groups are addressed by groupId alone; omit it. Removed by #4718.")
+    /// - Serves: POST /app/{appId}/api/documents/{documentId}/group-permissions
+    @available(*, deprecated, message: "Groups are addressed by groupId alone; omit it. Removed by #7034.")
     public var groupType: String?
     public var groupId: String
     public var permission: String
@@ -662,7 +676,8 @@ public struct GrantGroupPermissionParams: Encodable, Sendable {
         self.permission = permission
     }
 
-    @available(*, deprecated, message: "Groups are addressed by groupId alone: use init(groupId:permission:). Removed by #4718.")
+    /// - Serves: POST /app/{appId}/api/documents/{documentId}/group-permissions
+    @available(*, deprecated, message: "Groups are addressed by groupId alone: use init(groupId:permission:). Removed by #7034.")
     public init(groupType: String, groupId: String, permission: String) {
         self.groupType = groupType
         self.groupId = groupId

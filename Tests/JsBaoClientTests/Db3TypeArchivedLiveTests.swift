@@ -38,7 +38,7 @@ final class Db3TypeArchivedLiveTests: XCTestCase {
         let type = "swift-arch-\(UUID().uuidString.prefix(8).lowercased())"
         _ = try await ctx.appRequest(
             method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)",
-            body: ["schema": Self.schema, "archived": true], jwt: live.app.ownerJWT
+            body: ["schema": Self.schema, "archived": true], jwt: live.app.consoleJWT
         )
         let owner = try await live.client("owner", models: [Self.note])
         let failed = LockedBox<[Db3CreateFailedEvent]>([])

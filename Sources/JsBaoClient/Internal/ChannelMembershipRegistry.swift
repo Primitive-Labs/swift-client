@@ -47,6 +47,9 @@ final class ChannelMembershipRegistry: @unchecked Sendable {
         var sent: Bool
         /// The 20 s ack timer. Guarded by the registry's lock.
         var timeoutTask: Task<Void, Never>?
+        /// Times this attempt from the send of its frame (#7028); nil until
+        /// a frame went out for it. Guarded by the registry's lock.
+        var probe: SocketOperationProbe?
 
         init(grant: String, continuation: CheckedContinuation<ChannelSubscription, Error>, sent: Bool) {
             self.grant = grant
@@ -175,11 +178,25 @@ final class ChannelMembershipRegistry: @unchecked Sendable {
 
     /// Claim the send for one attempt: `true` exactly once per join, so the
     /// open flush and the caller's own send can race without sending twice.
-    func claimSend(_ channel: String, id: UUID) -> Bool {
-        lock.withLock {
+    func claimSend(_ channel: String, id: UUID, probe: SocketOperationProbe? = nil) -> Bool {
+        let claimed: Bool = lock.withLock {
             guard let join = pending[channel]?.first(where: { $0.id == id }), !join.sent else { return false }
             join.sent = true
+            join.probe = probe
             return true
+        }
+        if !claimed { probe?.abandon() }
+        return claimed
+    }
+
+    /// The probes of `joins`, taken out of them: each is settled once.
+    func takeProbes(_ joins: [PendingJoin]) -> [SocketOperationProbe] {
+        lock.withLock {
+            joins.compactMap { join in
+                let probe = join.probe
+                join.probe = nil
+                return probe
+            }
         }
     }
 
@@ -220,14 +237,21 @@ final class ChannelMembershipRegistry: @unchecked Sendable {
     /// Claim the send for every join that never reached the wire, per channel,
     /// returning the newest such grant for each — the one the caller most
     /// recently asked for.
-    func claimUnsentSends() -> [(channel: String, grant: String)] {
+    ///
+    /// `makeProbe` times the one frame sent per channel; the probe is held
+    /// by the newest join, whose grant the frame carries (#7028).
+    func claimUnsentSends(
+        makeProbe: () -> SocketOperationProbe? = { nil }
+    ) -> [(channel: String, grant: String, probe: SocketOperationProbe?)] {
         lock.withLock {
-            var flushed: [(String, String)] = []
+            var flushed: [(String, String, SocketOperationProbe?)] = []
             for (channel, joins) in pending.sorted(by: { $0.key < $1.key }) {
                 let unsent = joins.filter { !$0.sent }
                 guard let newest = unsent.last else { continue }
                 for join in unsent { join.sent = true }
-                flushed.append((channel, newest.grant))
+                let probe = makeProbe()
+                newest.probe = probe
+                flushed.append((channel, newest.grant, probe))
             }
             return flushed
         }

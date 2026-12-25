@@ -33,6 +33,21 @@ public struct HttpClientConfig {
     /// `CLIENT_UPDATE_REQUIRED`).
     let onUpdateRequired: (@Sendable () -> Void)?
 
+    /// Headers sent with a request for an app-API path, read at each send
+    /// beside the token it is sent with (a retry reads them again): a db3
+    /// share link's key, for a path naming that db3.
+    let requestHeadersFor: (@Sendable (String) -> [String: String])?
+
+    /// Times each attempt and emits its `requestTiming` event (#7028); nil
+    /// times nothing.
+    let requestTimer: RequestTimer?
+
+    /// The token to send and the reporting session it belongs to, read
+    /// together (#7028). When set, a request's `Authorization` comes from here
+    /// rather than `getToken`, so the session a timed attempt is reported
+    /// under is the one whose credentials it carried.
+    let credentials: (@Sendable () -> RequestCredentials)?
+
     // Internal: takes the module-internal `Logger` (#2363).
     init(
         apiUrl: String,
@@ -44,7 +59,10 @@ public struct HttpClientConfig {
         refreshAccessToken: @escaping () async -> RefreshOutcome,
         sessionConfiguration: URLSessionConfiguration? = nil,
         versionHeaders: ClientVersionHeaders = .none,
-        onUpdateRequired: (@Sendable () -> Void)? = nil
+        onUpdateRequired: (@Sendable () -> Void)? = nil,
+        requestHeadersFor: (@Sendable (String) -> [String: String])? = nil,
+        requestTimer: RequestTimer? = nil,
+        credentials: (@Sendable () -> RequestCredentials)? = nil
     ) {
         self.apiUrl = apiUrl
         self.appId = appId
@@ -56,6 +74,9 @@ public struct HttpClientConfig {
         self.sessionConfiguration = sessionConfiguration
         self.versionHeaders = versionHeaders
         self.onUpdateRequired = onUpdateRequired
+        self.requestHeadersFor = requestHeadersFor
+        self.requestTimer = requestTimer
+        self.credentials = credentials
     }
 }
 
@@ -337,6 +358,17 @@ public final class HttpClient: @unchecked Sendable {
         body: Data? = nil,
         options: RequestOptions? = nil
     ) throws -> URLRequest {
+        try buildAttempt(method: method, path: path, body: body, options: options).request
+    }
+
+    /// The request for one attempt, and the timing it is sent with: the
+    /// reporting session read together with the token it carries.
+    private func buildAttempt(
+        method: String,
+        path: String,
+        body: Data? = nil,
+        options: RequestOptions? = nil
+    ) throws -> (request: URLRequest, timing: RequestTiming?) {
         // Split path into pure path and query string
         let qIndex = path.firstIndex(of: "?")
         let purePath: String
@@ -420,7 +452,15 @@ public final class HttpClient: @unchecked Sendable {
 
         // Set default headers
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let token = config.getToken() {
+        var timing: RequestTiming?
+        let token: String?
+        if let credentials = config.credentials?() {
+            token = credentials.token
+            if let timer = config.requestTimer { timing = RequestTiming(timer: timer, mark: credentials.mark) }
+        } else {
+            token = config.getToken()
+        }
+        if let token {
             urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         urlRequest.setValue(config.getGlobalAdminAppId(), forHTTPHeaderField: "X-Global-Admin-App-Id")
@@ -429,12 +469,25 @@ public final class HttpClient: @unchecked Sendable {
         if let connId = config.getConnectionId(), !connId.isEmpty {
             urlRequest.setValue(connId, forHTTPHeaderField: "X-JB-Connection-Id")
         }
+        for (key, value) in config.requestHeadersFor?(purePath) ?? [:] {
+            urlRequest.setValue(value, forHTTPHeaderField: key)
+        }
 
         // Apply custom headers (can override defaults)
         if let customHeaders = options?.customHeaders {
             for (key, value) in customHeaders {
                 urlRequest.setValue(value, forHTTPHeaderField: key)
             }
+        }
+
+        // #7028 — the mark belongs to the snapshot's token. A caller that put
+        // its own `Authorization` over it (an upload's pinned token) sends
+        // credentials the snapshot does not vouch for: the call is still
+        // timed and emitted, but never reported, so it cannot be posted under
+        // whoever is signed in now.
+        if let snapshot = timing,
+           urlRequest.value(forHTTPHeaderField: "Authorization") != token.map({ "Bearer \($0)" }) {
+            timing = RequestTiming(timer: snapshot.timer, mark: snapshot.mark.unreportable)
         }
 
         // Set timeout
@@ -447,7 +500,7 @@ public final class HttpClient: @unchecked Sendable {
             urlRequest.httpBody = body
         }
 
-        return urlRequest
+        return (urlRequest, timing)
     }
 
     private func fetchWithRefresh(
@@ -457,10 +510,11 @@ public final class HttpClient: @unchecked Sendable {
         options: RequestOptions? = nil,
         skipRefresh: Bool
     ) async throws -> (Data, URLResponse) {
-        var urlRequest = try buildURLRequest(method: method, path: path, body: body, options: options)
+        var attempt = try buildAttempt(method: method, path: path, body: body, options: options)
+        var urlRequest = attempt.request
         logger.debug("Making \(method) request to \(urlRequest.url?.absoluteString ?? "unknown")")
 
-        var (responseData, response) = try await NetworkSession.data(for: urlRequest, using: session)
+        var (responseData, response) = try await NetworkSession.data(for: urlRequest, using: session, timing: attempt.timing)
         guard let httpResponse = response as? HTTPURLResponse else {
             return (responseData, response)
         }
@@ -474,8 +528,9 @@ public final class HttpClient: @unchecked Sendable {
             switch outcome {
             case .success:
                 // Rebuild request with the refreshed token
-                urlRequest = try buildURLRequest(method: method, path: path, body: body, options: options)
-                (responseData, response) = try await NetworkSession.data(for: urlRequest, using: session)
+                attempt = try buildAttempt(method: method, path: path, body: body, options: options)
+                urlRequest = attempt.request
+                (responseData, response) = try await NetworkSession.data(for: urlRequest, using: session, timing: attempt.timing)
             case .invalid:
                 // #3403 — the session really is over, but the ORIGINAL 401
                 // said why. Building the error from nothing discarded the

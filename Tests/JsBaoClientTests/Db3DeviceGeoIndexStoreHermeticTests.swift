@@ -64,7 +64,7 @@ enum Db3GeoStoreFixture {
     }
 }
 
-/// #6589 behaviors 1 to 6 and 8 to 12, edge cases E1, E5, E8 and E10 — the
+/// #6589 behaviors 1 to 6 and 8 to 12, edge cases E1, E5 and E8 — the
 /// Swift store keeps one R*Tree per (db3, model, field) for each geo entry
 /// placed on the device, named `idx_record_log_geo_<len>_<db3>_<len>_<model>_<len>_<field>`,
 /// `rtree(id, minLat, maxLat, minLng, maxLng)` keyed by the view rowid, kept
@@ -528,23 +528,5 @@ final class Db3DeviceGeoIndexStoreHermeticTests: XCTestCase {
         XCTAssertEqual(try status(store)?.status, .built)
         XCTAssertNil(try status(store)?.reason)
         XCTAssertEqual(try world.drift(), [])
-    }
-
-    // MARK: - E10: a sign-in as another user
-
-    func testASignInAsAnotherUserLeavesNoObjectOfTheGeoFamily() async throws {
-        let world = try await world("reset")
-        let store = try world.store("db3-a")
-        try seedPlaces(world)
-        try store.syncIndexes([G.entry(), G.entry("home")])
-        XCTAssertFalse(try G.objects(world).isEmpty)
-        try RecordLogStore.purgeAll(host: world.provider, previousOwner: "user-a")
-        XCTAssertEqual(try G.objects(world), [])
-        XCTAssertEqual(try world.rows("SELECT COUNT(*) AS n FROM record_log_view").first?["n"].intValue, 0)
-        // The next db3 opened on the file builds its own.
-        let next = try world.store("db3-c")
-        try world.seed("db3-c", "Place", [G.place("q", 1, 1)])
-        try next.syncIndexes([G.entry()])
-        XCTAssertEqual(try G.objects(world), G.objectsOf(G.table("db3-c")))
     }
 }

@@ -55,6 +55,12 @@ public actor BlobManager {
     nonisolated let versionHeaders: ClientVersionHeaders
     /// Told when the server refuses the client as outdated on one of them.
     nonisolated let onUpdateRequired: (@Sendable () -> Void)?
+    /// The share-link header to send with a db3 download from the app API,
+    /// or none. Never sent to a signed storage URL.
+    nonisolated let db3LinkHeaders: (@Sendable (String) -> [String: String])?
+    /// The timing an app-API download is sent with, read before its token
+    /// (#7028); nil times nothing.
+    nonisolated let requestTiming: (@Sendable () -> RequestTiming?)?
 
     /// Emits the blob lifecycle events (`blobs:upload-*`, `blobs:queue-drained`).
     /// A closure rather than a `weak var emitter: EventEmitter?` — the exact
@@ -72,6 +78,10 @@ public actor BlobManager {
     /// outright. Before the conversion the emits ran with no lock held; keeping
     /// them off the actor preserves exactly that.
     nonisolated let emit: (@Sendable (any JsBaoEventPayload) -> Void)?
+    /// Told of every upload attempt as it begins, for each family, off the
+    /// actor as `emit` is. A document upload's first attempt emits no
+    /// `uploading` progress, so the events alone do not say when one starts.
+    nonisolated let attemptStarted: (@Sendable (BlobUploadAttemptStart) -> Void)?
 
     /// The token in force and the user it names, read together: one token
     /// read, the user parsed from that token, so the pair always agrees. An
@@ -227,6 +237,7 @@ public actor BlobManager {
         getToken: (@Sendable () -> String?)? = nil,
         getGlobalAdminAppId: (@Sendable () -> String)? = nil,
         emit: (@Sendable (any JsBaoEventPayload) -> Void)? = nil,
+        attemptStarted: (@Sendable (BlobUploadAttemptStart) -> Void)? = nil,
         currentIdentity: (@Sendable () -> UploadIdentity)? = nil,
         networkingAllowed: (@Sendable () -> Bool)? = nil,
         pendingDb3Create: (@Sendable (String) -> Bool)? = nil,
@@ -234,7 +245,9 @@ public actor BlobManager {
         networkSession: URLSession = NetworkSession.uncached,
         versionHeaders: ClientVersionHeaders = .none,
         onUpdateRequired: (@Sendable () -> Void)? = nil,
-        localCopyMaxBytes: Int? = nil
+        localCopyMaxBytes: Int? = nil,
+        db3LinkHeaders: (@Sendable (String) -> [String: String])? = nil,
+        requestTiming: (@Sendable () -> RequestTiming?)? = nil
     ) {
         self.logger = logger.forScope(scope: "blob")
         self.localCopyMaxBytes = max(0, localCopyMaxBytes ?? BlobManager.defaultLocalCopyMaxBytes)
@@ -247,6 +260,7 @@ public actor BlobManager {
         self.getToken = getToken
         self.getGlobalAdminAppId = getGlobalAdminAppId
         self.emit = emit
+        self.attemptStarted = attemptStarted
         self.currentIdentity = currentIdentity
         self.networkingAllowed = networkingAllowed
         self.pendingDb3Create = pendingDb3Create
@@ -254,6 +268,8 @@ public actor BlobManager {
         self.networkSession = networkSession
         self.versionHeaders = versionHeaders
         self.onUpdateRequired = onUpdateRequired
+        self.db3LinkHeaders = db3LinkHeaders
+        self.requestTiming = requestTiming
     }
 
     static let defaultBackoffBaseMs = 2000
@@ -567,6 +583,7 @@ public actor BlobManager {
             }
             emitUploadProgress(begun.task, status: "uploading")
         }
+        noteAttemptStarted(begun.task)
 
         // Try immediate upload
         do {
@@ -744,6 +761,10 @@ public actor BlobManager {
             request.setValue(adminAppId, forHTTPHeaderField: "X-Global-Admin-App-Id")
         }
         versionHeaders.apply(to: &request)
+        // A db3 download carries the share-link key remembered for the db3.
+        if case .db3 = family {
+            for (key, value) in db3LinkHeaders?(documentId) ?? [:] { request.setValue(value, forHTTPHeaderField: key) }
+        }
         return request
     }
 
@@ -819,14 +840,16 @@ public actor BlobManager {
                 return cached
             }
         }
-        // Download from server
+        // Download from server. The timing's session is read before the
+        // request reads its token (#7028).
+        let timing = requestTiming?()
         guard let request = try downloadRequest(
             family: family, documentId: documentId, blobId: blobId, disposition: effectiveDisposition
         ) else {
             throw JsBaoError(code: .invalidArgument, message: "Invalid blob URL")
         }
 
-        let (data, response) = try await NetworkSession.data(for: request, using: networkSession)
+        let (data, response) = try await NetworkSession.data(for: request, using: networkSession, timing: timing)
         guard let httpResponse = response as? HTTPURLResponse,
               httpResponse.statusCode >= 200 && httpResponse.statusCode < 300 else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -1410,6 +1433,7 @@ public actor BlobManager {
         _ task: UploadTask, token: String?, countsSlot: Bool
     ) async -> SessionAttemptOutcome {
         emitUploadProgress(task, status: "uploading")
+        noteAttemptStarted(task)
         guard let transfer = await startTransfer(task, token: token, countsSlot: countsSlot) else {
             // Invalidated since it was selected: nothing was sent.
             return .stale
@@ -1740,6 +1764,7 @@ public actor BlobManager {
             throw JsBaoError(code: .invalidArgument, message: "Invalid attachment URL")
         }
         var request = URLRequest(url: requestUrl)
+        let timing = requestTiming?()
         if let token = getToken?() {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
@@ -1747,7 +1772,7 @@ public actor BlobManager {
             request.setValue(adminAppId, forHTTPHeaderField: "X-Global-Admin-App-Id")
         }
         versionHeaders.apply(to: &request)
-        let (data, response) = try await NetworkSession.data(for: request)
+        let (data, response) = try await NetworkSession.data(for: request, timing: timing)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
             if ClientVersionRules.isUpdateRequiredRefusal(status: status, body: data) { onUpdateRequired?() }
@@ -2570,6 +2595,7 @@ public actor BlobManager {
             copy = local
         }
         let built: URLRequest?
+        let timing = requestTiming?()
         do {
             built = try downloadRequest(
                 family: family, documentId: documentId, blobId: blobId, disposition: effectiveDisposition
@@ -2593,7 +2619,9 @@ public actor BlobManager {
 
         let fetched: ManagedFetch
         do {
-            fetched = prefetching ? try await fetchStreaming(request) : try await fetchWhole(request)
+            fetched = prefetching
+                ? try await fetchStreaming(request, timing: timing)
+                : try await fetchWhole(request, timing: timing)
         } catch {
             await abandonManagedRead(ticket, status: 0)
             if let copy {
@@ -2637,8 +2665,8 @@ public actor BlobManager {
         throw error
     }
 
-    private nonisolated func fetchWhole(_ request: URLRequest) async throws -> ManagedFetch {
-        let (data, response) = try await NetworkSession.data(for: request, using: networkSession)
+    private nonisolated func fetchWhole(_ request: URLRequest, timing: RequestTiming?) async throws -> ManagedFetch {
+        let (data, response) = try await NetworkSession.data(for: request, using: networkSession, timing: timing)
         let http = response as? HTTPURLResponse
         let status = http?.statusCode ?? 0
         let ok = (200..<300).contains(status)
@@ -2649,9 +2677,9 @@ public actor BlobManager {
 
     /// A prefetch's download: the declared length is read before the body,
     /// and a body over the cap is abandoned, unread past the cap.
-    private nonisolated func fetchStreaming(_ request: URLRequest) async throws -> ManagedFetch {
+    private nonisolated func fetchStreaming(_ request: URLRequest, timing: RequestTiming?) async throws -> ManagedFetch {
         do {
-            let (bytes, response) = try await NetworkSession.bytes(for: request, using: networkSession)
+            let (bytes, response) = try await NetworkSession.bytes(for: request, using: networkSession, timing: timing)
             let http = response as? HTTPURLResponse
             let status = http?.statusCode ?? 0
             let etag = http?.value(forHTTPHeaderField: "ETag")
@@ -3303,6 +3331,7 @@ public actor BlobManager {
         // Mirror JS `runUploadTask`: progress frame when the attempt
         // actually starts (#996).
         emitUploadProgress(task, status: "uploading")
+        noteAttemptStarted(task)
 
         do {
             // The transfer runs in its own task whose cancel handle the queue
@@ -3322,6 +3351,8 @@ public actor BlobManager {
             // or it was cancelled) completes nothing and emits nothing.
             if let queueEmpty = await completeUploadTask(task, answer: UploadAnswer.parse(body)) {
                 // Mirror JS `emitUploadComplete`: carry the full queue record.
+                // `task.attempts` counts the failed attempts; this one, which
+                // succeeded, is the next.
                 emit?(BlobUploadCompletedEvent(
                     documentId: task.documentId,
                     blobId: task.blobId,
@@ -3329,7 +3360,7 @@ public actor BlobManager {
                     filename: task.filename,
                     contentType: task.contentType,
                     numBytes: task.data.count,
-                    attempts: task.attempts,
+                    attempts: task.attempts + 1,
                     retainLocal: task.retainLocal,
                     updatedAt: Date().timeIntervalSince1970
                 ))
@@ -3485,6 +3516,15 @@ public actor BlobManager {
             retainLocal: task.retainLocal,
             lastError: task.lastError,
             updatedAt: task.updatedAt
+        ))
+    }
+
+    /// `task.attempts` counts the attempts that failed; the one starting is
+    /// the next, as the JS client numbers it.
+    private nonisolated func noteAttemptStarted(_ task: UploadTask) {
+        attemptStarted?(BlobUploadAttemptStart(
+            documentId: task.documentId, blobId: task.blobId, attempt: task.attempts + 1, numBytes: task.data.count,
+            userId: task.userId ?? currentIdentity?().userId
         ))
     }
 
@@ -3992,4 +4032,16 @@ enum ULID {
 
         return String(chars)
     }
+}
+
+/// One upload attempt beginning: where the blob goes, and which attempt it is
+/// (1 for the first).
+struct BlobUploadAttemptStart: Sendable {
+    let documentId: String
+    let blobId: String
+    let attempt: Int
+    let numBytes: Int
+    /// The user whose upload it is: its owner, or for an unbound upload the
+    /// user signed in as the attempt begins (`nil`: nobody).
+    let userId: String?
 }

@@ -35,6 +35,11 @@ final class RecordLogClosureClock: RecordLogClock {
 /// next back. `record.resume` and `record.declare` frames keep their place
 /// among the entries. A port of js-bao's `record-log-client/sender.ts`.
 ///
+/// `beforeEntries` runs before each `record.entries` frame is handed to
+/// `send` (the stale-write send mark is stored there). When it throws, the
+/// frame does not leave: its entries go back to the head of the queue, out
+/// of flight, and leave with the next frame cut.
+///
 /// Not thread-safe: its owner (the document's session) calls it from one
 /// isolation domain, and its clock runs `work` there.
 final class RecordLogSender {
@@ -69,6 +74,7 @@ final class RecordLogSender {
     private let clock: RecordLogClock
     private let send: (RecordLogUpFrame) -> Void
     private let connected: () -> Bool
+    private let beforeEntries: (([RecordLogWireEntry]) throws -> Void)?
 
     init(
         clock: RecordLogClock,
@@ -77,8 +83,10 @@ final class RecordLogSender {
         batchMax: Int = RecordLogTransport.frameEntriesMax,
         frameWaitMs: Int = RecordLogTransport.frameWaitMs,
         connected: @escaping () -> Bool,
+        beforeEntries: (([RecordLogWireEntry]) throws -> Void)? = nil,
         send: @escaping (RecordLogUpFrame) -> Void
     ) {
+        self.beforeEntries = beforeEntries
         self.clock = clock
         self.tickMs = tickMs
         self.frameTargetBytes = frameTargetBytes
@@ -236,26 +244,40 @@ final class RecordLogSender {
         guard connected() else { return }
         var batch: [RecordLogWireEntry] = []
         var bytes = 0
-        func sendBatch() {
-            guard !batch.isEmpty else { return }
+        /// Hand the batch over; `false` when `beforeEntries` refused it and it went back to the queue.
+        func sendBatch() -> Bool {
+            guard !batch.isEmpty else { return true }
+            do {
+                try beforeEntries?(batch)
+            } catch {
+                for entry in batch { inFlight.remove(entry.seq) }
+                queue.insert(contentsOf: batch.map(Self.queued), at: 0)
+                batch = []
+                bytes = 0
+                // Try again at the next tick, as js-bao's sender does; a reset
+                // cancels the timer and a lost transport stops the flush.
+                schedule()
+                return false
+            }
             send(.entries(batch))
             framesSent += 1
             frames.append(OwedFrame(id: framesSent, owed: Set(batch.map(\.seq))))
             armFrameTimer()
             batch = []
             bytes = 0
+            return true
         }
         while let head = queue.first {
             switch head {
             case .control(let frame):
-                sendBatch()
+                guard sendBatch() else { return }
                 queue.removeFirst()
                 send(frame)
             case .entry(let entry, let size):
                 if batch.isEmpty, frames.count >= RecordLogTransport.framesInFlight { return }
                 let fits = batch.count < batchMax && (batch.isEmpty || bytes + size <= frameTargetBytes)
                 if !fits {
-                    sendBatch()
+                    guard sendBatch() else { return }
                     continue
                 }
                 queue.removeFirst()
@@ -263,9 +285,9 @@ final class RecordLogSender {
                 bytes += size
                 inFlight.insert(entry.seq)
                 // An entry above the target travels alone.
-                if size > frameTargetBytes { sendBatch() }
+                if size > frameTargetBytes, !sendBatch() { return }
             }
         }
-        sendBatch()
+        _ = sendBatch()
     }
 }

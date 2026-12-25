@@ -336,6 +336,8 @@ struct RecordLogChangeReply: Sendable {
     var frames: [RecordLogUpFrame] = []
     /// A compact acknowledgement the store could not derive; the session opens again from the cursor.
     var underivable: RecordLogUnderivableAck?
+    /// What became of saves a refusal withdrew as stale, when they were recovered rather than handed back.
+    var recovered: StaleRecovery?
 }
 
 /// The ids a bulk change of one model fell within, first and last included.
@@ -383,6 +385,9 @@ struct RecordLogCommitReply: Sendable {
     var settlements: [RecordLogEntryRef: RecordLogSettlement]? = nil
     /// The upserts a local-only store applied to another record, as the room's aliases name them.
     var aliases: [RecordLogAlias] = []
+    /// The saves queued behind a save refused as stale that is with the
+    /// resolver, by their entry's number (left in line as a void marker): the save id each waits under.
+    var queued: [Int: String] = [:]
 }
 
 /// An index registration made on a local-only db3, as the store
@@ -650,6 +655,21 @@ final class SqlRecordLogTables: RecordLogReceiptTables, RecordLogBatchRowTables,
     /// Inside ``countingEpochs(_:)``, each epoch's unwithdrawn pending entries
     /// once counted, kept as entries are added; `nil` outside it.
     private var epochPending: [Int: Int]?
+    /// Whether this db3 may hold a stale write's base or recovery save: set
+    /// when the open's capture finds one, or a refusal's recovery stores one,
+    /// so a commit, a result or a refusal on a db3 holding none runs no
+    /// statement against those tables. One store per document lives in the
+    /// host; the others are readers and purgers that answer no entry, so the
+    /// flag lives with the one the session's open sets it on.
+    var staleBasesHeld = false
+    /// Whether a save refused as stale may be with the resolver (or waiting
+    /// for the epoch budget), so the view's refresh must read the recovery
+    /// table: set when the open's capture finds recovery saves a session
+    /// before this one left, and by the commands that can hand a save to the
+    /// resolver; cleared when a refresh finds none. A commit with no recovery
+    /// in progress reads nothing more, and a db3 that never held one (a
+    /// local-only db3 among them) never reads the recovery table.
+    var staleShown = false
 
     init(docId: String, logger: Logger? = nil) {
         self.docId = docId
@@ -1415,9 +1435,21 @@ final class SqlRecordLogTables: RecordLogReceiptTables, RecordLogBatchRowTables,
         let exists = try sql.first(
             "SELECT 1 AS present FROM record_log_pending WHERE doc_id = ? AND writer = ? AND seq = ?", [doc, w, seq]
         ) != nil
+        // The records this entry named before a rewrite (an upsert's alias renames them);
+        // read only on a db3 that may hold a stale write's base.
+        var named: [RecordLogRecordKey] = []
         if exists {
             if epochPending != nil { epochPending = [:] }
             try markDirty(writer, entry.seq)
+            if staleBasesHeld {
+                named = try sql.rows(
+                    "SELECT _type, _id FROM record_log_pending_keys WHERE doc_id = ? AND writer = ? AND seq = ? AND resolved = 0",
+                    [doc, w, seq]
+                ).compactMap { row in
+                    guard let model = row["_type"].stringValue, let id = row["_id"].stringValue else { return nil }
+                    return RecordLogRecordKey(model: model, id: id)
+                }
+            }
             try sql.exec(
                 "UPDATE record_log_pending SET entry = ?, void = ?, acked = ?, e = ? WHERE doc_id = ? AND writer = ? AND seq = ?",
                 [.text(stored), .integer(entry.isVoid ? 1 : 0), acked, .integer(Int64(entry.e)), doc, w, seq]
@@ -1442,6 +1474,23 @@ final class SqlRecordLogTables: RecordLogReceiptTables, RecordLogBatchRowTables,
             try sql.exec(
                 "INSERT OR IGNORE INTO record_log_pending_keys (doc_id, writer, seq, _type, _id, resolved) VALUES (?, ?, ?, ?, ?, 0)",
                 [doc, w, seq, .text(key.model), .text(key.id)]
+            )
+        }
+        // A record the rewrite no longer names loses its stale write base once nothing else names it.
+        let kept = Set(entry.keys)
+        for key in named where !kept.contains(key) {
+            try sql.exec(
+                """
+                DELETE FROM record_log_stale_bases
+                 WHERE doc_id = ? AND _type = ? AND _id = ?
+                   AND NOT EXISTS (SELECT 1 FROM record_log_pending_keys o
+                                    WHERE o.doc_id = record_log_stale_bases.doc_id
+                                      AND o._type = record_log_stale_bases._type AND o._id = record_log_stale_bases._id)
+                   AND NOT EXISTS (SELECT 1 FROM record_log_stale_save_keys s
+                                    WHERE s.doc_id = record_log_stale_bases.doc_id
+                                      AND s._type = record_log_stale_bases._type AND s._id = record_log_stale_bases._id)
+                """,
+                [doc, .text(key.model), .text(key.id)]
             )
         }
     }
@@ -1476,9 +1525,41 @@ final class SqlRecordLogTables: RecordLogReceiptTables, RecordLogBatchRowTables,
         if epochPending != nil { epochPending = [:] }
         try markDirty(writer, seq)
         let bindings: [Format2SqlValue] = [doc, .text(writer), .integer(Int64(seq))]
+        // A stale save's re-send was answered: its recovery row goes with it.
+        if staleBasesHeld { try forgetResentSave(sql, docId: docId, writer: writer, seq: seq) }
+        // A stale write's base goes with the last entry and stale save naming
+        // its record; nothing is run on a db3 that holds no base.
+        if staleBasesHeld { try sql.exec(
+            """
+            DELETE FROM record_log_stale_bases
+             WHERE doc_id = ?
+               AND EXISTS (SELECT 1 FROM record_log_pending_keys k
+                            WHERE k.doc_id = record_log_stale_bases.doc_id AND k.writer = ? AND k.seq = ?
+                              AND k._type = record_log_stale_bases._type AND k._id = record_log_stale_bases._id)
+               AND NOT EXISTS (SELECT 1 FROM record_log_pending_keys o
+                                WHERE o.doc_id = record_log_stale_bases.doc_id
+                                  AND o._type = record_log_stale_bases._type AND o._id = record_log_stale_bases._id
+                                  AND NOT (o.writer = ? AND o.seq = ?))
+               AND NOT EXISTS (SELECT 1 FROM record_log_stale_save_keys s
+                                WHERE s.doc_id = record_log_stale_bases.doc_id
+                                  AND s._type = record_log_stale_bases._type AND s._id = record_log_stale_bases._id)
+            """,
+            bindings + [.text(writer), .integer(Int64(seq))]
+        ) }
         try sql.exec("DELETE FROM record_log_pending WHERE doc_id = ? AND writer = ? AND seq = ?", bindings)
         try sql.exec("DELETE FROM record_log_pending_keys WHERE doc_id = ? AND writer = ? AND seq = ?", bindings)
         try sql.exec("DELETE FROM record_log_pending_values WHERE doc_id = ? AND writer = ? AND seq = ?", bindings)
+    }
+
+    func settledApplied(_ entry: RecordLogPendingEntry, exact: Bool) throws {
+        // The common case: nothing was stale, so no base is stored.
+        guard staleBasesHeld else { return }
+        let confirmed = exact ? try self.confirmed() : nil
+        try advanceStaleExpected(sql, docId: docId, entry, outcome: confirmed.map { table in { try table.row($0) } })
+    }
+
+    func logStale(_ message: String) {
+        logger?.log(message)
     }
 
     func acknowledgedThrough(_ l: Int) throws -> [RecordLogEntryRef] {
@@ -1566,6 +1647,10 @@ final class RecordLogStore: @unchecked Sendable {
     let logger: Logger?
     private let group: RecordLogGroupCommit
     private let tables: SqlRecordLogTables
+    /// While a commit refreshes the view for one upsert entry, that entry and
+    /// the record its guess landed on, so the commit can name it (js-bao's
+    /// `landing`). Set and read only inside the commit's transaction.
+    private var landing: (writer: String, seq: Int, key: RecordLogRecordKey?)?
 
     /// Where the view's order puts the records only a guess holds, and after them those a guess creates.
     private static let guessHeld = 1 << 50
@@ -1996,6 +2081,7 @@ final class RecordLogStore: @unchecked Sendable {
     /// one's client, its unacknowledged entries are renumbered from 1 in `seq`
     /// order (their epochs, cursors and order kept), and its void markers and
     /// the refusals it acted on are dropped, since the room never saw the new id.
+    /// Its stale saves' recovery rows follow their re-sends.
     func remintWriter(_ old: String) throws -> (writer: String, renumbered: [(from: Int, to: Int)]) {
         try command { sql in
             let fresh = ULID.generate()
@@ -2026,11 +2112,111 @@ final class RecordLogStore: @unchecked Sendable {
                 next += 1
             }
             try sql.exec("DELETE FROM record_log_handled WHERE doc_id = ? AND writer = ?", [doc, .text(old)])
+            // A stale save's recovery row follows its re-send, under the same save
+            // id: a re-sent one takes its renumbered entry's writer and number, and
+            // one listed or waiting (no entry) the new writer, whose entries carry
+            // it later. A re-send already acknowledged stays with the old id, as its
+            // entry does, and settles under it (js-bao's `remintWriter`).
+            for step in renumbered {
+                try sql.exec(
+                    "UPDATE record_log_stale_saves SET writer = ?, seq = ? WHERE doc_id = ? AND writer = ? AND seq = ? AND state = 'resent'",
+                    [.text(fresh), .integer(Int64(step.to)), doc, .text(old), .integer(Int64(step.from))]
+                )
+            }
+            try sql.exec(
+                "UPDATE record_log_stale_saves SET writer = ? WHERE doc_id = ? AND writer = ? AND state <> 'resent'",
+                [.text(fresh), doc, .text(old)]
+            )
+            // The send mark and the boundary follow the renumbered entries:
+            // each becomes the highest new number whose old one it covered.
+            if let mark = try sql.first(
+                "SELECT sent_through, prior_through FROM record_log_sent WHERE doc_id = ? AND writer = ?", [doc, .text(old)]
+            ) {
+                func follow(_ through: Int) -> Int {
+                    renumbered.reduce(0) { high, step in step.from <= through ? max(high, step.to) : high }
+                }
+                try sql.exec("DELETE FROM record_log_sent WHERE doc_id = ? AND writer = ?", [doc, .text(old)])
+                try sql.exec(
+                    "INSERT OR REPLACE INTO record_log_sent (doc_id, writer, sent_through, prior_through) VALUES (?, ?, ?, ?)",
+                    [doc, .text(fresh), .integer(Int64(follow(mark["sent_through"].intValue ?? 0))),
+                     .integer(Int64(follow(mark["prior_through"].intValue ?? 0)))]
+                )
+            }
             try sql.exec(
                 "UPDATE record_log_writers SET writer = ?, next_seq = ?, resumed_at = 0 WHERE doc_id = ? AND writer = ?",
                 [.text(fresh), .integer(Int64(next)), doc, .text(old)]
             )
             return (fresh, renumbered)
+        }
+    }
+
+    /// Store that a `record.entries` frame of `writer` carrying entries up to
+    /// `through` is about to be handed to the socket: the send mark rises to
+    /// it (never falls). With `boundary`, first, in the same transaction,
+    /// every writer's earlier-connection boundary takes its mark: the frame
+    /// is the socket's first (js-bao's `markSent`).
+    func markSent(writer: String, through: Int, boundary: Bool) throws {
+        try command { sql in
+            if boundary { try sql.exec("UPDATE record_log_sent SET prior_through = sent_through WHERE doc_id = ?", [doc]) }
+            try sql.exec(
+                """
+                INSERT INTO record_log_sent (doc_id, writer, sent_through, prior_through) VALUES (?, ?, ?, 0)
+                  ON CONFLICT (doc_id, writer) DO UPDATE SET sent_through = MAX(sent_through, excluded.sent_through)
+                """,
+                [doc, .text(writer), .integer(Int64(through))]
+            )
+        }
+    }
+
+    /// Take the bases of stale offline writes, as a catch-up begins: the
+    /// confirmed row (`nil`: none) of every record an unacknowledged entry of
+    /// any writer of the store touches, as both its base and its expected
+    /// row. A record that has a base keeps it, so a second catch-up before the
+    /// entries are answered keeps the first. Reads no row when no entry is
+    /// unacknowledged. Answers how many bases it took (js-bao's `captureStaleBases`).
+    @discardableResult
+    func captureStaleBases() throws -> Int {
+        try command { sql in
+            // Bases a session before this one left (a restart) are pruned as this one's are.
+            let saves = try sql.first("SELECT 1 AS one FROM record_log_stale_saves WHERE doc_id = ? LIMIT 1", [doc]) != nil
+            tables.staleBasesHeld = try saves || sql.first("SELECT 1 AS one FROM record_log_stale_bases WHERE doc_id = ? LIMIT 1", [doc]) != nil
+            // Saves a session before this one left with the resolver keep their
+            // rows shown. Bases alone show nothing: the view reads no recovery
+            // table until a save is recovered.
+            if saves { tables.staleShown = true }
+            guard try sql.first(
+                "SELECT 1 AS one FROM record_log_pending WHERE doc_id = ? AND void = 0 AND acked IS NULL LIMIT 1", [doc]
+            ) != nil else { return 0 }
+            let keys = try sql.rows(
+                """
+                SELECT DISTINCT k._type, k._id FROM record_log_pending_keys k
+                  JOIN record_log_pending p ON p.doc_id = k.doc_id AND p.writer = k.writer AND p.seq = k.seq
+                 WHERE k.doc_id = ? AND p.void = 0 AND p.acked IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM record_log_stale_bases b WHERE b.doc_id = k.doc_id AND b._type = k._type AND b._id = k._id)
+                """,
+                [doc]
+            ).compactMap { row -> RecordLogRecordKey? in
+                guard let model = row["_type"].stringValue, let id = row["_id"].stringValue else { return nil }
+                return RecordLogRecordKey(model: model, id: id)
+            }
+            for key in keys {
+                let text = try tables.confirmedRow(key).map { Format2SqlValue.text(RecordLogJSON.text(.object($0))) } ?? .null
+                try sql.exec(
+                    "INSERT OR IGNORE INTO record_log_stale_bases (doc_id, _type, _id, base, expected) VALUES (?, ?, ?, ?, ?)",
+                    [doc, .text(key.model), .text(key.id), text, text]
+                )
+            }
+            if !keys.isEmpty { tables.staleBasesHeld = true }
+            return keys.count
+        }
+    }
+
+    /// Each writer's send mark and earlier-connection boundary, by writer.
+    func sendMarks() throws -> [(writer: String, sentThrough: Int, priorThrough: Int)] {
+        try reading { sql in
+            try sql.rows("SELECT writer, sent_through, prior_through FROM record_log_sent WHERE doc_id = ? ORDER BY writer", [doc]).map {
+                ($0["writer"].stringValue ?? "", $0["sent_through"].intValue ?? 0, $0["prior_through"].intValue ?? 0)
+            }
         }
     }
 
@@ -2050,8 +2236,15 @@ final class RecordLogStore: @unchecked Sendable {
             let live = try sql.rows(
                 "SELECT entry FROM record_log_pending WHERE doc_id = ? AND void = 0 AND acked IS NULL ORDER BY ord", [doc]
             ).compactMap { RecordLogPendingEntry(stored: $0["entry"].stringValue.flatMap(RecordLogJSON.parse)) }
-            if !force && !live.isEmpty {
-                return RecordLogPurgeReply(purged: false, refusedForPending: true, pendingOps: live.count, handedBack: [])
+            // Saves refused as stale that hold no pending entry (listed, or waiting
+            // behind one) are owed an outcome too.
+            let owed = try sql.first(
+                "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'record_log_stale_saves'"
+            ) == nil ? 0 : try sql.first(
+                "SELECT COUNT(*) AS n FROM record_log_stale_saves WHERE doc_id = ? AND state <> 'resent'", [doc]
+            )?["n"].intValue ?? 0
+            if !force && !live.isEmpty || !force && owed > 0 {
+                return RecordLogPurgeReply(purged: false, refusedForPending: true, pendingOps: live.count + owed, handedBack: [])
             }
             let held = try sql.first("SELECT COUNT(*) AS n FROM record_log_state WHERE doc_id = ?", [doc])?["n"].intValue ?? 0
             // Its device tables go first, so deleting its view rows fires no trigger of theirs (#5156, #5223).
@@ -2735,8 +2928,34 @@ final class RecordLogStore: @unchecked Sendable {
         ordered.sort { $0.ord < $1.ord }
 
         var resolved = RecordLogOrderedMap<RecordLogRecordKey, Bool>()
+        // Saves refused as stale that are with the resolver (and the saves
+        // waiting behind them) keep their rows shown until it answers, each in
+        // its place in the saves' order: before the re-send of a later save,
+        // and after that of an earlier one; before any entry that is not a
+        // re-send, a save made since (one on their records waits behind them).
+        let shown = tables.staleShown ? try shownStaleSaves(sql, docId: documentId) : []
+        if shown.isEmpty { tables.staleShown = false }
+        var resentOrd: [String: Int] = [:]
+        if !shown.isEmpty {
+            for row in try sql.rows("SELECT save_id, ord FROM record_log_stale_saves WHERE doc_id = ? AND state = 'resent'", [doc]) {
+                if let save = row["save_id"].stringValue, let ord = row["ord"].intValue { resentOrd[save] = ord }
+            }
+        }
+        let inClosure = Set(closure)
+        var nextShown = 0
+        func showThrough(_ ord: Int) throws {
+            while nextShown < shown.count && shown[nextShown].ord < ord {
+                let save = shown[nextShown]
+                nextShown += 1
+                guard save.keys.contains(where: { inClosure.contains($0) }) else { continue }
+                for key in try applyShownStaleSave(table, save) { resolved[key] = true }
+            }
+        }
         for (ref, _, entry) in ordered {
-            for key in try recordLogApplyGuess(table, entry) {
+            if nextShown < shown.count { try showThrough(entry.stale.map { resentOrd[$0.save] ?? Int.max } ?? Int.max) }
+            let keys = try recordLogApplyGuess(table, entry)
+            if let at = landing, at.writer == ref.writer, at.seq == ref.seq { landing?.key = keys.first }
+            for key in keys {
                 resolved[key] = true
                 // An upsert resolved to a record its entry does not name: kept, so
                 // the next refresh of either reaches the other.
@@ -2746,6 +2965,7 @@ final class RecordLogStore: @unchecked Sendable {
                 )
             }
         }
+        try showThrough(Int.max)
         return (table.rows, resolved.keys)
     }
 
@@ -2848,6 +3068,7 @@ final class RecordLogStore: @unchecked Sendable {
                 if let windowAt { try rules.windowCheck(documentId: documentId, at: windowAt) }
                 var entries: [RecordLogPendingEntry] = []
                 var refreshed: [RecordLogRecordKey] = []
+                var queued: [Int: String] = [:]
                 for write in writes {
                     guard let m = write.mutations.first else { continue }
                     try rules.budgetCheck(documentId: documentId)
@@ -2856,11 +3077,36 @@ final class RecordLogStore: @unchecked Sendable {
                         ts: ts ?? Int64(Date().timeIntervalSince1970 * 1000)
                     )
                     // Each write lands on the view before the next is applied over it.
+                    // An upsert's commit names the record its guess landed on.
+                    landing = write.upsertOn != nil ? (writer: writer, seq: entry.seq, key: nil) : nil
+                    defer { landing = nil }
                     refreshed.append(contentsOf: try refreshView(sql, entry.keys + tables.takeDirty()))
+                    let landed = landing?.key
+                    landing = nil
+                    // A save on a record a save refused as stale is with the resolver
+                    // for (or shown waiting behind one) waits behind it; read only
+                    // while the refresh just made found such a save.
+                    if tables.staleShown {
+                        let confirmed = try tables.confirmed()
+                        let ctx = StaleRecoveryContext(sql: sql, docId: documentId, tables: tables, writer: writer, wire: 0)
+                        if let save = try queueBehindUndecided(
+                            ctx, entry: entry, current: { try confirmed.row($0) }, landed: landed
+                        ) {
+                            tables.staleBasesHeld = true
+                            refreshed.append(contentsOf: try refreshView(sql, entry.keys))
+                            var marker = entry
+                            marker.isVoid = true
+                            entries.append(marker)
+                            queued[entry.seq] = save
+                            continue
+                        }
+                    }
                     entries.append(entry)
                 }
                 let changed = try settleView(sql, [], refreshed: refreshed)
-                return RecordLogCommitReply(entries: entries, changed: changed, cursor: try tables.cursor())
+                var reply = RecordLogCommitReply(entries: entries, changed: changed, cursor: try tables.cursor())
+                reply.queued = queued
+                return reply
             }
         }
         if local { gatherStatisticsIfGrown() }
@@ -3089,13 +3335,7 @@ final class RecordLogStore: @unchecked Sendable {
     private func conditionHolds(
         _ sql: RecordLogSql, _ key: RecordLogRecordKey, _ row: RecordLogRow, _ condition: JSONValue
     ) throws -> Bool {
-        guard let filter = condition.objectValue else { return false }
-        let (clause, params) = try QueryTranslator.translateView(filter, table: "condition_row", model: key.model)
-        return try sql.first(
-            "WITH condition_row(doc_id, _type, _id, _data) AS (SELECT ?, ?, ?, jsonb(?)) "
-                + "SELECT 1 AS hit FROM condition_row WHERE (\(clause))",
-            [doc, .text(key.model), .text(key.id), .text(RecordLogJSON.stored(row))] + params.map(Format2SqlValue.init(bindable:))
-        ) != nil
+        try recordLogConditionHolds(sql, documentId: documentId, key, row, condition)
     }
 
     /// Apply what the room relayed, item by item.
@@ -3141,16 +3381,156 @@ final class RecordLogStore: @unchecked Sendable {
         }
     }
 
-    /// Act on a refusal: hand back what it reaches and answer the frames that move the room past it.
-    func refused(writer: String, refusal: RecordLogRefusal) throws -> RecordLogChangeReply {
+    /// Act on a refusal: hand back what it reaches and answer the frames that
+    /// move the room past it. With `stale`, a refusal for coming back after
+    /// the offline window (``isStaleRefusal(_:)``) recovers the saves it
+    /// withdrew instead (``recoverStaleSaves(_:withdrawn:bases:resentSaves:)``),
+    /// in the same transaction: they are still named in `handedBack`, which
+    /// the sender withdraws, and `recovered` says what became of each. With
+    /// `stale` too, a record-scope refusal of a stale save's re-send for its
+    /// generated guard (``isResendRefusal(_:)``) lists the save, and the
+    /// entries it withdrew wait behind it
+    /// (``recoverRefusedResend(_:refusal:withdrawn:bases:)``). `stale` is
+    /// the room's wire version and whether a resolver is registered.
+    func refused(writer: String, refusal: RecordLogRefusal, stale: (wire: Int, resolver: Bool)? = nil) throws -> RecordLogChangeReply {
         try command { sql in
+            let recover = stale != nil && isStaleRefusal(refusal)
+            let resend = stale != nil && isResendRefusal(refusal) && tables.staleBasesHeld
+            // Read before the withdrawal: a base goes with the last entry naming its record.
+            let bases = recover || resend ? try readStaleBases(sql, docId: documentId) : [:]
+            // And the re-sent saves, whose rows go with their re-sends.
+            let resentSaves = recover ? try readResentSaves(sql, docId: documentId, writer: writer) : [:]
             let out = try rules(writer).refused(refusal)
+            let withdrawn = out.handedBack.filter { !$0.isVoid }
+            let ctx = StaleRecoveryContext(
+                sql: sql, docId: documentId, tables: tables, writer: writer, wire: stale?.wire ?? 0,
+                code: refusal.code, resolver: stale?.resolver == true
+            )
+            var recovered: StaleRecovery?
+            if recover && !withdrawn.isEmpty {
+                recovered = try recoverStaleSaves(ctx, withdrawn: withdrawn, bases: bases, resentSaves: resentSaves)
+            } else if resend && !withdrawn.isEmpty {
+                recovered = try recoverRefusedResend(ctx, refusal: refusal, withdrawn: withdrawn, bases: bases)
+            }
+            if recovered != nil { tables.staleBasesHeld = true }
+            // Saves it handed to the resolver, or kept for the epoch budget, keep their rows shown.
+            if recovered?.resolving.isEmpty == false || recovered?.budget == true { tables.staleShown = true }
             var reply = RecordLogChangeReply()
             reply.handedBack = out.handedBack
             reply.frames = out.frames
-            reply.changed = try settleView(sql, out.touched)
+            reply.recovered = recovered
+            reply.changed = try settleView(sql, out.touched + (recovered?.entries.flatMap(\.keys) ?? []))
             reply.cursor = try tables.cursor()
             return reply
+        }
+    }
+
+    /// The room `writer` opened on reports wire version `wire`: each pending
+    /// re-send of a stale save whose conditions need a later one, and that the
+    /// room has not judged (above `judgedThrough`), is withdrawn into the
+    /// conflict list as `unsupported`, and the writer's later entries on its
+    /// records wait behind it (``staleWithdrawUnsupportedResends(_:judgedThrough:bases:)``).
+    func withdrawUnsupportedResends(writer: String, wire: Int, judgedThrough: Int) throws -> RecordLogChangeReply {
+        try command { sql in
+            var reply = RecordLogChangeReply()
+            let ctx = StaleRecoveryContext(sql: sql, docId: documentId, tables: tables, writer: writer, wire: wire)
+            if let out = try staleWithdrawUnsupportedResends(ctx, judgedThrough: judgedThrough, bases: try readStaleBases(sql, docId: documentId)) {
+                reply.recovered = out.recovered
+                reply.changed = try settleView(sql, out.touched)
+            }
+            reply.cursor = try tables.cursor()
+            return reply
+        }
+    }
+
+    /// The client refuses stale saves now (`staleWrites: .refuse`): each
+    /// pending re-send of `writer` the room has not judged (above
+    /// `judgedThrough`) is withdrawn unsent and its save handed back, with the
+    /// other undecided saves (``staleHandBackResends(_:judgedThrough:)``).
+    func handBackResends(writer: String, judgedThrough: Int) throws -> (reply: RecordLogChangeReply, handed: [StaleHandedBack]) {
+        try command { sql in
+            let ctx = StaleRecoveryContext(sql: sql, docId: documentId, tables: tables, writer: writer, wire: 0)
+            let out = try staleHandBackResends(ctx, judgedThrough: judgedThrough)
+            var reply = RecordLogChangeReply()
+            reply.changed = out.touched.isEmpty ? [] : try settleView(sql, out.touched)
+            reply.cursor = try tables.cursor()
+            return (reply, out.handed)
+        }
+    }
+
+    /// Apply the app's answers to saves refused as stale, each atomically, and
+    /// judge again the saves waiting behind them
+    /// (``staleAnswerSaves(_:bases:resolver:defer:)``): re-sends are made by
+    /// `writer`, judged at room wire version `wire`. With `resolver`, its pass
+    /// ends: each save it was asked about takes its answer, kept with the rows
+    /// it was given, and one it left out enters the list. With `defer` (the
+    /// writer is not open, so the room's wire version is not known) the
+    /// answers are stored and nothing is judged.
+    func answerStaleSaves(
+        writer: String, wire: Int, resolverRegistered: Bool, resolver: StaleResolverPass? = nil, defer deferred: Bool = false
+    ) throws -> RecordLogChangeReply {
+        try command { sql in
+            let ctx = StaleRecoveryContext(sql: sql, docId: documentId, tables: tables, writer: writer, wire: wire, resolver: resolverRegistered)
+            let out = try staleAnswerSaves(ctx, bases: try readStaleBases(sql, docId: documentId), resolver: resolver, defer: deferred)
+            tables.staleBasesHeld = true
+            // Saves judged again may go to the resolver, or wait for the epoch budget, and keep their rows shown.
+            if resolverRegistered || out.recovered.budget { tables.staleShown = true }
+            var reply = RecordLogChangeReply()
+            reply.recovered = out.recovered
+            let touched = out.touched + out.recovered.entries.flatMap(\.keys)
+            reply.changed = touched.isEmpty ? [] : try settleView(sql, touched)
+            reply.cursor = try tables.cursor()
+            return reply
+        }
+    }
+
+    /// Store the app's answers to listed conflicts
+    /// (``staleRecordAnswers(_:docId:answers:current:)``), to be applied once
+    /// the db3 is live. Throws, storing nothing, when one names a save not in the list.
+    @discardableResult
+    func recordStaleAnswers(_ answers: [StaleWriteResolution]) throws -> Int {
+        try command { sql in
+            let confirmed = try tables.confirmed()
+            return try staleRecordAnswers(sql, docId: documentId, answers: answers) { try confirmed.row($0) }
+        }
+    }
+
+    /// Whether saves wait for their stored answers to be applied, for the
+    /// resolver, or for room in this client's copy of the epoch budget.
+    func staleAnswersWaiting() throws -> StaleAnswersWaiting {
+        try reading { sql in
+            guard try sql.first(
+                "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'record_log_stale_saves'"
+            ) != nil else { return StaleAnswersWaiting() }
+            return try staleReadAnswersWaiting(sql, docId: documentId)
+        }
+    }
+
+    /// The saves with the resolver (``staleResolvingConflicts(_:docId:current:)``).
+    func resolvingStaleConflicts() throws -> [StaleWriteConflict] {
+        try reading { sql in
+            let confirmed = try tables.confirmed()
+            return try staleResolvingConflicts(sql, docId: documentId) { try confirmed.row($0) }
+        }
+    }
+
+    /// Whether the document holds a pending re-send of a save refused as stale.
+    func hasPendingResend() throws -> Bool {
+        try reading { sql in
+            try sql.first("SELECT 1 AS one FROM record_log_stale_saves WHERE doc_id = ? AND state = 'resent' LIMIT 1", [doc]) != nil
+        }
+    }
+
+    /// The conflict list: the saves refused as stale that wait for an answer
+    /// (``listStaleConflicts(_:docId:current:)``). A store an older build
+    /// wrote, with no recovery table, lists none.
+    func staleConflicts() throws -> [StaleWriteConflict] {
+        try reading { sql in
+            guard try sql.first(
+                "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'record_log_stale_saves'"
+            ) != nil else { return [] }
+            let confirmed = try tables.confirmed()
+            return try listStaleConflicts(sql, docId: documentId) { try confirmed.row($0) }
         }
     }
 
@@ -4012,47 +4392,63 @@ final class RecordLogStore: @unchecked Sendable {
         }
     }
 
-    /// Remove every document's rows from every record-log table: the store
-    /// reset of a principal change. Answers how many unjudged entries were
-    /// dropped. A store an older build wrote is brought to the version first,
-    /// since it lacks tables the reset clears; a database with no record-log
-    /// table is left without one.
-    ///
-    /// A db3 that lives only on this device has no copy anywhere else, so the
-    /// reset keeps it: one with no owner tag is tagged `previousOwner`'s
-    /// (the user the store belonged to), and it is listed and bound for that
-    /// user alone (``storedDocumentIds(host:userId:)``,
-    /// ``isVisible(host:documentId:userId:)``).
-    @discardableResult
-    static func purgeAll(host: any Format2SqlHost, previousOwner: String? = nil) throws -> Int {
-        let store = try migrated(host: host, documentId: "")
-        return try store.command { sql in
-            guard try store.tablesExist(sql) else { return 0 }
-            let kept = "(SELECT doc_id FROM record_log_state WHERE local_only = 1)"
-            if let previousOwner {
-                try sql.exec(
-                    """
-                    INSERT OR IGNORE INTO record_log_meta (key, value)
-                      SELECT 'local_owner:' || doc_id, ? FROM record_log_state WHERE local_only = 1
-                    """,
-                    [.text(previousOwner)]
-                )
+    // MARK: - An older build's shared store split by its owner tags (#7212)
+
+    /// The local-only db3s the store holds tagged `local_owner` (the layout an
+    /// older build's user-switch reset left, #5155), by the user each is
+    /// tagged to. Read only and never migrating: empty when the store has no
+    /// `record_log_meta` table or no `local_only` column, which a store that
+    /// old cannot hold.
+    static func taggedLocalOnlyDocuments(host: any Format2SqlHost) throws -> [String: [String]] {
+        try RecordLogStore(host: host, documentId: "", clientId: "").reading { sql in
+            guard try sql.first("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'record_log_meta'") != nil,
+                  try sql.first("SELECT name FROM pragma_table_info('record_log_state') WHERE name = 'local_only'") != nil
+            else { return [:] }
+            var out: [String: [String]] = [:]
+            for row in try sql.rows(
+                """
+                SELECT s.doc_id AS doc_id, m.value AS user_id FROM record_log_state s
+                  JOIN record_log_meta m ON m.key = 'local_owner:' || s.doc_id
+                 WHERE s.local_only = 1
+                 ORDER BY s.doc_id
+                """
+            ) {
+                guard let documentId = row["doc_id"].stringValue, let userId = row["user_id"].stringValue else { continue }
+                out[userId, default: []].append(documentId)
             }
-            let dropped = try sql.first(
-                "SELECT COUNT(*) AS n FROM record_log_pending WHERE void = 0 AND acked IS NULL AND doc_id NOT IN \(kept)"
-            )?["n"].intValue ?? 0
-            // The geo indexes of the db3s reset go with them, before their rows (#6589).
-            for row in try sql.rows("SELECT DISTINCT doc_id FROM record_log_indexes WHERE kind = 'geo' AND doc_id NOT IN \(kept)") {
-                if let documentId = row["doc_id"].stringValue { try RecordLogIndexes.dropGeoTables(sql, documentId: documentId) }
+            return out
+        }
+    }
+
+    /// The tables a document's rows are kept in, each keyed by `doc_id`.
+    private static let documentTables = RecordLogSchema.clientTables + ["record_log_index_policy"]
+
+    private static func columns(_ sql: RecordLogSql, _ table: String) throws -> [String] {
+        try sql.rows("SELECT name FROM pragma_table_info(?)", [.text(table)]).compactMap { $0["name"].stringValue }
+    }
+
+    /// Every document any record-log table of the store holds a row for.
+    static func documentIds(_ sql: RecordLogSql) throws -> Set<String> {
+        var out: Set<String> = []
+        for table in documentTables where try columns(sql, table).contains("doc_id") {
+            for row in try sql.rows("SELECT DISTINCT doc_id FROM \(table)") {
+                if let documentId = row["doc_id"].stringValue { out.insert(documentId) }
             }
-            for table in RecordLogSchema.clientTables where table != "record_log_state" {
-                try sql.exec("DELETE FROM \(table) WHERE doc_id NOT IN \(kept)")
-            }
-            try sql.exec(
-                "DELETE FROM record_log_meta WHERE key LIKE 'db3_type:%' AND substr(key, 10) NOT IN \(kept)"
-            )
-            try sql.exec("DELETE FROM record_log_state WHERE local_only = 0")
-            return dropped
+        }
+        return out
+    }
+
+    /// Remove `documentId` from this store: its device index tables, its rows
+    /// of every record-log table, and every `record_log_meta` key of its (each
+    /// ends in `:<documentId>`; its owner tag is one).
+    static func deleteDocument(_ sql: RecordLogSql, documentId: String) throws {
+        try RecordLogIndexes.dropDeviceTables(sql, documentId: documentId)
+        for table in documentTables where try columns(sql, table).contains("doc_id") {
+            try sql.exec("DELETE FROM \(table) WHERE doc_id = ?", [.text(documentId)])
+        }
+        for row in try sql.rows("SELECT key FROM record_log_meta") {
+            guard let key = row["key"].stringValue, key.hasSuffix(":" + documentId) else { continue }
+            try sql.exec("DELETE FROM record_log_meta WHERE key = ?", [.text(key)])
         }
     }
 }

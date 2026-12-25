@@ -89,15 +89,24 @@ final class Db3ClearModelLiveTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 5, "no wait for a db3 not open here")
 
         // Sync off: the holder's copy is gone, and nothing is relayed to it.
-        _ = try await ctx.appRequest(method: "PUT", appId: live.app.appId, path: "/db3/\(id)/sync", body: ["sync": false], jwt: live.app.ownerJWT)
+        _ = try await ctx.appRequest(method: "PUT", appId: live.app.appId, path: "/db3/\(id)/sync", body: ["sync": false], jwt: live.app.consoleJWT)
         try await eventually(timeout: 15, description: "the copy gone") { handle.state.phase == .gone }
         _ = try await ctx.appRequest(
             method: "POST", appId: live.app.appId, path: "/db3/\(id)/records/batch",
             body: ["operations": [["action": "create", "model": "Note", "id": RecordLogLiveApp.ulid(), "data": ["title": "server"]]]],
-            jwt: live.app.ownerJWT
+            jwt: live.app.consoleJWT
         )
+        // With sync off only app authority reaches the db3's rows (#6968): the
+        // holder, a member, is refused, and the console clears.
+        do {
+            _ = try await client.db3.clearModel(id, model: "Note")
+            XCTFail("the holder's clear is refused while sync is off")
+        } catch let error as HttpError {
+            XCTAssertEqual(error.status, 403)
+        }
+        let console = try await live.console()
         started = Date()
-        let off = try await client.db3.clearModel(id, model: "Note")
+        let off = try await console.db3.clearModel(id, model: "Note")
         XCTAssertEqual(off.rows, 1)
         XCTAssertNotNil(off.lsn)
         XCTAssertLessThan(Date().timeIntervalSince(started), 5, "no wait for a db3 whose sync is off")

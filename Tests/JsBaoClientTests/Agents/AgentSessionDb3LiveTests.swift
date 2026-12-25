@@ -3,7 +3,7 @@ import XCTest
 
 /// A session's db3 read live from Swift (#4884, intent criterion 2's Swift
 /// half): every member opens the db3 the session's id names and reads a turn
-/// from it by model name, with no `documents` request; an app admin reads the
+/// from it by model name, with no `documents` request; the console reads the
 /// session but the room opens the db3 only to members; a non-member or
 /// another app's user is refused (behavior 12); a participant removed while
 /// subscribed loses the session and its copy within a second (behavior 13);
@@ -104,18 +104,19 @@ final class AgentSessionDb3LiveTests: XCTestCase {
             XCTAssertEqual(calls.all, [], "\(name) made no documents request across open, send, page and close")
         }
 
-        // An app admin reads the session through `get` (and the db3's REST
-        // doors), but the room opens a db3 a resource holds only to its
-        // members' sockets: the open is refused there, with nothing left
-        // subscribed or on the device.
-        let adminC = try await h.client(h.admin)
+        // The console admin reads the session through `get` (and the db3's REST
+        // doors), but opens no view: a db3 is kept in its user's store, and a
+        // console admin is no app user (#6968). The open is refused with
+        // nothing left subscribed or on the device.
+        let adminC = try await h.console()
         let asAdmin = try await adminC.agents.sessions.get(sessionId: s.sessionId)
         XCTAssertEqual(asAdmin.role, .admin)
         do {
             _ = try await h.open(adminC, s)
-            XCTFail("the room refuses the app admin's open")
+            XCTFail("the console's open is refused")
         } catch let error as JsBaoError {
-            XCTAssertEqual(error.code, .db3AccessRefused)
+            XCTAssertEqual(error.code, .format2StorageUnavailable)
+            XCTAssertEqual(error.details?["reason"], "no-user")
         }
         let adminState = try await adminC.db3.state(s.sessionId)
         XCTAssertFalse(adminState.subscribed)

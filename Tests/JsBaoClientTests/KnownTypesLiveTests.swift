@@ -37,7 +37,7 @@ final class KnownTypesLiveTests: XCTestCase {
     private func pushType(_ prefix: String) async throws -> String {
         let type = "\(prefix)-\(UUID().uuidString.prefix(8).lowercased())"
         _ = try await ctx.appRequest(
-            method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)", body: ["schema": Self.schema], jwt: live.app.ownerJWT
+            method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)", body: ["schema": Self.schema], jwt: live.app.consoleJWT
         )
         return type
     }

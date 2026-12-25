@@ -424,13 +424,94 @@ func planRecordLogDelete(model: String, recordId: String) -> RecordLogMutation {
     RecordLogMutation(model: model, id: recordId, kind: .delete)
 }
 
+/// Whether `row`, as record `key` of `documentId`, matches `condition` (the
+/// query filter grammar in condition mode): the view's own translation, run
+/// over a one-row table holding the row, so a condition means what the same
+/// filter means to a query, and point `$eq` and `$eqStrict` are judged as the
+/// room judges them. Reads nothing stored.
+func recordLogConditionHolds(
+    _ sql: RecordLogSql, documentId: String, _ key: RecordLogRecordKey, _ row: RecordLogRow, _ condition: JSONValue
+) throws -> Bool {
+    guard let filter = condition.objectValue else { return false }
+    let (clause, params) = try QueryTranslator.translateView(filter, table: "condition_row", model: key.model, condition: true)
+    return try sql.first(
+        "WITH condition_row(doc_id, _type, _id, _data) AS (SELECT ?, ?, ?, jsonb(?)) "
+            + "SELECT 1 AS hit FROM condition_row WHERE (\(clause))",
+        [.text(documentId), .text(key.model), .text(key.id), .text(RecordLogJSON.stored(row))] + params.map(Format2SqlValue.init(bindable:))
+    ) != nil
+}
+
+/// The longest padding a depth probe tries: past any SQLite's default expression depth (1000).
+private let recordLogDepthProbeCeiling = 4096
+
+/// The engine's expression depth limit once measured (`.some(nil)`: it sets none).
+///
+/// `@unchecked Sendable`: its one mutable property, `measured`, is read and
+/// written only under `lock`, a leaf lock held for the access alone.
+private final class RecordLogDepthLimit: @unchecked Sendable {
+    private let lock = NSLock()
+    private var measured: Int??
+    var value: Int?? { lock.withLock { measured } }
+    func set(_ limit: Int?) { lock.withLock { measured = .some(limit) } }
+}
+private let recordLogDepthLimit = RecordLogDepthLimit()
+
+/// Whether `clause`, padded by `pad` levels (a left-deep `AND 1` chain, which
+/// keeps the parser's stack flat), is past the engine's expression depth.
+private func recordLogDeeperThanEngine(_ sql: RecordLogSql, _ clause: String, _ params: [Format2SqlValue], pad: Int) throws -> Bool {
+    let query = "WITH condition_row(doc_id, _type, _id, _data) AS (SELECT '', '', '', jsonb('{}')) "
+        + "SELECT 1 AS hit FROM condition_row WHERE (\(clause))" + String(repeating: " AND 1", count: pad)
+    do {
+        _ = try sql.rows(query, params)
+        return false
+    } catch {
+        if String(describing: error).lowercased().contains("expression tree is too large") { return true }
+        throw error
+    }
+}
+
+/// The engine's expression depth limit: the padding at which a one-level expression first fails, `nil` for none.
+private func recordLogEngineDepthLimit(_ sql: RecordLogSql) throws -> Int? {
+    if let known = recordLogDepthLimit.value { return known }
+    var limit: Int?
+    if try recordLogDeeperThanEngine(sql, "1", [], pad: recordLogDepthProbeCeiling) {
+        var low = 0
+        var high = recordLogDepthProbeCeiling
+        while low < high {
+            let mid = (low + high) / 2
+            if try recordLogDeeperThanEngine(sql, "1", [], pad: mid) { high = mid } else { low = mid + 1 }
+        }
+        limit = low
+    }
+    recordLogDepthLimit.set(limit)
+    return limit
+}
+
+/// Whether the expression tree `condition` translates to (in condition mode)
+/// is deeper than `depth` levels, as SQLite counts them: each clause of an
+/// `$and` or `$or` adds one. A room's SQLite refuses a statement past its own
+/// limit, so a condition is measured on this engine's SQLite against the
+/// room's. The engine is asked, not modelled: the condition is padded until
+/// its own limit is reached. `false` on an engine that sets no limit, and on a
+/// condition the translator refuses (js-bao's `conditionDeeperThan`).
+func recordLogConditionDeeperThan(_ sql: RecordLogSql, model: String, _ condition: JSONValue, _ depth: Int) -> Bool {
+    guard let filter = condition.objectValue,
+          let limit = try? recordLogEngineDepthLimit(sql), depth < limit,
+          let (clause, params) = try? QueryTranslator.translateView(filter, table: "condition_row", model: model, condition: true),
+          !clause.isEmpty
+    else { return false }
+    // Padded by `limit - depth`, a condition of `depth` levels or fewer stays within the limit.
+    return (try? recordLogDeeperThanEngine(sql, clause, params.map(Format2SqlValue.init(bindable:)), pad: limit - depth)) ?? false
+}
+
 /// The mutation a delete writes, carrying `condition` when one is given.
 func planRecordLogDelete(model: String, recordId: String, condition: JSONValue?) -> RecordLogMutation {
     RecordLogMutation(model: model, id: recordId, kind: .delete, condition: condition)
 }
 
 /// Why `condition` cannot guard a write, in the room's words, or `nil`: it
-/// must be an object the query translator accepts (js-bao's `conditionProblem`).
+/// must be an object the query translator accepts in condition mode, where
+/// `$eq` with a point and `$eqStrict` are judged (js-bao's `conditionProblem`).
 func recordLogConditionProblem(_ condition: JSONValue) -> String? {
     guard let filter = condition.objectValue else {
         return "condition must be an object (the query filter grammar, e.g. { status: \"open\" })"
@@ -438,11 +519,109 @@ func recordLogConditionProblem(_ condition: JSONValue) -> String? {
     // A geo operator reads an index, never one record: refused with js-bao's sentence (#6589).
     if let op = RecordLogGeoSearch.firstOperator(filter) { return RecordLogGeoSearch.inWriteCondition(operator: op) }
     do {
-        _ = try QueryTranslator.translateView(filter)
+        _ = try QueryTranslator.translateView(filter, condition: true)
         return nil
     } catch {
         return "condition: \((error as? JsBaoError)?.message ?? error.localizedDescription)"
     }
+}
+
+/// The bound parameters one room statement may carry (js-bao's
+/// `QUERY_STATEMENT_MAX_BOUND_PARAMS`); a condition's own take what is left
+/// after the one its judging statement reserves.
+let recordLogRoomStatementMaxBinds = 100
+
+/// Why the room's condition judge refuses `condition` for the parameters it
+/// binds, in the room's words, or `nil`. The room (js-bao's `conditionProblem`)
+/// translates a condition within its statement bound: as is when it fits,
+/// else with each `$or`'s equality branches folded into one parameter per
+/// group of branches naming the same fields, and refuses it when even that
+/// does not fit. Its translator binds an `$in` or `$nin` list (and the list
+/// shorthand) as one parameter, where this client's binds one per member, and
+/// an `$eqStrict` number as one, where this client binds two for zero, so
+/// the count is the room's, taken clause by clause; every other clause binds
+/// what this client's translator binds for it. Call it on a condition
+/// ``recordLogConditionProblem`` accepts.
+func recordLogConditionBindsProblem(_ condition: JSONValue) -> String? {
+    guard let filter = condition.objectValue,
+          let plain = recordLogRoomBinds(filter, fold: false)
+    else { return nil }
+    let reserved = 1
+    if reserved + plain <= recordLogRoomStatementMaxBinds { return nil }
+    guard let folded = recordLogRoomBinds(filter, fold: true) else { return nil }
+    let total = reserved + folded
+    if total <= recordLogRoomStatementMaxBinds { return nil }
+    return "condition: this query binds \(total) SQL parameters; the limit is \(recordLogRoomStatementMaxBinds) per statement. "
+        + "Narrow the filter — a group of equality branches on the same fields is folded into one parameter, "
+        + "and a list of values for one field costs one as `$in` — or split the query."
+}
+
+/// The parameters the room's translator binds for `filter`, folding each
+/// `$or`'s equality branches when `fold` is set (js-bao's two passes), or
+/// `nil` when a clause does not translate.
+private func recordLogRoomBinds(_ filter: [String: JSONValue], fold: Bool) -> Int? {
+    var total = 0
+    for (key, value) in filter {
+        if key == "$and" || key == "$or" {
+            guard case .array(let items) = value else { return nil }
+            var branches = items
+            if fold && key == "$or" {
+                // Each group of equality branches on the same fields (and the
+                // same fields asked for as null) is one JSON parameter.
+                var groups = Set<[[String]]>()
+                branches = []
+                for item in items {
+                    if let group = recordLogEqualityBranchGroup(item) { groups.insert(group) } else { branches.append(item) }
+                }
+                total += groups.count
+            }
+            for item in branches {
+                guard let object = item.objectValue, let binds = recordLogRoomBinds(object, fold: fold) else { return nil }
+                total += binds
+            }
+        } else if case .array(let list) = value {
+            total += list.isEmpty ? 0 : 1
+        } else if case .object(let operators) = value, !operators.isEmpty, operators.keys.allSatisfy({ $0.hasPrefix("$") }) {
+            for (op, operand) in operators {
+                if op == "$in" || op == "$nin", case .array(let list) = operand {
+                    total += list.isEmpty ? 0 : 1
+                } else {
+                    guard let binds = recordLogClauseBinds([key: .object([op: operand])]) else { return nil }
+                    // `$eqStrict` on a number binds its one JSON text at the room;
+                    // this client binds two for zero (`0` and `-0` spelled apart).
+                    total += op == "$eqStrict" ? min(binds, 1) : binds
+                }
+            }
+        } else {
+            guard let binds = recordLogClauseBinds([key: value]) else { return nil }
+            total += binds
+        }
+    }
+    return total
+}
+
+/// The parameters this client's condition translator binds for one clause.
+private func recordLogClauseBinds(_ clause: [String: JSONValue]) -> Int? {
+    (try? QueryTranslator.translateView(clause, table: "condition_row", condition: true))?.1.count
+}
+
+/// The group an `$or` branch folds into on the room's folding pass — its
+/// fields and its fields asked for as null, each sorted — or `nil` when the
+/// branch is not plain equality: an object of one or more fields, none an
+/// operator, each a string, number, boolean or `null` (js-bao's `asEqualityBranch`).
+private func recordLogEqualityBranchGroup(_ branch: JSONValue) -> [[String]]? {
+    guard let object = branch.objectValue, !object.isEmpty else { return nil }
+    var fields: [String] = []
+    var nullFields: [String] = []
+    for (field, value) in object {
+        if field.hasPrefix("$") { return nil }
+        switch value {
+        case .null: nullFields.append(field)
+        case .string, .number, .bool: fields.append(field)
+        default: return nil
+        }
+    }
+    return [fields.sorted(), nullFields.sorted()]
 }
 
 /// Why a mutation's guards are malformed, in the room's words, or `nil`.

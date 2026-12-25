@@ -1,0 +1,21 @@
+{
+  "name": "collections.setMemberRole.group",
+  "removal": "#7034",
+  "recordedFrom": "local dev",
+  "method": "PATCH",
+  "path": "/app/<appId>/api/collections/<ulid>/members/group%3A01M9KEPRMN6T57QT973182HHXD",
+  "caller": "owner",
+  "request": {
+    "role": "contributor"
+  },
+  "status": 200,
+  "body": {
+    "principal": "group:<ulid>",
+    "groupId": "<ulid>",
+    "groupType": "group",
+    "role": "contributor",
+    "permission": "reader",
+    "addedAt": "<iso>",
+    "addedBy": "<ulid>"
+  }
+}

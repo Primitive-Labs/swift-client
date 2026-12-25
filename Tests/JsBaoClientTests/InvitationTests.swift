@@ -21,10 +21,11 @@ import XCTest
 ///   `documents.validateAccess(documentId:)` is the access check the removed
 ///   `acceptInvitation` sent under the hood.
 ///
-/// Deferred grants to an address with no account are admin-gated
-/// (`MEMBER_INVITATIONS_DISABLED` fires for a plain "member" caller), so every
-/// test that drives one uses the app owner's client and an owner-created
-/// document.
+/// Inviting an address with no account is the operator's until the app turns
+/// member invitations on (`MEMBER_INVITATIONS_DISABLED` for any app user,
+/// #6968), so every test that drives a deferred grant shares through the
+/// console client; `testAMemberMayNotInviteAnUnregisteredAddress` pins the
+/// refusal.
 @available(*, deprecated)
 final class InvitationTests: XCTestCase {
     var ctx: TestContext!
@@ -265,12 +266,30 @@ final class InvitationTests: XCTestCase {
 
     // MARK: - Sharing with an address that has no account yet
 
+    /// The document's owner is a member, so a share to an address with no
+    /// account is refused and leaves nothing pending (#6968).
+    func testAMemberMayNotInviteAnUnregisteredAddress() async throws {
+        let email = unregisteredEmail("member-refused")
+        do {
+            _ = try await ownerClient.documents.updatePermissions(
+                documentId: documentId,
+                params: .email(email, permission: "reader")
+            )
+            XCTFail("a member's invitation must be refused while member invitations are off")
+        } catch let error as HttpError {
+            XCTAssertEqual(error.status, 403)
+            XCTAssertEqual(error.serverCode, "MEMBER_INVITATIONS_DISABLED")
+        }
+        let pending = try await ownerClient.documents.listPendingInvitations(documentId: documentId)
+        XCTAssertFalse(pending.contains { $0.email == email })
+    }
+
     /// Ported from JS: "should list document invitations" (with verification).
     /// Shares to an unregistered address, lists the document's pending
     /// invitations, and verifies the entry's email and permission.
     func testListPendingInvitationsVerifyContent() async throws {
-        let appOwner = createTestClient(appId: testApp.appId, token: testApp.ownerJWT)
-        defer { Task { await appOwner.destroy() } }
+        let console = createTestClient(appId: testApp.appId, token: testApp.consoleJWT)
+        defer { Task { await console.destroy() } }
         let ownerDocId = try await ctx.createDocument(
             appId: testApp.appId,
             jwt: testApp.ownerJWT,
@@ -278,7 +297,7 @@ final class InvitationTests: XCTestCase {
         )
         let email = unregisteredEmail("list-content")
 
-        let result = try await appOwner.documents.updatePermissions(
+        let result = try await console.documents.updatePermissions(
             documentId: ownerDocId,
             params: .email(email, permission: "reader")
         )
@@ -286,7 +305,7 @@ final class InvitationTests: XCTestCase {
 
         try await delay(1)
 
-        let pending = try await appOwner.documents.listPendingInvitations(documentId: ownerDocId)
+        let pending = try await console.documents.listPendingInvitations(documentId: ownerDocId)
         let found = pending.first { $0.email == email }
         XCTAssertNotNil(found, "Expected to find a pending invitation for \(email)")
         XCTAssertEqual(found?.permission, .reader)
@@ -297,8 +316,8 @@ final class InvitationTests: XCTestCase {
     /// detail back on the response — the JS test checked email, permission and
     /// invitationId, which live on `PermissionUpdateResult.results`.
     func testDeferredShareResponseFields() async throws {
-        let appOwner = createTestClient(appId: testApp.appId, token: testApp.ownerJWT)
-        defer { Task { await appOwner.destroy() } }
+        let console = createTestClient(appId: testApp.appId, token: testApp.consoleJWT)
+        defer { Task { await console.destroy() } }
         let ownerDocId = try await ctx.createDocument(
             appId: testApp.appId,
             jwt: testApp.ownerJWT,
@@ -306,7 +325,7 @@ final class InvitationTests: XCTestCase {
         )
         let email = unregisteredEmail("response-fields")
 
-        let result = try await appOwner.documents.updatePermissions(
+        let result = try await console.documents.updatePermissions(
             documentId: ownerDocId,
             params: .email(email, permission: "read-write")
         )
@@ -330,8 +349,8 @@ final class InvitationTests: XCTestCase {
     /// Ported from JS: invite to a non-existent email. The share is accepted
     /// and becomes a pending invitation that resolves when the address signs up.
     func testShareWithUnregisteredEmailCreatesPendingInvitation() async throws {
-        let appOwner = createTestClient(appId: testApp.appId, token: testApp.ownerJWT)
-        defer { Task { await appOwner.destroy() } }
+        let console = createTestClient(appId: testApp.appId, token: testApp.consoleJWT)
+        defer { Task { await console.destroy() } }
         let ownerDocId = try await ctx.createDocument(
             appId: testApp.appId,
             jwt: testApp.ownerJWT,
@@ -339,13 +358,13 @@ final class InvitationTests: XCTestCase {
         )
         let email = unregisteredEmail("nonexistent")
 
-        let result = try await appOwner.documents.updatePermissions(
+        let result = try await console.documents.updatePermissions(
             documentId: ownerDocId,
             params: .email(email, permission: "reader")
         )
         XCTAssertTrue(result.success)
 
-        let pending = try await appOwner.documents.listPendingInvitations(documentId: ownerDocId)
+        let pending = try await console.documents.listPendingInvitations(documentId: ownerDocId)
         XCTAssertTrue(
             pending.contains { $0.email == email },
             "An unregistered address should appear in the pending list"
@@ -356,8 +375,8 @@ final class InvitationTests: XCTestCase {
     /// replacement for `getInvitation(documentId:email:)` is
     /// `listPendingInvitations(documentId:)` filtered by email.
     func testGetSpecificPendingInvitation() async throws {
-        let appOwner = createTestClient(appId: testApp.appId, token: testApp.ownerJWT)
-        defer { Task { await appOwner.destroy() } }
+        let console = createTestClient(appId: testApp.appId, token: testApp.consoleJWT)
+        defer { Task { await console.destroy() } }
         let ownerDocId = try await ctx.createDocument(
             appId: testApp.appId,
             jwt: testApp.ownerJWT,
@@ -365,12 +384,12 @@ final class InvitationTests: XCTestCase {
         )
         let email = unregisteredEmail("specific")
 
-        _ = try await appOwner.documents.updatePermissions(
+        _ = try await console.documents.updatePermissions(
             documentId: ownerDocId,
             params: .email(email, permission: "read-write")
         )
 
-        let pending = try await appOwner.documents.listPendingInvitations(documentId: ownerDocId)
+        let pending = try await console.documents.listPendingInvitations(documentId: ownerDocId)
         let invitation = pending.first { $0.email == email }
 
         XCTAssertNotNil(invitation, "Should find the pending invitation")
@@ -382,8 +401,8 @@ final class InvitationTests: XCTestCase {
     /// field the entry declares should be populated, not just email and
     /// permission.
     func testPendingInvitationEntryCarriesExpectedFields() async throws {
-        let appOwner = createTestClient(appId: testApp.appId, token: testApp.ownerJWT)
-        defer { Task { await appOwner.destroy() } }
+        let console = createTestClient(appId: testApp.appId, token: testApp.consoleJWT)
+        defer { Task { await console.destroy() } }
         let ownerDocId = try await ctx.createDocument(
             appId: testApp.appId,
             jwt: testApp.ownerJWT,
@@ -391,12 +410,12 @@ final class InvitationTests: XCTestCase {
         )
         let email = unregisteredEmail("fields")
 
-        _ = try await appOwner.documents.updatePermissions(
+        _ = try await console.documents.updatePermissions(
             documentId: ownerDocId,
             params: .email(email, permission: "reader")
         )
 
-        let pending = try await appOwner.documents.listPendingInvitations(documentId: ownerDocId)
+        let pending = try await console.documents.listPendingInvitations(documentId: ownerDocId)
         let entry = try XCTUnwrap(
             pending.first { $0.email == email },
             "Expected a pending invitation for \(email)"
@@ -405,19 +424,17 @@ final class InvitationTests: XCTestCase {
         XCTAssertFalse(entry.invitationId.isEmpty)
         XCTAssertFalse(entry.createdAt.isEmpty)
         XCTAssertFalse(entry.expiresAt.isEmpty)
-        XCTAssertEqual(entry.grantedBy, testApp.ownerUserId)
+        XCTAssertEqual(entry.grantedBy, testApp.consoleActorId)
     }
 
     // MARK: - Migration path (issue #619/#628): pending-invitations + email-removal
 
     /// Inviting a not-yet-existing email via `updatePermissions` should
     /// create a `DeferredDocumentPermission` that `listPendingInvitations`
-    /// surfaces. Uses the app-owner JWT because deferred grants to
-    /// brand-new emails are admin-gated (MEMBER_INVITATIONS_DISABLED
-    /// fires for plain "member" users).
+    /// surfaces. The console sends it (see the type's doc).
     func testListPendingInvitationsForDeferredEmail() async throws {
-        let appOwner = createTestClient(appId: testApp.appId, token: testApp.ownerJWT)
-        defer { Task { await appOwner.destroy() } }
+        let console = createTestClient(appId: testApp.appId, token: testApp.consoleJWT)
+        defer { Task { await console.destroy() } }
         let ownerDocId = try await ctx.createDocument(
             appId: testApp.appId,
             jwt: testApp.ownerJWT,
@@ -425,12 +442,12 @@ final class InvitationTests: XCTestCase {
         )
 
         let pendingEmail = "pending-\(UUID().uuidString.prefix(8))@test.local".lowercased()
-        _ = try await appOwner.documents.updatePermissions(
+        _ = try await console.documents.updatePermissions(
             documentId: ownerDocId,
             params: .email(pendingEmail, permission: "read-write")
         )
 
-        let pending = try await appOwner.documents.listPendingInvitations(
+        let pending = try await console.documents.listPendingInvitations(
             documentId: ownerDocId
         )
         XCTAssertTrue(
@@ -442,8 +459,8 @@ final class InvitationTests: XCTestCase {
     /// `removePermission(documentId:, email:)` cancels the deferred
     /// grant so the email no longer appears in `listPendingInvitations`.
     func testRemovePermissionByEmailDropsDeferredGrant() async throws {
-        let appOwner = createTestClient(appId: testApp.appId, token: testApp.ownerJWT)
-        defer { Task { await appOwner.destroy() } }
+        let console = createTestClient(appId: testApp.appId, token: testApp.consoleJWT)
+        defer { Task { await console.destroy() } }
         let ownerDocId = try await ctx.createDocument(
             appId: testApp.appId,
             jwt: testApp.ownerJWT,
@@ -451,21 +468,21 @@ final class InvitationTests: XCTestCase {
         )
 
         let pendingEmail = "to-cancel-\(UUID().uuidString.prefix(8))@test.local".lowercased()
-        _ = try await appOwner.documents.updatePermissions(
+        _ = try await console.documents.updatePermissions(
             documentId: ownerDocId,
             params: .email(pendingEmail, permission: "read-write")
         )
-        let before = try await appOwner.documents.listPendingInvitations(
+        let before = try await console.documents.listPendingInvitations(
             documentId: ownerDocId
         )
         XCTAssertTrue(before.contains { $0.email == pendingEmail })
 
-        _ = try await appOwner.documents.removePermission(
+        _ = try await console.documents.removePermission(
             documentId: ownerDocId,
             .email(pendingEmail)
         )
 
-        let after = try await appOwner.documents.listPendingInvitations(
+        let after = try await console.documents.listPendingInvitations(
             documentId: ownerDocId
         )
         XCTAssertFalse(

@@ -1,0 +1,26 @@
+{
+  "name": "collections.addMember.email",
+  "removal": "#7034",
+  "recordedFrom": "local dev",
+  "method": "POST",
+  "path": "/app/<appId>/api/collections/<ulid>/members",
+  "caller": "owner",
+  "request": {
+    "email": "<email>",
+    "role": "viewer",
+    "sendEmail": false
+  },
+  "status": 200,
+  "body": {
+    "status": "pending_signup",
+    "email": "<email>",
+    "role": "viewer",
+    "permission": "reader",
+    "appInvitationCreated": true,
+    "deferredId": "<ulid>",
+    "expiresAt": "<iso>",
+    "collectionId": "<ulid>",
+    "invitationId": "<ulid>",
+    "inviteToken": "<token>"
+  }
+}

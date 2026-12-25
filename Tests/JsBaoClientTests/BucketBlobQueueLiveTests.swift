@@ -23,8 +23,9 @@ final class BucketBlobQueueLiveTests: XCTestCase {
         await ctx?.cleanup()
     }
 
-    private func bucket(_ client: JsBaoClient) async throws -> BlobBucketInfo {
-        try await client.blobBuckets.createBucket(params: CreateBlobBucketParams(
+    /// A bucket the console creates: no app user manages buckets (#6968).
+    private func bucket() async throws -> BlobBucketInfo {
+        try await live.console().blobBuckets.createBucket(params: CreateBlobBucketParams(
             bucketKey: "swift6247q-\(ULID.generate().lowercased())", name: "Swift 6247 queue", ttlTier: .permanent,
             preset: .authenticated
         ))
@@ -46,7 +47,7 @@ final class BucketBlobQueueLiveTests: XCTestCase {
 
     func testAnOfflineUploadIsQueuedServedLocallyAndListedOnceOnline() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner)
+        let info = try await bucket()
         let user = try await ctx.createTestUser(appId: live.app.appId)
         let member = try await live.client("member", models: [], token: user.jwt)
         let blobs = member.blobBuckets.blobs(info.bucketKey)
@@ -77,7 +78,7 @@ final class BucketBlobQueueLiveTests: XCTestCase {
 
     func testAnUploadThatCannotReachTheServerIsQueuedAndCompletedByTheNextClient() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner)
+        let info = try await bucket()
         let user = try await ctx.createTestUser(appId: live.app.appId)
         let path = live.file("restart-\(UUID().uuidString.prefix(6))")
         let bytes = Data("before the restart \(UUID().uuidString)".utf8)

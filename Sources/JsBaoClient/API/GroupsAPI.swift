@@ -24,7 +24,7 @@ public final class GroupsAPI: @unchecked Sendable {
     /// every session's create with a 403 (`FUNCTION_ROUTE_FUNCTION_ONLY`), an
     /// app admin's included.
     /// - Stability: production
-    @available(*, deprecated, message: "A session cannot create a group: create it from a server function or the admin API. Removed by #4718.")
+    @available(*, deprecated, message: "A session cannot create a group: create it from a server function or the admin API. Removed by #7034.")
     public func create(params: CreateGroupParams) async throws -> GroupInfo {
         try await transport.request(method: .post, path: "/groups", body: params)
     }
@@ -51,7 +51,7 @@ public final class GroupsAPI: @unchecked Sendable {
 
     /// Retrieves a single group by its type and ID.
     /// - Stability: production
-    @available(*, deprecated, message: "Groups are addressed by groupId alone: use get(groupId:). Removed by #4718.")
+    @available(*, deprecated, message: "Groups are addressed by groupId alone: use get(groupId:). Removed by #7034.")
     public func get(groupType: String, groupId: String) async throws -> GroupInfo {
         try await transport.request(method: .get, path: Self.path(groupType, groupId))
     }
@@ -65,7 +65,7 @@ public final class GroupsAPI: @unchecked Sendable {
 
     /// Updates a group's name or description, addressed by type and ID.
     /// - Stability: production
-    @available(*, deprecated, message: "Groups are addressed by groupId alone: use update(groupId:params:). Removed by #4718.")
+    @available(*, deprecated, message: "Groups are addressed by groupId alone: use update(groupId:params:). Removed by #7034.")
     public func update(groupType: String, groupId: String, params: UpdateGroupParams) async throws -> GroupInfo {
         try await transport.request(method: .patch, path: Self.path(groupType, groupId), body: params)
     }
@@ -79,7 +79,7 @@ public final class GroupsAPI: @unchecked Sendable {
 
     /// Deletes a group by its type and ID. Returns `{ success }`.
     /// - Stability: production
-    @available(*, deprecated, message: "Groups are addressed by groupId alone: use delete(groupId:). Removed by #4718.")
+    @available(*, deprecated, message: "Groups are addressed by groupId alone: use delete(groupId:). Removed by #7034.")
     public func delete(groupType: String, groupId: String) async throws -> SuccessResult {
         try await transport.request(method: .delete, path: Self.path(groupType, groupId))
     }
@@ -124,7 +124,7 @@ public final class GroupsAPI: @unchecked Sendable {
 
     /// Lists members of a group addressed by type and ID.
     /// - Stability: production
-    @available(*, deprecated, message: "Groups are addressed by groupId alone: use listMembers(groupId:options:include:). Removed by #4718.")
+    @available(*, deprecated, message: "Groups are addressed by groupId alone: use listMembers(groupId:options:include:). Removed by #7034.")
     public func listMembers(groupType: String, groupId: String, options: PaginationOptions? = nil, include: GroupMemberInclude? = nil) async throws -> PaginatedResult<GroupMemberInfo> {
         try await transport.request(
             method: .get,
@@ -150,7 +150,7 @@ public final class GroupsAPI: @unchecked Sendable {
 
     /// Adds a user to a group addressed by type and ID.
     /// - Stability: production
-    @available(*, deprecated, message: "Groups are addressed by groupId alone: use addMember(groupId:params:). Removed by #4718.")
+    @available(*, deprecated, message: "Groups are addressed by groupId alone: use addMember(groupId:params:). Removed by #7034.")
     public func addMember(groupType: String, groupId: String, params: AddGroupMemberParams) async throws -> GroupAddMemberResult {
         try await transport.request(method: .post, path: "\(Self.path(groupType, groupId))/members", body: params)
     }
@@ -179,7 +179,7 @@ public final class GroupsAPI: @unchecked Sendable {
 
     /// Removes a member from a group addressed by type and ID.
     /// - Stability: production
-    @available(*, deprecated, message: "Groups are addressed by groupId alone: use removeMember(groupId:userId:). Removed by #4718.")
+    @available(*, deprecated, message: "Groups are addressed by groupId alone: use removeMember(groupId:userId:). Removed by #7034.")
     public func removeMember(groupType: String, groupId: String, userId: String) async throws -> SuccessResult {
         try await transport.request(
             method: .delete,
@@ -200,7 +200,7 @@ public final class GroupsAPI: @unchecked Sendable {
 
     /// Removes a member by email from a group addressed by type and ID.
     /// - Stability: production
-    @available(*, deprecated, message: "Groups are addressed by groupId alone: use removeMemberByEmail(groupId:email:). Removed by #4718.")
+    @available(*, deprecated, message: "Groups are addressed by groupId alone: use removeMemberByEmail(groupId:email:). Removed by #7034.")
     public func removeMemberByEmail(groupType: String, groupId: String, email: String) async throws -> SuccessResult {
         var query = URLQuery()
         query.append("email", email)
@@ -239,7 +239,7 @@ public final class GroupsAPI: @unchecked Sendable {
 
     /// Lists the documents of a group addressed by type and ID.
     /// - Stability: production
-    @available(*, deprecated, message: "Groups are addressed by groupId alone: use listDocuments(groupId:). Removed by #4718.")
+    @available(*, deprecated, message: "Groups are addressed by groupId alone: use listDocuments(groupId:). Removed by #7034.")
     public func listDocuments(groupType: String, groupId: String) async throws -> [GroupDocumentInfo] {
         try await transport.request(method: .get, path: "\(Self.path(groupType, groupId))/documents")
     }
@@ -254,7 +254,7 @@ public final class GroupsAPI: @unchecked Sendable {
 
     /// Lists the databases of a group addressed by type and ID.
     /// - Stability: production
-    @available(*, deprecated, message: "Groups are addressed by groupId alone: use listDatabases(groupId:). Removed by #4718.")
+    @available(*, deprecated, message: "Groups are addressed by groupId alone: use listDatabases(groupId:). Removed by #7034.")
     public func listDatabases(groupType: String, groupId: String) async throws -> [GroupDatabaseInfo] {
         try await transport.request(method: .get, path: "\(Self.path(groupType, groupId))/databases")
     }
@@ -290,7 +290,7 @@ public final class GroupsAPI: @unchecked Sendable {
 
     /// Lists pending invitations of a group addressed by type and ID.
     /// - Stability: production
-    @available(*, deprecated, message: "Groups are addressed by groupId alone: use listPendingInvitations(groupId:). Removed by #4718.")
+    @available(*, deprecated, message: "Groups are addressed by groupId alone: use listPendingInvitations(groupId:). Removed by #7034.")
     public func listPendingInvitations(groupType: String, groupId: String) async throws -> [PendingGroupInvitationEntry] {
         let response: ItemsEnvelope<PendingGroupInvitationEntry> = try await transport.request(
             method: .get,

@@ -284,7 +284,7 @@ final class RecordLogJsonbConversionHermeticTests: XCTestCase {
 
     // MARK: - Edge: the calls that bring a store to the version first
 
-    func testSetOwnerPurgeAndPurgeAllConvertAVersion2StoreFirst() async throws {
+    func testSetOwnerAndPurgeConvertAVersion2StoreFirst() async throws {
         let owned = try await planted()
         try RecordLogStore.setOwner(host: owned, userId: "user-a")
         XCTAssertEqual(try version(owned), String(RecordLogSchema.storageVersion))
@@ -294,16 +294,6 @@ final class RecordLogJsonbConversionHermeticTests: XCTestCase {
         XCTAssertTrue(try store(purged, "doc-c").purge(force: true).purged)
         XCTAssertEqual(try version(purged), String(RecordLogSchema.storageVersion))
         XCTAssertEqual(try unconverted(purged), 0)
-
-        let reset = try await planted()
-        let trace = try RecordLogStatementTrace.install(on: reset, self)
-        XCTAssertEqual(try RecordLogStore.purgeAll(host: reset), 2, "doc-a's two unsent writes")
-        XCTAssertEqual(try version(reset), String(RecordLogSchema.storageVersion))
-        let statements = trace.statements
-        let converted = statements.indices.filter { statements[$0].hasPrefix(Self.conversion[0]) }
-        let cleared = try XCTUnwrap(statements.firstIndex { $0.hasPrefix("DELETE FROM record_log_rows") })
-        XCTAssertEqual(converted.count, 2, "each document holding rows converted")
-        XCTAssertTrue(converted.allSatisfy { $0 < cleared }, "before the reset clears the tables")
     }
 
     // MARK: - Finding 5136-R2: many documents

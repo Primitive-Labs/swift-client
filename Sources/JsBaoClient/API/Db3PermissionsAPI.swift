@@ -168,25 +168,55 @@ public final class Db3PermissionsAPI: Sendable {
         return try await transport.request(method: .get, path: path("link-access"))
     }
 
-    /// Let any signed-in member of the app who has the db3's id read it, or
-    /// read and write it.
-    /// - Parameter level: `.reader` or `.readWrite`.
-    @discardableResult
+    /// Let any signed-in member of the app who holds the db3's share link
+    /// read it, or read and write it. Turning link access on issues a new
+    /// link, answered as `link`; changing the level of a link that is on
+    /// keeps its link. Members open the db3 with
+    /// `client.db3.useLink(_:)`; the db3's id alone does not admit them.
     ///
     /// Waits first for a pending create of the db3 to commit: throws `.pendingCreate`
     /// offline or after 30 seconds, or the create's refusal (see ``Db3API``).
+    ///
+    /// - Parameter level: `.reader` or `.readWrite`.
+    /// - Throws: `HttpError` 409 `LINK_ACCESS_CONFLICT` when another link
+    ///   change landed while this one was decided: call it again.
     /// - Stability: beta
+    @discardableResult
     public func setLinkAccess(_ level: DocumentLinkAccessLevel) async throws -> LinkAccessResult {
         try await awaitCreate(db3Id)
         return try await transport.request(method: .put, path: path("link-access"), body: ["level": level.rawValue])
     }
 
-    /// Turn link access off; explicit grants are unaffected.
+    /// Replace the db3's share link with a new one, keeping its level: the
+    /// old link stops working at once, every connection to the db3 is
+    /// dropped from sync, and members who hold a grant are re-admitted by it.
+    /// The db3, its grants and its records are unchanged.
+    ///
+    /// ```swift
+    /// let rotated = try await client.db3.permissions(db3Id).rotateLink()
+    /// share(rotated.link)
+    /// ```
+    ///
+    /// Waits first for a pending create of the db3 to commit: throws `.pendingCreate`
+    /// offline or after 30 seconds, or the create's refusal (see ``Db3API``).
+    /// - Throws: `HttpError` 409 `LINK_ACCESS_OFF` while link access is off
+    ///   (turn it on with ``setLinkAccess(_:)``), 409 `LINK_ACCESS_CONFLICT`
+    ///   when another link change landed meanwhile, 403 for a caller who may
+    ///   not manage the link.
+    /// - Stability: beta
     @discardableResult
+    public func rotateLink() async throws -> LinkAccessResult {
+        try await awaitCreate(db3Id)
+        return try await transport.request(method: .post, path: path("link-access/rotate"), body: JSONValue.object([:]))
+    }
+
+    /// Turn link access off and retire the link; explicit grants are
+    /// unaffected. Turning it on again issues a new link.
     ///
     /// Waits first for a pending create of the db3 to commit: throws `.pendingCreate`
     /// offline or after 30 seconds, or the create's refusal (see ``Db3API``).
     /// - Stability: beta
+    @discardableResult
     public func clearLinkAccess() async throws -> LinkAccessResult {
         try await awaitCreate(db3Id)
         return try await transport.request(method: .delete, path: path("link-access"))

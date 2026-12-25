@@ -8,7 +8,7 @@ import XCTest
 /// `primitive-docs/examples/databases/public-access.swift` itself:
 /// `PublicAccessExample.swift` beside this file is a symlink to the corpus
 /// file, so the bytes a developer copies are the bytes this test runs. Called
-/// as an app admin on a new db3, it sets public access, clears it again, and
+/// as the console admin on a member's new db3, it sets public access, clears it again, and
 /// returns `true` (the set changed the db3); the db3 then stores no public
 /// access.
 final class PublicAccessExampleLiveTests: XCTestCase {
@@ -29,17 +29,16 @@ final class PublicAccessExampleLiveTests: XCTestCase {
     }
 
     func testTheCorpusExampleSetsAndClearsPublicAccess() async throws {
-        let admin = try await ctx.createTestUser(appId: live.app.appId, role: "admin")
         let created = try await ctx.appRequest(
-            method: "POST", appId: live.app.appId, path: "/db3", body: ["title": "Example"], jwt: admin.jwt
+            method: "POST", appId: live.app.appId, path: "/db3", body: ["title": "Example"], jwt: live.app.ownerJWT
         )
         let db3Id = try XCTUnwrap(created["id"] as? String)
-        let adminClient = try await live.client("admin", models: [], token: admin.jwt)
+        let console = try await live.console()
 
-        let changed = try await markPublic(client: adminClient, db3Id: db3Id)
+        let changed = try await markPublic(client: console, db3Id: db3Id)
 
         XCTAssertTrue(changed)
-        let shown = try await adminClient.db3.get(db3Id)
+        let shown = try await console.db3.get(db3Id)
         XCTAssertNil(shown.publicAccess)
     }
 }

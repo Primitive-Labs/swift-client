@@ -89,7 +89,7 @@ final class Db3VectorLiveTests: XCTestCase {
         let type = "swift-vec-\(UUID().uuidString.prefix(6).lowercased())"
         let schema = "[models.Note.fields.title]\ntype = \"string\"\n\n[models.Note.fields.f32]\ntype = \"vector\"\ndims = 3\nelement = \"f32\"\n"
         _ = try await ctx.appRequest(
-            method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)", body: ["schema": schema], jwt: live.app.ownerJWT
+            method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)", body: ["schema": schema], jwt: live.app.consoleJWT
         )
         let x = try await live.client("typed", models: [])
         let info = try await x.db3.create(title: "Typed vectors", type: type)

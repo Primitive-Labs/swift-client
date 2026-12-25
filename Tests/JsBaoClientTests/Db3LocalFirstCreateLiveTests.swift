@@ -62,7 +62,7 @@ final class Db3LocalFirstCreateLiveTests: XCTestCase {
 
     private func pushType(_ name: String) async throws {
         _ = try await ctx.appRequest(
-            method: "PUT", appId: live.app.appId, path: "/db3-types/\(name)", body: ["schema": Self.schema], jwt: live.app.ownerJWT
+            method: "PUT", appId: live.app.appId, path: "/db3-types/\(name)", body: ["schema": Self.schema], jwt: live.app.consoleJWT
         )
     }
 

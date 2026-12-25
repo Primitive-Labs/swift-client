@@ -51,6 +51,45 @@ extension TestContext {
     }
 }
 
+/// Create a db3 on `client` and subscribe until its room admits the caller.
+/// The connection worker refuses every document frame from a socket that is
+/// not its latest handshake under the client's connection id (#5092), and a
+/// launch that races two connects can leave the client's live socket one
+/// handshake behind for the rest of the session: each `record.open` is then
+/// answered `DB3_ACCESS_REFUSED`, and a refused subscription stays refused.
+/// So on that refusal this setup step reconnects, which makes the client's
+/// socket the latest handshake, and starts over with a fresh db3, up to
+/// `attempts` times. Any other error is thrown at once. For tests whose
+/// subject is not the room's admission; refusals are proved by the db3
+/// refusal suites.
+func createAdmittedDb3(
+    _ client: JsBaoClient, title: String, attempts: Int = 3,
+    file: StaticString = #filePath, line: UInt = #line
+) async throws -> (id: String, handle: Db3Subscription) {
+    var lastRefusal: Error?
+    for attempt in 0..<max(1, attempts) {
+        if attempt > 0 {
+            await client.wsManager.forceReconnect(origin: .caller)
+            let dropDeadline = Date().addingTimeInterval(2)
+            while client.isConnected, Date() < dropDeadline {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            try await waitForConnection(client: client, timeout: 15)
+        }
+        let created = try await client.db3.create(title: title)
+        try await waitForCreateCommit(client, created.id, file: file, line: line)
+        let handle = try client.db3.subscribe(created.id)
+        do {
+            try await handle.ready()
+            return (created.id, handle)
+        } catch let error as JsBaoError where error.code.rawValue == "DB3_ACCESS_REFUSED" {
+            handle.dispose()
+            lastRefusal = error
+        }
+    }
+    throw lastRefusal ?? TestSetupError("no db3 was admitted")
+}
+
 /// Wait for a create to leave `pendingCreate`. On a timeout the failure names
 /// what the client knows about the commit (its last error, the retry count, the
 /// next attempt, whether networking is allowed and the socket is up), so a
@@ -85,6 +124,7 @@ final class RecordLogLiveApp {
     let app: TestApp
     let directory: String
     private(set) var clients: [JsBaoClient] = []
+    private var consoleClient: JsBaoClient?
 
     init(ctx: TestContext, app: TestApp) throws {
         self.ctx = ctx
@@ -97,12 +137,13 @@ final class RecordLogLiveApp {
     func file(_ name: String) -> String { directory + "/\(name).sqlite" }
 
     func client(
-        _ name: String, models: [PrimitiveSchema], token: String? = nil, file: String? = nil, deviceIndexes: Db3DeviceIndexes = .all
+        _ name: String, models: [PrimitiveSchema], token: String? = nil, file: String? = nil, deviceIndexes: Db3DeviceIndexes = .all,
+        staleWrites: Db3StaleWrites = .resend
     ) async throws -> JsBaoClient {
         let client = createTestClient(
             appId: app.appId, token: token ?? app.ownerJWT,
             storageConfig: .sqlite(directory: file ?? directory + "/\(name)-\(UUID().uuidString.prefix(4)).sqlite"), autoNetwork: true,
-            deviceIndexes: deviceIndexes
+            deviceIndexes: deviceIndexes, staleWrites: staleWrites
         )
         client.registerModels(models)
         clients.append(client)
@@ -110,6 +151,16 @@ final class RecordLogLiveApp {
         try await client.connect()
         try await waitForConnection(client: client, timeout: 10)
         return client
+    }
+
+    /// The app's operator (#6968): a connected client on the console token,
+    /// for what no app user may do (buckets, a db3's sync, app and public
+    /// access, another user's alias or access). One client, made on first use.
+    func console() async throws -> JsBaoClient {
+        if let consoleClient { return consoleClient }
+        let made = try await client("console", models: [], token: app.consoleJWT)
+        consoleClient = made
+        return made
     }
 
     /// A client whose startup stops after binding the user of `token` (the
@@ -199,6 +250,7 @@ final class RecordLogLiveApp {
     func destroy() async {
         for client in clients { await client.destroy() }
         clients = []
+        consoleClient = nil
         try? FileManager.default.removeItem(atPath: directory)
     }
 }

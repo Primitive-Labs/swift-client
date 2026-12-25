@@ -55,6 +55,9 @@ enum CodegenError: Error, CustomStringConvertible {
     case invalidEnforceEnum(model: String, field: String)
     /// A `triggerBefore` that is not `true` or `false` (#6674).
     case invalidTriggerBefore(model: String, field: String)
+    /// A model's `[models.<model>.text_index]` that js-bao's loader refuses
+    /// (#7151); `reason` names the fault.
+    case invalidTextIndex(model: String, reason: String)
     /// A misused `storedAs` (a renamed db3 field's stored name); `message`
     /// is js-bao's `[models.<model>.fields.<field>]: storedAs …` sentence.
     case invalidStoredAs(message: String)
@@ -133,6 +136,8 @@ enum CodegenError: Error, CustomStringConvertible {
             return "[models.\(model).fields.\(field)]: enforce_enum must be true or false"
         case let .invalidTriggerBefore(model, field):
             return "[models.\(model).fields.\(field)]: triggerBefore must be true or false"
+        case let .invalidTextIndex(model, reason):
+            return "[models.\(model).text_index]: \(reason)"
         case let .invalidStoredAs(message):
             return message
         case let .vectorInUniqueConstraint(model, constraint, field):
@@ -152,8 +157,10 @@ enum CodegenError: Error, CustomStringConvertible {
 /// rejects in strict mode is rejected here too, and vice versa.
 private enum KnownKeys {
     static let model: Set<String> = [
-        "fields", "relationships", "unique_constraints", "class_name", "removedFields",
+        "fields", "relationships", "unique_constraints", "class_name", "removedFields", "text_index",
     ]
+    /// A db3 type model's `text_index` table (#7151).
+    static let textIndex: [String] = ["fields", "on", "tokenizer", "prefix", "weights"]
     static let field: Set<String> = [
         "type", "indexed", "unique", "required", "auto_assign",
         "auto_stamp", "max_length", "max_count", "default", "enum",
@@ -470,6 +477,9 @@ enum TomlParser {
             modelName: name, table: table, strict: strict,
             rejectReservedFieldNames: rejectReservedFieldNames, vectors: vectors
         )
+        // A declared text index (#7151) is judged against every declared
+        // field, cleared ones included, and generates nothing.
+        try validateTextIndex(modelName: name, table: table, fields: fields, vectors: vectors)
         // A cleared field is no field of a generated model; a tombstoned
         // name (`removedFields`) is never in `fields`.
         let cleared = Set(fields.filter { $0.value.cleared }.map(\.key))
@@ -519,6 +529,69 @@ enum TomlParser {
             uniqueConstraints: constraints,
             relationships: []
         )
+    }
+
+    /// A model's `[models.<model>.text_index]` (#7151), by js-bao's rules:
+    /// only in a db3 type file; a table of `fields` (a non-empty list of
+    /// distinct declared string fields, not `id`, not cleared), `on`
+    /// (`server`, `device` or `both`), `tokenizer` (`unicode61` or `porter`),
+    /// `prefix` (at most 8 integers from 1 to 32) and `weights` (a positive
+    /// number per covered field), and no other key. Strict or not, as
+    /// js-bao judges it. Nothing is generated from it.
+    private static func validateTextIndex(
+        modelName: String,
+        table: TOMLTable,
+        fields: [String: ParsedField],
+        vectors: Bool
+    ) throws {
+        guard let value = table["text_index"] else { return }
+        let fail = { (reason: String) in CodegenError.invalidTextIndex(model: modelName, reason: reason) }
+        guard vectors else {
+            throw fail("a text index belongs to a db3 type (a schema with a [type] table); a document schema or a database type cannot declare one")
+        }
+        guard let index = value.table else {
+            throw fail("must be a table of { fields, on?, tokenizer?, prefix?, weights? }")
+        }
+        if let unknown = index.keys.sorted().first(where: { !KnownKeys.textIndex.contains($0) }) {
+            throw fail("unknown key \"\(unknown)\". Allowed: \(KnownKeys.textIndex.joined(separator: ", "))")
+        }
+        guard let list = index["fields"]?.array, !list.isEmpty else {
+            throw fail("fields must be a non-empty list of field names")
+        }
+        var covered: [String] = []
+        for item in list {
+            guard let field = item.string, !field.isEmpty else { throw fail("fields must be a non-empty list of field names") }
+            if covered.contains(field) { throw fail("fields names \"\(field)\" twice") }
+            covered.append(field)
+            if field == "id" { throw fail("fields names \"id\": the record's id is not text a text index covers") }
+            guard let declared = fields[field] else { throw fail("fields names \"\(field)\", which the model does not declare") }
+            if declared.cleared { throw fail("fields names \"\(field)\", which the model clears: no read answers it, so no index covers it") }
+            if declared.type != .string {
+                throw fail("fields names \"\(field)\", a \(declared.type.rawValue) field: a text index covers string fields")
+            }
+        }
+        if let on = index["on"], !["server", "device", "both"].contains(on.string ?? "") {
+            throw fail("on must be one of server, device, both")
+        }
+        if let tokenizer = index["tokenizer"], !["unicode61", "porter"].contains(tokenizer.string ?? "") {
+            throw fail("tokenizer must be one of unicode61, porter")
+        }
+        if let prefix = index["prefix"] {
+            let lengths = prefix.array?.map { $0.int }
+            guard let lengths, lengths.count <= 8, lengths.allSatisfy({ ($0 ?? 0) >= 1 && ($0 ?? 0) <= 32 }) else {
+                throw fail("prefix must be at most 8 integers from 1 to 32")
+            }
+        }
+        if let weights = index["weights"] {
+            guard let byField = weights.table else { throw fail("weights must be an object of field: weight") }
+            for field in byField.keys.sorted() {
+                guard covered.contains(field) else {
+                    throw fail("weights.\(field) names a field the index does not cover: \(covered.joined(separator: ", "))")
+                }
+                let weight = byField[field]?.double ?? byField[field]?.int.map(Double.init)
+                guard let weight, weight.isFinite, weight > 0 else { throw fail("weights.\(field) must be a positive number") }
+            }
+        }
     }
 
     /// The #3719 rule over the parsed shapes: the first unique constraint on

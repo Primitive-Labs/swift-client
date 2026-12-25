@@ -211,6 +211,16 @@ public actor AnalyticsQueue {
         ingest(event.asJSONObject(), occurredAt: Date())
     }
 
+    /// Log an event that is `origin`'s, the user signed in when it happened
+    /// (`nil`: nobody). It is dropped when another user, or nobody, is signed
+    /// in by the time it reaches the buffer, and one that happened signed out
+    /// is stamped `UNAUTHENTICATED` whoever signs in meanwhile.
+    func logEvent(_ event: AnalyticsEventInput, origin: String?) {
+        var row = event.asJSONObject()
+        if row["user_ulid"] == nil { row["user_ulid"] = .string(origin ?? Self.unauthenticatedUser) }
+        ingest(row, occurredAt: Date(), onlyFor: origin)
+    }
+
     /// Entry point for a row prepared off the actor (see `prepared(_:)`).
     public func logEvent(_ event: PreparedEvent) {
         ingest(event.row, occurredAt: event.occurredAt)
@@ -221,8 +231,15 @@ public actor AnalyticsQueue {
         ingest(event, occurredAt: Date())
     }
 
-    private func ingest(_ event: [String: JSONValue], occurredAt: Date) {
+    /// `owner`, when given, is the user the event belongs to. They are compared
+    /// after the retire: a change of user between the two reads drops the event
+    /// here or retires it with the buffer at the next entry point.
+    private func ingest(_ event: [String: JSONValue], occurredAt: Date, onlyFor owner: String? = nil) {
         retireIfUserChanged()
+        if let owner, owner != getUserId?() {
+            logger.debug("Dropping an analytics event logged by a user who is no longer signed in")
+            return
+        }
         guard isWithinRateLimit() else {
             logger.debug("Analytics rate limit exceeded, dropping event")
             return

@@ -551,7 +551,14 @@ final class AuthSignOutParityTests: XCTestCase {
         func get<T: Codable>(store: String, key: String) async throws -> StorageRecord<T>? {
             try await inner.get(store: store, key: key)
         }
+        /// Only the JWT record's writes are parked and counted: the
+        /// last-user slot rides the same persistence chain (#7192) but is
+        /// not the record under test.
         func put<T: Codable>(store: String, key: String, value: T, metadata: [String: String]?) async throws {
+            guard key == "session" else {
+                try await inner.put(store: store, key: key, value: value, metadata: metadata)
+                return
+            }
             let park: Bool = lock.withLock {
                 let park = parkNextPut
                 parkNextPut = false

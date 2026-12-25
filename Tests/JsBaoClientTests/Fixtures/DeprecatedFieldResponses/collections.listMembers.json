@@ -1,0 +1,40 @@
+{
+  "name": "collections.listMembers",
+  "removal": "#7034",
+  "recordedFrom": "local dev",
+  "method": "GET",
+  "path": "/app/<appId>/api/collections/<ulid>/members",
+  "caller": "owner",
+  "request": null,
+  "status": 200,
+  "body": {
+    "items": [
+      {
+        "principal": "<ulid>",
+        "userId": "<ulid>",
+        "role": "owner",
+        "permission": "read-write",
+        "addedAt": "<iso>",
+        "addedBy": "<ulid>"
+      },
+      {
+        "principal": "<ulid>",
+        "userId": "<ulid>",
+        "role": "viewer",
+        "permission": "reader",
+        "addedAt": "<iso>",
+        "addedBy": "<ulid>"
+      },
+      {
+        "principal": "group:<ulid>",
+        "groupId": "<ulid>",
+        "groupType": "group",
+        "role": "viewer",
+        "permission": "reader",
+        "addedAt": "<iso>",
+        "addedBy": "<ulid>"
+      }
+    ],
+    "hasMore": false
+  }
+}

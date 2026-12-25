@@ -24,8 +24,9 @@ final class BucketBlobsLiveTests: XCTestCase {
         await ctx?.cleanup()
     }
 
-    private func bucket(_ client: JsBaoClient, _ preset: BlobBucketPreset) async throws -> BlobBucketInfo {
-        try await client.blobBuckets.createBucket(params: CreateBlobBucketParams(
+    /// A bucket the console creates: no app user manages buckets (#6968).
+    private func bucket(_ preset: BlobBucketPreset, in app: RecordLogLiveApp? = nil) async throws -> BlobBucketInfo {
+        try await (app ?? live).console().blobBuckets.createBucket(params: CreateBlobBucketParams(
             bucketKey: "swift6247-\(ULID.generate().lowercased())", name: "Swift 6247", ttlTier: .permanent, preset: preset
         ))
     }
@@ -45,7 +46,7 @@ final class BucketBlobsLiveTests: XCTestCase {
 
     func testEveryMethodAnswersForAMemberOfAnAuthenticatedBucket() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .authenticated)
+        let info = try await bucket(.authenticated)
         let (user, client) = try await member()
         let blobs = client.blobBuckets.blobs(info.bucketKey)
         XCTAssertEqual(blobs.bucket, info.bucketKey)
@@ -81,7 +82,7 @@ final class BucketBlobsLiveTests: XCTestCase {
         XCTAssertEqual(stored.items.filter { $0.blobId == chosen }.count, 1, "one object stored")
 
         // 5: three blobs page as two and one; get answers the ten fields.
-        let paged = try await bucket(owner, .authenticated)
+        let paged = try await bucket(.authenticated)
         let pagedBlobs = client.blobBuckets.blobs(paged.bucketId)
         for n in 1...3 { _ = try await pagedBlobs.upload(data: Data("page \(n)".utf8)) }
         let firstPage = try await pagedBlobs.list(limit: 2)
@@ -176,9 +177,8 @@ final class BucketBlobsLiveTests: XCTestCase {
     // MARK: - Behavior 37
 
     func testAMemberOfAnAdminOnlyBucketIsRefusedByEveryMethod() async throws {
-        let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .adminOnly)
-        let stored = try await owner.blobBuckets.blobs(info.bucketId).upload(data: Data("admin".utf8))
+        let info = try await bucket(.adminOnly)
+        let stored = try await live.console().blobBuckets.blobs(info.bucketId).upload(data: Data("admin".utf8))
         let (_, client) = try await member()
         let blobs = client.blobBuckets.blobs(info.bucketKey)
         let chosen = ULID.generate()
@@ -208,7 +208,7 @@ final class BucketBlobsLiveTests: XCTestCase {
         let otherApp = try RecordLogLiveApp(ctx: ctx, app: try await ctx.createTestApp(name: "swift-bucket-blobs-6247-b"))
         do {
             let otherOwner = try await otherApp.client("owner-b", models: [])
-            let info = try await bucket(otherOwner, .authenticated)
+            let info = try await bucket(.authenticated, in: otherApp)
             let stored = try await otherOwner.blobBuckets.blobs(info.bucketId).upload(data: Data("in app B".utf8))
             let owner = try await live.client("owner", models: [])
             let blobs = owner.blobBuckets.blobs(info.bucketKey)

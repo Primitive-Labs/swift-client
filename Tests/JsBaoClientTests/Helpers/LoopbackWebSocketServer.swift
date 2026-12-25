@@ -79,7 +79,7 @@ final class LoopbackWebSocketServer: @unchecked Sendable {
             wsOptions.autoReplyPing = true
             params.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
         }
-        listener = try NWListener(using: params, on: .any)
+        listener = try NWListener.loopbackOnly(using: params)
     }
 
     /// Starts the listener and blocks until it is ready (bounded), returning the

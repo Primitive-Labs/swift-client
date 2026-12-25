@@ -1,0 +1,30 @@
+{
+  "name": "groups.list",
+  "removal": "#7034",
+  "recordedFrom": "local dev",
+  "method": "GET",
+  "path": "/app/<appId>/api/groups",
+  "caller": "member",
+  "request": null,
+  "status": 200,
+  "body": {
+    "items": [
+      {
+        "appId": "<appId>",
+        "groupType": "group",
+        "groupId": "<ulid>",
+        "name": "Fields Team",
+        "description": "Deprecated fields",
+        "memberCount": 2,
+        "custodian": "user:<ulid>",
+        "settings": {
+          "memberList": "members"
+        },
+        "createdAt": "<iso>",
+        "createdBy": "<ulid>",
+        "modifiedAt": "<iso>"
+      }
+    ],
+    "hasMore": false
+  }
+}

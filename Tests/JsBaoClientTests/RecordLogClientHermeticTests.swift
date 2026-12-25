@@ -5,7 +5,7 @@ import JsBaoSQLite
 
 /// The client's format-3 front door without a server: the storage refusal,
 /// how frames are classified, the existing format-mismatch arm, and the store
-/// reset when another user signs in (intent decision 18). Clients run over a
+/// kept for its user when another user signs in (#7212). Clients run over a
 /// temporary `.sqlite` directory with `autoNetwork: false`; creates are
 /// intercepted so nothing is posted.
 @available(*, deprecated)
@@ -33,7 +33,9 @@ final class RecordLogClientHermeticTests: XCTestCase {
 
     private func makeClient(user: String?, storage: StorageConfig) async -> JsBaoClient {
         let client = JsBaoClient(options: JsBaoClientOptions(
-            apiUrl: TestConfig.httpUrl,
+            // No server answers here: a live one would refuse the test token,
+            // and the refresh's sign-out would unbind the db3s mid-test.
+            apiUrl: "http://127.0.0.1:1",
             wsUrl: "ws://127.0.0.1:1",
             appId: "record-log-client-test-app",
             token: user.map { makeTestJwt(userId: $0) },
@@ -143,8 +145,15 @@ final class RecordLogClientHermeticTests: XCTestCase {
 
     // MARK: - Edge 52 and the hermetic half of edge 51: the principal
 
-    func testTheStoreIsKeptForTheSameUserAndResetWithoutAnEventForAnother() async throws {
+    /// The file `user`'s record-log store lives in beside the app file at `path` (#7212).
+    private func storePath(_ path: String, _ user: String) -> String {
+        let hex = hashSHA256(Data(user.utf8)).map { String(format: "%02x", $0) }.joined()
+        return path + ".record-log." + hex.prefix(32) + ".sqlite"
+    }
+
+    func testTheStoreIsKeptForTheSameUserAndForAnotherWithoutAnEvent() async throws {
         let path = newDatabasePath()
+        let storeA = storePath(path, "user-a")
         let client = await makeClient(user: "user-a", storage: .sqlite(directory: path))
         defer { Task { await client.destroy() } }
         let refusals = LockedBox(0)
@@ -157,35 +166,36 @@ final class RecordLogClientHermeticTests: XCTestCase {
         let writerA = try XCTUnwrap(client.recordLogBinding(documentId)?.writer)
         _ = try XCTUnwrap(client.sharedModel("Note")?.member(docId: documentId)).create(id: "n1", values: ["title": .string("by a")])
         try client.recordLogBinding(documentId)?.store.flush()
-        XCTAssertEqual(try owner(path), "user-a", "the owner is written at the first bind under a known user")
+        XCTAssertEqual(try owner(storeA), "user-a", "the owner is written in the user's own store at the first bind")
 
         // A logout without wipeLocal and a sign-in as the same user keep everything.
         try await client.logout()
         XCTAssertFalse(client.isRecordLogDocument(documentId), "the logout closed the document")
         client.updateToken(makeTestJwt(userId: "user-a"))
         await client.rebindUserScopedStorage()
-        XCTAssertEqual(try count(path, "SELECT COUNT(*) AS n FROM record_log_pending"), 1, "the same user keeps the unsent write")
+        XCTAssertEqual(try count(storeA, "SELECT COUNT(*) AS n FROM record_log_pending"), 1, "the same user keeps the unsent write")
         try await openLocally(client, documentId)
         XCTAssertEqual(try client.recordLogBinding(documentId)?.store.pendingOf(writerA).count, 1)
         XCTAssertNotNil(try XCTUnwrap(client.sharedModel("Note")?.member(docId: documentId)).find(id: "n1"))
 
-        // Another user: the store is reset, with no refusal event for user A's writes.
+        // Another user: user A's store is kept for their next sign-in, with no refusal event.
         try await client.logout()
         client.updateToken(makeTestJwt(userId: "user-b"))
         await client.rebindUserScopedStorage()
-        XCTAssertEqual(try count(path, "SELECT COUNT(*) AS n FROM record_log_pending"), 0)
-        XCTAssertEqual(try count(path, "SELECT COUNT(*) AS n FROM record_log_view"), 0)
-        XCTAssertEqual(try count(path, "SELECT COUNT(*) AS n FROM record_log_writers"), 0)
-        XCTAssertEqual(try owner(path), "user-b")
+        XCTAssertEqual(try count(storeA, "SELECT COUNT(*) AS n FROM record_log_pending"), 1)
+        XCTAssertEqual(try count(storeA, "SELECT COUNT(*) AS n FROM record_log_view"), 1)
+        XCTAssertEqual(try count(storeA, "SELECT COUNT(*) AS n FROM record_log_writers"), 1)
+        XCTAssertEqual(try owner(storeA), "user-a")
         XCTAssertEqual(refusals.value, 0, "user A's writes are theirs; nothing is handed to user B")
     }
 
-    /// 4309-C2-08: a reset that cannot complete (here a trigger refuses the
-    /// reset's deletes, while every other write still succeeds) leaves nothing
-    /// of user A's store bindable for user B; once it can complete, the next
-    /// bind resets it first.
-    func testAResetThatCannotCompleteLeavesTheStoreUnbindableUntilItDoes() async throws {
+    /// 4309-C2-08, now for a switch (#7212): user B's store that cannot be
+    /// opened (a directory stands where its file goes) leaves nothing bindable
+    /// for user B and nothing of user A's removed; once it can be opened, the
+    /// next bind opens B's own store.
+    func testASwitchThatCannotOpenTheNewUsersStoreLeavesNothingBoundUntilItCan() async throws {
         let path = newDatabasePath()
+        let storeA = storePath(path, "user-a")
         let client = await makeClient(user: "user-a", storage: .sqlite(directory: path))
         defer { Task { await client.destroy() } }
         let documentId = try await createFormatThree(client)
@@ -194,31 +204,31 @@ final class RecordLogClientHermeticTests: XCTestCase {
         try client.recordLogBinding(documentId)?.store.flush()
         try await client.logout()
 
-        try execute(path, """
-            CREATE TRIGGER refuse_reset BEFORE DELETE ON record_log_pending
-            BEGIN SELECT RAISE(ABORT, 'the reset cannot complete'); END
-            """)
+        let storeB = storePath(path, "user-b")
+        try FileManager.default.createDirectory(atPath: storeB, withIntermediateDirectories: true)
         // The sign-in rebinds the storage itself; this waits for it.
         client.updateToken(makeTestJwt(userId: "user-b"))
         await client.rebindUserScopedStorage()
-        XCTAssertEqual(try owner(path), "user-a", "the reset could not run")
+        XCTAssertEqual(try owner(storeA), "user-a")
         do {
             _ = try await client.bindRecordLogDocument(documentId)
             XCTFail("user A's store must not be bound for user B")
         } catch {}
         XCTAssertNil(client.recordLogBinding(documentId))
         XCTAssertFalse(client.isRecordLogDocument(documentId))
-        XCTAssertEqual(try count(path, "SELECT COUNT(*) AS n FROM record_log_pending"), 1, "nothing of it was sent or removed")
+        XCTAssertEqual(try count(storeA, "SELECT COUNT(*) AS n FROM record_log_pending"), 1, "nothing of it was sent or removed")
 
-        try execute(path, "DROP TRIGGER refuse_reset")
+        try FileManager.default.removeItem(atPath: storeB)
         let binding = try await client.bindRecordLogDocument(documentId)
-        XCTAssertEqual(try owner(path), "user-b", "the bind reset the store first")
-        XCTAssertEqual(try count(path, "SELECT COUNT(*) AS n FROM record_log_pending"), 0, "user A's write is gone")
+        XCTAssertEqual(try owner(storeB), "user-b", "the bind opened user B's own store")
+        XCTAssertEqual(try owner(storeA), "user-a")
+        XCTAssertEqual(try count(storeA, "SELECT COUNT(*) AS n FROM record_log_pending"), 1, "user A's write is kept")
         XCTAssertNil(try binding.store.read(model: "Note", id: "n1"))
     }
 
-    func testABindWhileSignedOutComparesNothingAndARelaunchAsAnotherUserResets() async throws {
+    func testARelaunchKeepsTheUsersStoreAndARelaunchAsAnotherUserKeepsItToo() async throws {
         let path = newDatabasePath()
+        let storeA = storePath(path, "user-a")
         var documentId = ""
         do {
             let a = await makeClient(user: "user-a", storage: .sqlite(directory: path))
@@ -228,24 +238,18 @@ final class RecordLogClientHermeticTests: XCTestCase {
             try a.recordLogBinding(documentId)?.store.flush()
             await a.destroy()
         }
-        // An offline relaunch before the token is back: nothing compared, nothing reset.
-        do {
-            let signedOut = await makeClient(user: nil, storage: .sqlite(directory: path))
-            XCTAssertEqual(try count(path, "SELECT COUNT(*) AS n FROM record_log_pending"), 1)
-            XCTAssertEqual(try owner(path), "user-a")
-            await signedOut.destroy()
-        }
         // The same user relaunching keeps it.
         do {
             let same = await makeClient(user: "user-a", storage: .sqlite(directory: path))
-            XCTAssertEqual(try count(path, "SELECT COUNT(*) AS n FROM record_log_pending"), 1)
+            XCTAssertEqual(try count(storeA, "SELECT COUNT(*) AS n FROM record_log_pending"), 1)
             await same.destroy()
         }
-        // Another user relaunching over the same directory resets it.
+        // Another user relaunching over the same directory keeps it too.
         let other = await makeClient(user: "user-b", storage: .sqlite(directory: path))
         defer { Task { await other.destroy() } }
-        XCTAssertEqual(try count(path, "SELECT COUNT(*) AS n FROM record_log_pending"), 0)
-        XCTAssertEqual(try owner(path), "user-b")
+        _ = try await other.bindRecordLogDocument(documentId)
+        XCTAssertEqual(try count(storeA, "SELECT COUNT(*) AS n FROM record_log_pending"), 1)
+        XCTAssertEqual(try owner(storeA), "user-a")
     }
     // MARK: - Behavior 31: a wiping logout
 
@@ -267,9 +271,7 @@ final class RecordLogClientHermeticTests: XCTestCase {
         XCTAssertEqual(refusals.value.count, 1, "one event for the unsent write")
         XCTAssertEqual(refusals.value.first?.error.code, .documentStorePurged)
         XCTAssertEqual(refusals.value.first?.writes?.map(\.recordId), ["n1"])
-        for table in RecordLogSchema.clientTables {
-            XCTAssertEqual(try count(path, "SELECT COUNT(*) AS n FROM \(table) WHERE doc_id = '\(documentId)'"), 0, table)
-        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storePath(path, "user-a")), "the user's store is deleted")
     }
 
     // MARK: - Behavior 29: an offline open with no format
@@ -348,7 +350,7 @@ final class RecordLogClientHermeticTests: XCTestCase {
         }
 
         await client.releaseRecordLogSession(documentId)
-        XCTAssertEqual(try count(path, "SELECT COUNT(*) AS n FROM record_log_pending"), 1, "the open group committed")
+        XCTAssertEqual(try count(storePath(path, "user-a"), "SELECT COUNT(*) AS n FROM record_log_pending"), 1, "the open group committed")
         proceed.signal()
         let deadline = Date().addingTimeInterval(5)
         while outcome.value == nil && Date() < deadline { try? await Task.sleep(nanoseconds: 5_000_000) }

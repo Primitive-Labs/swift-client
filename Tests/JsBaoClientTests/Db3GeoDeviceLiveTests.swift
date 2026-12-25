@@ -17,10 +17,10 @@ struct Db3GeoLiveDb3 {
     static func make(_ ctx: TestContext, _ live: RecordLogLiveApp, index on: Db3IndexPlacement? = .both) async throws -> Db3GeoLiveDb3 {
         let app = live.app
         let type = "swift-geo-6589-\(UUID().uuidString.prefix(6).lowercased())"
-        _ = try await ctx.appRequest(method: "PUT", appId: app.appId, path: "/db3-types/\(type)", body: ["schema": schema], jwt: app.ownerJWT)
+        _ = try await ctx.appRequest(method: "PUT", appId: app.appId, path: "/db3-types/\(type)", body: ["schema": schema], jwt: app.consoleJWT)
         let created = try await ctx.appRequest(method: "POST", appId: app.appId, path: "/documents", body: ["title": "Places", "documentFormat": 3], jwt: app.ownerJWT)
         let id = try XCTUnwrap(created["documentId"] as? String)
-        _ = try await ctx.appRequest(method: "PUT", appId: app.appId, path: "/db3/\(id)/type", body: ["type": type], jwt: app.ownerJWT)
+        _ = try await ctx.appRequest(method: "PUT", appId: app.appId, path: "/db3/\(id)/type", body: ["type": type], jwt: app.consoleJWT)
         if let on {
             _ = try await ctx.appRequest(
                 method: "POST", appId: app.appId, path: "/db3/\(id)/indexes", body: ["model": "Place", "field": "at", "kind": "geo", "on": on.rawValue],
@@ -240,7 +240,8 @@ final class Db3GeoDeviceSyncPathsLiveTests: XCTestCase {
     func testTheGeoIndexEqualsARebuildAfterEverySyncPathAndItsSkippedTheServers() async throws {
         let db3 = try await Db3GeoLiveDb3.make(ctx, live)
         let file = live.file("x")
-        var x = try await live.client("x", models: [], file: file)
+        // The staged replacement's pending create is handed back past the floor, as `staleWrites: .refuse` keeps it (#6918).
+        var x = try await live.client("x", models: [], file: file, staleWrites: .refuse)
         try await x.db3.subscribe(db3.id).ready()
         _ = try await db3.built(x)
         let load = db3.http
@@ -308,7 +309,7 @@ final class Db3GeoDeviceSyncPathsLiveTests: XCTestCase {
 
         // A restart over the same file.
         await x.destroy()
-        x = try await live.client("x-again", models: [], file: file)
+        x = try await live.client("x-again", models: [], file: file, staleWrites: .refuse)
         try await x.db3.subscribe(db3.id).ready()
         try await check("restart", x)
     }

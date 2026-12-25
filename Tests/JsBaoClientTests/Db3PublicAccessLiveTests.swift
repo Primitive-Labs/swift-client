@@ -4,10 +4,10 @@ import XCTest
 /// #5842 behavior 21 (live half) — public access from the Swift client against
 /// the dev server, project `public-access` phase 3 (intent criteria 5 and 16).
 ///
-/// An app admin's `client.db3.permissions(id).setPublicAccess(.reader)` and
-/// `(nil)` set and clear public access on a member's db3, and `client.db3.get`
-/// carries the stored value for the admin while it is set. The db3's own owner,
-/// a member who is not an app admin, is refused 403.
+/// The console admin's `client.db3.permissions(id).setPublicAccess(.reader)`
+/// and `(nil)` set and clear public access on a member's db3, and
+/// `client.db3.get` carries the stored value for the console while it is set.
+/// The db3's own owner is refused 403, as every app user is (#6968).
 final class Db3PublicAccessLiveTests: XCTestCase {
 
     private var ctx: TestContext!
@@ -25,25 +25,24 @@ final class Db3PublicAccessLiveTests: XCTestCase {
         await ctx?.cleanup()
     }
 
-    func testAnAppAdminSetsAndClearsAndAMemberIsRefused() async throws {
+    func testTheConsoleSetsAndClearsAndAMemberIsRefused() async throws {
         let alice = try await ctx.createTestUser(appId: live.app.appId)
-        let admin = try await ctx.createTestUser(appId: live.app.appId, role: "admin")
         let created = try await ctx.appRequest(
             method: "POST", appId: live.app.appId, path: "/db3", body: ["title": "Public?"], jwt: alice.jwt
         )
         let db3Id = try XCTUnwrap(created["id"] as? String)
 
-        let adminClient = try await live.client("admin", models: [], token: admin.jwt)
-        let set = try await adminClient.db3.permissions(db3Id).setPublicAccess(.reader)
+        let console = try await live.console()
+        let set = try await console.db3.permissions(db3Id).setPublicAccess(.reader)
         XCTAssertEqual(set, Db3PublicAccessChange(id: db3Id, level: .reader, changed: true, signedOutAccess: false))
-        let shown = try await adminClient.db3.get(db3Id)
+        let shown = try await console.db3.get(db3Id)
         XCTAssertEqual(shown.publicAccess, .reader)
-        XCTAssertEqual(shown.publicAccessUpdatedBy, admin.userId)
+        XCTAssertEqual(shown.publicAccessUpdatedBy, live.app.consoleActorId)
         XCTAssertNotNil(shown.publicAccessUpdatedAt)
 
-        let cleared = try await adminClient.db3.permissions(db3Id).setPublicAccess(nil)
+        let cleared = try await console.db3.permissions(db3Id).setPublicAccess(nil)
         XCTAssertEqual(cleared, Db3PublicAccessChange(id: db3Id, level: nil, changed: true, signedOutAccess: false))
-        let hidden = try await adminClient.db3.get(db3Id)
+        let hidden = try await console.db3.get(db3Id)
         XCTAssertNil(hidden.publicAccess)
 
         let owner = try await live.client("alice", models: [], token: alice.jwt)

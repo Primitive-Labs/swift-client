@@ -165,7 +165,7 @@ final class OversizeOutboundConcurrencyHermeticTests: XCTestCase {
         var uploaded: [String: Int] { lock.withLock { _uploaded } }
 
         init() throws {
-            listener = try NWListener(using: .tcp, on: .any)
+            listener = try NWListener.loopbackOnly()
         }
 
         func start() throws -> URL {

@@ -73,7 +73,7 @@ final class RecordLogSessionHermeticTests: XCTestCase {
     private func makeFixture(
         provider existing: SQLiteStorageProvider? = nil, documentId: String = "doc-1", clientId: String = "client-1",
         declarations: @escaping @Sendable () -> [String: JSONValue] = { RecordLogSessionHermeticTests.noteDeclarations },
-        history: RecordLogWriterHistory = RecordLogWriterHistory()
+        history: RecordLogWriterHistory = RecordLogWriterHistory(), staleWrites: Db3StaleWrites = .resend
     ) async throws -> Fixture {
         let provider: SQLiteStorageProvider
         if let existing { provider = existing } else { provider = try await makeProvider() }
@@ -93,7 +93,8 @@ final class RecordLogSessionHermeticTests: XCTestCase {
                 connection: { connection },
                 declarations: declarations,
                 synced: { _ in synced.withValue { $0 += 1 } },
-                syncFailed: { _, reason in failed.withValue { $0.append(reason) } }
+                syncFailed: { _, reason in failed.withValue { $0.append(reason) } },
+                staleWrites: { staleWrites }
             ),
             timings: Self.timings, logger: Logger(level: .none), history: history
         )
@@ -814,7 +815,8 @@ final class RecordLogSessionHermeticTests: XCTestCase {
     }
 
     func testARefusalOfAnEntrySentAheadDuringTheCatchUpIsAppliedAfterIt() async throws {
-        let fixture = try await makeFixture()
+        // The hand-back as clients before re-sending made it (#6918): this client refuses stale saves.
+        let fixture = try await makeFixture(staleWrites: .refuse)
         let binding = fixture.binding
         for id in ["r1", "r2", "r3"] { try write(binding, id) }
         await fixture.session.start()
@@ -850,7 +852,8 @@ final class RecordLogSessionHermeticTests: XCTestCase {
     }
 
     func testAHandBackTheRoomMayNotHaveHeardKeepsTheResumeDeclareEntriesOrder() async throws {
-        let fixture = try await makeFixture()
+        // The hand-back as clients before re-sending made it (#6918): this client refuses stale saves.
+        let fixture = try await makeFixture(staleWrites: .refuse)
         let binding = fixture.binding
         await fixture.session.start()
         await fixture.session.receive(opened())

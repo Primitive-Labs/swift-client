@@ -19,7 +19,7 @@ final class RecordLogStorageVersionHermeticTests: XCTestCase {
 
     /// The record-log tables as the build before #4700 created them,
     /// statement for statement (`RecordLogSchema.ddl` at 5d6a8a334).
-    private static let version1DDL: [String] = [
+    static let version1DDL: [String] = [
         """
         CREATE TABLE IF NOT EXISTS record_log_rows (
           doc_id TEXT NOT NULL,
@@ -383,20 +383,6 @@ final class RecordLogStorageVersionHermeticTests: XCTestCase {
 
     // MARK: - Finding 4700-I2: a purge of a store from before the view path
 
-    /// An owner change resets the store before any binding migrated it: the
-    /// reset clears every current table, `record_log_indexes` among them, so
-    /// the store is brought to the version first.
-    func testAnOwnerChangeResetsAStoreFromBeforeTheViewPath() async throws {
-        let provider = try await version1Store()
-        try provider.withConnection { try $0.execute("INSERT INTO record_log_owner (user_id) VALUES ('user-a')", []) }
-
-        XCTAssertEqual(try RecordLogStore.purgeAll(host: provider), 1, "the one unsent write is dropped")
-        try RecordLogStore.setOwner(host: provider, userId: "user-b")
-        try assertRetired(provider)
-        XCTAssertEqual(try RecordLogStore.owner(host: provider), "user-b")
-        XCTAssertEqual(try records(provider).values.map(\.count), [0, 0, 0, 0, 0, 0], "every document's rows are gone")
-    }
-
     /// Purging a document no binding opened since the upgrade.
     func testPurgingAnUnopenedDocumentOfAStoreFromBeforeTheViewPath() async throws {
         let provider = try await version1Store()
@@ -410,7 +396,6 @@ final class RecordLogStorageVersionHermeticTests: XCTestCase {
     /// A database that never held a record-log table stays without one.
     func testPurgingAStoreWithNoRecordLogTablesCreatesNone() async throws {
         let provider = try await provider()
-        XCTAssertEqual(try RecordLogStore.purgeAll(host: provider), 0)
         XCTAssertTrue(try store(provider).purge(force: true).nothingStored)
         XCTAssertEqual(try names(provider, "table").filter { $0.hasPrefix("record_log_") }, [])
     }

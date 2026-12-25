@@ -77,7 +77,8 @@ final class RecordLogSegmentReceiptLiveTests: XCTestCase {
     }
 
     func testACursorBelowTheFloorTakesTheSegmentItsCorrectionsAndThePagesAfterCAndAnOwnCreateIsHandedBack() async throws {
-        let x = try await live.client("x", models: [Self.note])
+        // The hand-back as clients before re-sending made it (#6918): x refuses stale saves.
+        let x = try await live.client("x", models: [Self.note], staleWrites: .refuse)
         let documentId = try await live.createDocument(x)
         try await live.open(x, documentId)
         await x.goOffline()

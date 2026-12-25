@@ -1,0 +1,27 @@
+{
+  "name": "groups.transfer",
+  "removal": "#7034",
+  "recordedFrom": "local dev",
+  "method": "POST",
+  "path": "/app/<appId>/api/groups/<ulid>/transfer",
+  "caller": "member",
+  "request": {
+    "to": "user:<ulid>"
+  },
+  "status": 200,
+  "body": {
+    "appId": "<appId>",
+    "groupType": "group",
+    "groupId": "<ulid>",
+    "name": "Fields Team Renamed",
+    "description": "Deprecated fields",
+    "memberCount": 2,
+    "custodian": "user:<ulid>",
+    "settings": {
+      "memberList": "members"
+    },
+    "createdAt": "<iso>",
+    "createdBy": "<ulid>",
+    "modifiedAt": "<iso>"
+  }
+}

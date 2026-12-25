@@ -93,13 +93,14 @@ public struct QueryTranslator {
     static func translateView(
         _ filter: DocumentFilter, table: String = "record_log_view", memberIndexTable: ((String) -> String?)? = nil,
         textIndex: ViewTextIndex? = nil, vectorIndex: RecordLogNearSearch.Read? = nil, model: String? = nil,
-        geo: RecordLogGeoRead? = nil
+        geo: RecordLogGeoRead? = nil, condition: Bool = false
     ) throws -> (String, [Any]) {
         let translation = geo.map { GeoTranslation(read: $0, model: model ?? "the model") }
         let (clause, params) = try translate(
             filter, stringsetFields: [], stringFields: nil, fieldTypes: nil, tableName: nil, viewTable: table,
             memberIndexTable: memberIndexTable,
-            search: ViewSearch(index: textIndex, vector: vectorIndex, model: model ?? "the model", nested: false, geo: translation)
+            search: ViewSearch(index: textIndex, vector: vectorIndex, model: model ?? "the model", nested: false, geo: translation),
+            condition: condition
         )
         guard let translation else { return (clause, params) }
         return (clause, try translation.settle(params, table: table))
@@ -136,7 +137,8 @@ public struct QueryTranslator {
         tableName: String?,
         viewTable: String?,
         memberIndexTable: ((String) -> String?)? = nil,
-        search: ViewSearch? = nil
+        search: ViewSearch? = nil,
+        condition: Bool = false
     ) throws -> (String, [Any]) {
         var conditions: [String] = []
         var params: [Any] = []
@@ -174,14 +176,14 @@ public struct QueryTranslator {
                 conditions.append("\(viewTable).rowid IN (SELECT rowid FROM (\(rows.sql)))")
                 params.append(contentsOf: rows.params)
             } else if key == "$and", let arr = subFilters(value) {
-                let sub = try arr.map { try translate($0, stringsetFields: stringsetFields, stringFields: stringFields, fieldTypes: fieldTypes, tableName: tableName, viewTable: viewTable, memberIndexTable: memberIndexTable, search: branch) }
+                let sub = try arr.map { try translate($0, stringsetFields: stringsetFields, stringFields: stringFields, fieldTypes: fieldTypes, tableName: tableName, viewTable: viewTable, memberIndexTable: memberIndexTable, search: branch, condition: condition) }
                 let joined = sub.map { "(\($0.0))" }.joined(separator: " AND ")
                 if !joined.isEmpty {
                     conditions.append("(\(joined))")
                     for s in sub { params.append(contentsOf: s.1) }
                 }
             } else if key == "$or", let arr = subFilters(value) {
-                let sub = try arr.map { try translate($0, stringsetFields: stringsetFields, stringFields: stringFields, fieldTypes: fieldTypes, tableName: tableName, viewTable: viewTable, memberIndexTable: memberIndexTable, search: branch) }
+                let sub = try arr.map { try translate($0, stringsetFields: stringsetFields, stringFields: stringFields, fieldTypes: fieldTypes, tableName: tableName, viewTable: viewTable, memberIndexTable: memberIndexTable, search: branch, condition: condition) }
                 let joined = sub.map { "(\($0.0))" }.joined(separator: " OR ")
                 if !joined.isEmpty {
                     conditions.append("(\(joined))")
@@ -225,7 +227,8 @@ public struct QueryTranslator {
                         fieldTypes: fieldTypes,
                         tableName: tableName,
                         viewTable: viewTable,
-                        memberIndexTable: memberIndexTable
+                        memberIndexTable: memberIndexTable,
+                        condition: condition
                     ) {
                         conditions.append(cond)
                         params.append(contentsOf: p)
@@ -278,11 +281,13 @@ public struct QueryTranslator {
         fieldTypes: [String: String]? = nil,
         tableName: String? = nil,
         viewTable: String? = nil,
-        memberIndexTable: ((String) -> String?)? = nil
+        memberIndexTable: ((String) -> String?)? = nil,
+        condition inCondition: Bool = false
     ) throws -> (String, [Any])? {
         let col = try viewTable == nil ? quoted(field) : viewField(field)
         if let viewTable, let condition = try viewOperator(
-            field: field, op: op, value: value, column: col, table: viewTable, memberIndexTable: memberIndexTable
+            field: field, op: op, value: value, column: col, table: viewTable, memberIndexTable: memberIndexTable,
+            condition: inCondition
         ) {
             return condition
         }
@@ -897,10 +902,20 @@ public struct QueryTranslator {
     /// The operators whose view-mode SQL differs from the column mode's, or
     /// that exist in the view mode only; `nil` for the shared ones. An
     /// operator the grammar lacks throws rather than matching nothing.
+    ///
+    /// With `condition` (a write condition, never a query), `$eq` with a point
+    /// compares the stored point's `lat` and `lng`, and `$eqStrict` compares a
+    /// boolean or a number with its JSON type (js-bao's `geoPointEquality`
+    /// and `strictEquality`). Without it both answer as they always did.
     private static func viewOperator(
-        field: String, op: String, value: JSONValue, column: String, table: String, memberIndexTable: ((String) -> String?)? = nil
+        field: String, op: String, value: JSONValue, column: String, table: String, memberIndexTable: ((String) -> String?)? = nil,
+        condition: Bool = false
     ) throws -> (String, [Any])? {
         switch op {
+        case "$eq" where condition && GeoRule.pointProblem(value) == nil:
+            return try pointEquality(field: field, point: value, table: table)
+        case "$eqStrict" where condition:
+            return try strictEquality(field: field, value: value, table: table)
         case "$eq" where value.isNull:
             // The room binds the null, and `= NULL` matches nothing: `{ f: null }`
             // is the spelling for absent or null (the null contract, rule 1).
@@ -928,6 +943,27 @@ public struct QueryTranslator {
                 return (viewMemberProbe(index, table: table), [member])
             }
             return (viewSetMember(try viewDataPath(field, table: table), "_set.value = ?"), [member])
+        case "$notContains":
+            // The stored set lacks the member: true on an array without it, and
+            // on an absent, `null` or cleared field (an empty set); false on any
+            // other stored value, so a guard on a field that is not a set fails.
+            // Read from the record's own array, never from a member index: an
+            // index holds the members present, not the records lacking one.
+            if viewSystemFields.contains(field) {
+                throw viewOperatorError(
+                    "$notContains operator is only supported for stringset fields, field \(field) is a system field",
+                    field: field, op: op
+                )
+            }
+            guard let member = value.stringValue else {
+                throw viewOperatorError("$notContains operator requires a string value for field \(field)", field: field, op: op)
+            }
+            let path = try viewDataPath(field, table: table)
+            return (
+                "(json_type(\(path)) IS NULL OR json_type(\(path)) = 'null' OR "
+                    + "(json_type(\(path)) = 'array' AND NOT EXISTS (SELECT 1 FROM json_each(\(path)) AS _set WHERE _set.value = ?)))",
+                [member]
+            )
         case "$all":
             guard let members = value.arrayValue, members.allSatisfy({ $0.stringValue != nil }) else {
                 throw viewOperatorError("$all operator requires an array of strings for field \(field)", field: field, op: op)
@@ -960,6 +996,68 @@ public struct QueryTranslator {
             return nil
         default:
             throw viewOperatorError("Unsupported operator: \(op) for field \(field)", field: field, op: op)
+        }
+    }
+
+    /// `$eq` with a point in a write condition: the stored value is an object
+    /// whose `lat` and `lng` equal the point's, compared as numbers (an
+    /// integer-stored coordinate equals its real spelling, `-0` equals `0`).
+    /// A cleared field is read at the unset path, so it matches nothing. A
+    /// system field holds no point and is refused.
+    private static func pointEquality(field: String, point: JSONValue, table: String) throws -> (String, [Any]) {
+        if viewSystemFields.contains(field) {
+            throw viewOperatorError(
+                "$eq with a point compares a geo field; field \(field) is a system field", field: field, op: "$eq"
+            )
+        }
+        try requireViewIdentifier(field)
+        let data = "\(table)._data"
+        let path = viewPath(field, table: table)
+        return (
+            "(json_type(\(data), \(path)) = 'object' AND "
+                + "json_extract(\(data), \(path) || '.lat') = ? AND json_extract(\(data), \(path) || '.lng') = ?)",
+            [sqlValue(point["lat"] ?? .null), sqlValue(point["lng"] ?? .null)]
+        )
+    }
+
+    /// `$eqStrict` in a write condition: the stored value has the operand's
+    /// JSON type and value. A boolean reads the field's `json_type` alone and
+    /// binds nothing. A number matches a stored `integer` or `real` whose JSON
+    /// text (`->`) is the operand's text as the store writes a number
+    /// (``RecordLogJSON/text(_:)``, the writer every stored row goes through),
+    /// so an unchanged number matches the number read from it, and a number
+    /// spelled another way fails closed. A cleared field is read at the unset
+    /// path, so it matches nothing. A system field and any other operand are
+    /// refused, in js-bao's words.
+    private static func strictEquality(field: String, value: JSONValue, table: String) throws -> (String, [Any]) {
+        if viewSystemFields.contains(field) {
+            throw viewOperatorError(
+                "$eqStrict operator compares a boolean or a number field; field \(field) is a system field",
+                field: field, op: "$eqStrict"
+            )
+        }
+        try requireViewIdentifier(field)
+        let data = "\(table)._data"
+        let path = viewPath(field, table: table)
+        switch value {
+        case .bool(let flag):
+            return ("json_type(\(data), \(path)) = '\(flag ? "true" : "false")'", [])
+        case .number(let number) where number.isFinite:
+            // `-0` equals `0`, as in js-bao, though this writer spells them apart.
+            if number == 0 {
+                return ("(json_type(\(data), \(path)) IN ('integer', 'real') AND (\(data) -> \(path)) IN (?, ?))", [
+                    RecordLogJSON.text(.number(0)), RecordLogJSON.text(.number(-0.0)),
+                ])
+            }
+            return (
+                "(json_type(\(data), \(path)) IN ('integer', 'real') AND (\(data) -> \(path)) = ?)",
+                [RecordLogJSON.text(.number(number))]
+            )
+        default:
+            throw viewOperatorError(
+                "$eqStrict operator requires a boolean or a finite number for field \(field); compare any other value with $eq",
+                field: field, op: "$eqStrict"
+            )
         }
     }
 

@@ -29,6 +29,8 @@ final class Db3PendingCreateWaitHermeticTests: XCTestCase {
             "create": "creates the db3",
             "getOrCreateWithAlias": "creates the db3",
             "listMine": "names no db3",
+            "changes": "names no db3 (#6884)",
+            "search": "names no db3 (#6887)",
             "permissions": "answers a Db3PermissionsAPI, whose methods are checked",
         ],
         "Db3IngestsAPI": ["buildChunks": "builds chunks on this device"],

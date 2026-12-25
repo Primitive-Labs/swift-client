@@ -26,7 +26,7 @@ public enum CollectionRole: String, Codable, Sendable, Equatable {
 /// A collection-level access level from before collection roles: `reader`
 /// (a viewer) or `read-write` (an editor). A level this client does not know
 /// decodes as `.unknown` carrying the string sent.
-@available(*, deprecated, message: "Collections have fixed roles: use CollectionRole. Removed by #4718.")
+@available(*, deprecated, message: "Collections have fixed roles: use CollectionRole. Removed by #7034.")
 public enum CollectionPermission: RawRepresentable, CaseIterable, Codable, Sendable, Hashable {
     case reader
     case readWrite
@@ -69,7 +69,7 @@ public enum CollectionPermission: RawRepresentable, CaseIterable, Codable, Senda
 /// `CollectionDocumentInfo.permission`.
 public typealias CollectionDocumentPermission = DocumentAccessLevel
 
-// DEPRECATED(#4718): goes with the collection `permission` fields it fills in.
+// DEPRECATED(#7034): goes with the collection `permission` fields it fills in.
 /// The collection level a row reports beside its role, for a row that omits
 /// it: the level the server sends today, `reader` for viewer and contributor
 /// and `read-write` for editor, manager and owner; `reader` with no role.
@@ -99,7 +99,14 @@ public struct CollectionInfo: Decodable, Sendable, Equatable {
     public let description: String?
     /// The collection's stored type; `"default"` for every collection created
     /// since collection roles, and when the server does not send it.
-    @available(*, deprecated, message: "Collections have fixed roles: read role and settings. Removed by #4718.")
+    /// - Serves: GET /app/{appId}/api/collections#items[].collectionType
+    /// - Serves: POST /app/{appId}/api/collections#collectionType in response
+    /// - Serves: GET /app/{appId}/api/collections/{collectionId}#collectionType
+    /// - Serves: PATCH /app/{appId}/api/collections/{collectionId}#collectionType
+    /// - Serves: POST /app/{appId}/api/collections/{collectionId}/transfer#collectionType
+    /// - Serves: GET /app/{appId}/api/holdings/collections#items[].collectionType
+    /// - Serves: GET /app/{appId}/api/users/{userId}/collections#items[].collectionType
+    @available(*, deprecated, message: "Collections have fixed roles: read role and settings. Removed by #7034.")
     public let collectionType: String
     public let documentCount: Int
     public let createdAt: String
@@ -116,7 +123,9 @@ public struct CollectionInfo: Decodable, Sendable, Equatable {
     /// The caller's direct permission on the collection. Populated by
     /// `list()` only: the level sent, or the one for `role` when the server
     /// does not send it; `nil` from `listAll()` / `get()`.
-    @available(*, deprecated, message: "Read role. Removed by #4718.")
+    /// - Serves: GET /app/{appId}/api/collections#items[].permission
+    /// - Serves: GET /app/{appId}/api/users/{userId}/collections#items[].permission
+    @available(*, deprecated, message: "Read role. Removed by #7034.")
     public let permission: CollectionPermission?
 }
 
@@ -137,7 +146,7 @@ extension CollectionInfo {
             appId: try c.decode(String.self, forKey: .appId),
             name: try c.decode(String.self, forKey: .name),
             description: try c.decodeIfPresent(String.self, forKey: .description),
-            // DEPRECATED(#4718): the fallback goes when the server stops sending collectionType.
+            // DEPRECATED(#7034): the fallback goes when the server stops sending collectionType.
             collectionType: try c.decodeIfPresent(String.self, forKey: .collectionType) ?? "default",
             documentCount: try c.decode(Int.self, forKey: .documentCount),
             createdAt: try c.decode(String.self, forKey: .createdAt),
@@ -146,7 +155,7 @@ extension CollectionInfo {
             custodian: try c.decodeIfPresent(String.self, forKey: .custodian),
             settings: try c.decodeIfPresent(ResourceSettings.self, forKey: .settings),
             role: role,
-            // DEPRECATED(#4718): the derived level goes when the server stops sending permission.
+            // DEPRECATED(#7034): the derived level goes when the server stops sending permission.
             permission: permissionSent == nil && role == nil
                 ? nil : compatCollectionLevel(sent: permissionSent, role: role)
         )
@@ -270,19 +279,21 @@ public struct DocumentCollectionInfo: Decodable, Sendable, Equatable {
 /// `CollectionGroupPermissionInfo`.
 public struct CollectionGroupPermissionInfo: Decodable, Sendable, Equatable {
     public let collectionId: String
-    // DEPRECATED(#4718): the fallback goes when the server stops sending groupType.
+    // DEPRECATED(#7034): the fallback goes when the server stops sending groupType.
     let groupTypeSent: String?
     /// The group's stored type; `""` when the server does not send it.
-    @available(*, deprecated, message: "Groups are addressed by groupId alone. Removed by #4718.")
+    /// - Serves: GET /app/{appId}/api/collections/{collectionId}/access
+    @available(*, deprecated, message: "Groups are addressed by groupId alone. Removed by #7034.")
     public var groupType: String {
         groupTypeSent ?? ""
     }
     public let groupId: String
-    // DEPRECATED(#4718): the derived level goes when the server stops sending permission.
+    // DEPRECATED(#7034): the derived level goes when the server stops sending permission.
     let permissionSent: String?
     /// The group's level: the level sent, or the one for `role` when the
     /// server does not send it.
-    @available(*, deprecated, message: "Read role. Removed by #4718.")
+    /// - Serves: GET /app/{appId}/api/collections/{collectionId}/access
+    @available(*, deprecated, message: "Read role. Removed by #7034.")
     public var permission: CollectionAccessLevel {
         compatCollectionLevel(sent: permissionSent, role: role)
     }
@@ -305,13 +316,17 @@ public struct CollectionMemberInfo: Decodable, Sendable, Equatable {
     public let userId: String
     /// The member's level: the level sent, or the one for `role` when the
     /// server does not send it.
-    @available(*, deprecated, message: "Read role. Removed by #4718.")
+    /// - Serves: GET /app/{appId}/api/collections/{collectionId}/members#items[].permission
+    /// - Serves: PATCH /app/{appId}/api/collections/{collectionId}/members/{principal}#permission
+    @available(*, deprecated, message: "Read role. Removed by #7034.")
     public let permission: CollectionAccessLevel
     /// The member's role on the collection.
     public let role: CollectionRole?
     public let addedAt: String?
     /// Who added the member; `""` when the server does not send it.
-    @available(*, deprecated, message: "Read role. Removed by #4718.")
+    /// - Serves: GET /app/{appId}/api/collections/{collectionId}/members#items[].addedBy
+    /// - Serves: PATCH /app/{appId}/api/collections/{collectionId}/members/{principal}#addedBy
+    @available(*, deprecated, message: "Read role. Removed by #7034.")
     public let addedBy: String
 }
 
@@ -327,13 +342,13 @@ extension CollectionMemberInfo {
         let role = try c.decodeIfPresent(CollectionRole.self, forKey: .role)
         self.init(
             userId: try c.decode(String.self, forKey: .userId),
-            // DEPRECATED(#4718): the derived level goes when the server stops sending permission.
+            // DEPRECATED(#7034): the derived level goes when the server stops sending permission.
             permission: compatCollectionLevel(
                 sent: try c.decodeIfPresent(String.self, forKey: .permission), role: role
             ),
             role: role,
             addedAt: try c.decodeIfPresent(String.self, forKey: .addedAt),
-            // DEPRECATED(#4718): the fallback goes when the server stops sending addedBy.
+            // DEPRECATED(#7034): the fallback goes when the server stops sending addedBy.
             addedBy: try c.decodeIfPresent(String.self, forKey: .addedBy) ?? ""
         )
     }
@@ -357,7 +372,8 @@ public struct PendingCollectionInvitationEntry: Decodable, Sendable, Equatable {
     public let role: CollectionRole?
     /// The permission the recipient will hold once they accept and sign in:
     /// the level sent, or the one for `role` when the server does not send it.
-    @available(*, deprecated, message: "Read role. Removed by #4718.")
+    /// - Serves: GET /app/{appId}/api/collections/{collectionId}/pending-invitations#items[].permission
+    @available(*, deprecated, message: "Read role. Removed by #7034.")
     public let permission: CollectionPermission
     public let invitationId: String
     public let createdAt: String
@@ -378,7 +394,7 @@ extension PendingCollectionInvitationEntry {
         self.init(
             email: try c.decode(String.self, forKey: .email),
             role: role,
-            // DEPRECATED(#4718): the derived level goes when the server stops sending permission.
+            // DEPRECATED(#7034): the derived level goes when the server stops sending permission.
             permission: compatCollectionLevel(
                 sent: try c.decodeIfPresent(String.self, forKey: .permission), role: role
             ),
@@ -397,7 +413,8 @@ public struct CreateCollectionParams: Encodable, Sendable {
     public var name: String
     public var description: String?
     /// The collection's stored type; sent only by the deprecated init.
-    @available(*, deprecated, message: "Collections have fixed roles; omit it. Removed by #4718.")
+    /// - Serves: POST /app/{appId}/api/collections#collectionType in request
+    @available(*, deprecated, message: "Collections have fixed roles; omit it. Removed by #7034.")
     public var collectionType: String?
     /// The collection's settings; `memberList: .members` when omitted.
     public var settings: ResourceSettings?
@@ -427,7 +444,8 @@ public struct CreateCollectionParams: Encodable, Sendable {
         self.initialMetadata = initialMetadata
     }
 
-    @available(*, deprecated, message: "Collections have fixed roles: use init(name:description:settings:initialMetadata:). Removed by #4718.")
+    /// - Serves: POST /app/{appId}/api/collections#collectionType in request
+    @available(*, deprecated, message: "Collections have fixed roles: use init(name:description:settings:initialMetadata:). Removed by #7034.")
     public init(
         name: String,
         description: String? = nil,
@@ -457,7 +475,8 @@ public struct UpdateCollectionParams: Encodable, Sendable {
 
 /// Parameters for `grantGroupPermission`. Mirrors JS
 /// `GrantCollectionGroupPermissionParams`.
-@available(*, deprecated, message: "Groups are members: use CollectionsAPI.addGroupMember(collectionId:groupId:role:). Removed by #4718.")
+/// - Serves: POST /app/{appId}/api/collections/{collectionId}/group-permissions
+@available(*, deprecated, message: "Groups are members: use CollectionsAPI.addGroupMember(collectionId:groupId:role:). Removed by #7034.")
 public struct GrantCollectionGroupPermissionParams: Encodable, Sendable {
     public var groupType: String
     public var groupId: String
@@ -485,7 +504,8 @@ public struct AddCollectionMemberParams: Encodable, Sendable {
     public var role: CollectionRole?
     /// The access level from before collection roles; sent only by the
     /// deprecated factories and init.
-    @available(*, deprecated, message: "Send role. Removed by #4718.")
+    /// - Serves: POST /app/{appId}/api/collections/{collectionId}/members#permission in request
+    @available(*, deprecated, message: "Send role. Removed by #7034.")
     public var permission: CollectionPermission?
     /// When true, send the (deferred-)share email after adding.
     public var sendEmail: Bool?
@@ -510,7 +530,8 @@ public struct AddCollectionMemberParams: Encodable, Sendable {
         self.note = note
     }
 
-    @available(*, deprecated, message: "Send role: use init(userId:email:role:sendEmail:collectionUrl:note:). Removed by #4718.")
+    /// - Serves: POST /app/{appId}/api/collections/{collectionId}/members#permission in request
+    @available(*, deprecated, message: "Send role: use init(userId:email:role:sendEmail:collectionUrl:note:). Removed by #7034.")
     public init(
         userId: String? = nil,
         email: String? = nil,
@@ -557,7 +578,8 @@ public struct AddCollectionMemberParams: Encodable, Sendable {
     }
 
     /// Add an existing app user by id with a permission.
-    @available(*, deprecated, message: "Send role: use user(_:role:sendEmail:collectionUrl:note:). Removed by #4718.")
+    /// - Serves: POST /app/{appId}/api/collections/{collectionId}/members#permission in request
+    @available(*, deprecated, message: "Send role: use user(_:role:sendEmail:collectionUrl:note:). Removed by #7034.")
     public static func user(
         _ userId: String,
         permission: CollectionPermission,
@@ -572,7 +594,8 @@ public struct AddCollectionMemberParams: Encodable, Sendable {
     }
 
     /// Add by email with a permission.
-    @available(*, deprecated, message: "Send role: use email(_:role:sendEmail:collectionUrl:note:). Removed by #4718.")
+    /// - Serves: POST /app/{appId}/api/collections/{collectionId}/members#permission in request
+    @available(*, deprecated, message: "Send role: use email(_:role:sendEmail:collectionUrl:note:). Removed by #7034.")
     public static func email(
         _ email: String,
         permission: CollectionPermission,
@@ -600,19 +623,21 @@ public struct DirectCollectionAdd: Decodable, Sendable, Equatable {
     public let principal: String?
     /// The member's role (for `already_member`, the role already held).
     public let role: CollectionRole?
-    // DEPRECATED(#4718): the derived level goes when the server stops sending permission.
+    // DEPRECATED(#7034): the derived level goes when the server stops sending permission.
     let permissionSent: String?
     /// The member's level: the level sent, or the one for `role` when the
     /// server does not send it.
-    @available(*, deprecated, message: "Read role. Removed by #4718.")
+    /// - Serves: POST /app/{appId}/api/collections/{collectionId}/members#permission in response
+    @available(*, deprecated, message: "Read role. Removed by #7034.")
     public var permission: CollectionPermission {
         compatCollectionLevel(sent: permissionSent, role: role)
     }
     public let addedAt: String?
-    // DEPRECATED(#4718): the fallback goes when the server stops sending addedBy.
+    // DEPRECATED(#7034): the fallback goes when the server stops sending addedBy.
     let addedBySent: String?
     /// Who added the member; `""` when the server does not send it.
-    @available(*, deprecated, message: "Read role. Removed by #4718.")
+    /// - Serves: POST /app/{appId}/api/collections/{collectionId}/members#addedBy in response
+    @available(*, deprecated, message: "Read role. Removed by #7034.")
     public var addedBy: String {
         addedBySent ?? ""
     }
@@ -637,11 +662,12 @@ public struct DeferredCollectionAdd: Decodable, Sendable, Equatable {
     public let email: String
     /// The role the invitee receives when they sign up.
     public let role: CollectionRole?
-    // DEPRECATED(#4718): the derived level goes when the server stops sending permission.
+    // DEPRECATED(#7034): the derived level goes when the server stops sending permission.
     let permissionSent: String?
     /// The invitee's level: the level sent, or the one for `role` when the
     /// server does not send it.
-    @available(*, deprecated, message: "Read role. Removed by #4718.")
+    /// - Serves: POST /app/{appId}/api/collections/{collectionId}/members#permission in response
+    @available(*, deprecated, message: "Read role. Removed by #7034.")
     public var permission: CollectionPermission {
         compatCollectionLevel(sent: permissionSent, role: role)
     }
@@ -690,27 +716,30 @@ public struct CollectionGroupMemberAdd: Decodable, Sendable, Equatable {
     /// The group as a principal: `group:<groupId>`.
     public let principal: String
     public let groupId: String
-    // DEPRECATED(#4718): the fallback goes when the server stops sending groupType.
+    // DEPRECATED(#7034): the fallback goes when the server stops sending groupType.
     let groupTypeSent: String?
     /// The group's stored type; `""` when the server does not send it.
-    @available(*, deprecated, message: "Groups are addressed by groupId alone. Removed by #4718.")
+    /// - Serves: POST /app/{appId}/api/collections/{collectionId}/members#groupType in response
+    @available(*, deprecated, message: "Groups are addressed by groupId alone. Removed by #7034.")
     public var groupType: String {
         groupTypeSent ?? ""
     }
     public let role: CollectionRole
-    // DEPRECATED(#4718): the derived level goes when the server stops sending permission.
+    // DEPRECATED(#7034): the derived level goes when the server stops sending permission.
     let permissionSent: String?
     /// The group's level: the level sent, or the one for `role` when the
     /// server does not send it.
-    @available(*, deprecated, message: "Read role. Removed by #4718.")
+    /// - Serves: POST /app/{appId}/api/collections/{collectionId}/members#permission in response
+    @available(*, deprecated, message: "Read role. Removed by #7034.")
     public var permission: CollectionAccessLevel {
         compatCollectionLevel(sent: permissionSent, role: role)
     }
     public let addedAt: String?
-    // DEPRECATED(#4718): the fallback goes when the server stops sending addedBy.
+    // DEPRECATED(#7034): the fallback goes when the server stops sending addedBy.
     let addedBySent: String?
     /// Who added the group; `""` when the server does not send it.
-    @available(*, deprecated, message: "Read role. Removed by #4718.")
+    /// - Serves: POST /app/{appId}/api/collections/{collectionId}/members#addedBy in response
+    @available(*, deprecated, message: "Read role. Removed by #7034.")
     public var addedBy: String {
         addedBySent ?? ""
     }
@@ -736,19 +765,25 @@ public struct CollectionMemberEntry: Decodable, Sendable, Equatable {
     public let userId: String?
     /// Set for a group member.
     public let groupId: String?
-    @available(*, deprecated, message: "Groups are addressed by groupId alone. Removed by #4718.")
+    /// - Serves: GET /app/{appId}/api/collections/{collectionId}/members#items[].groupType
+    /// - Serves: PATCH /app/{appId}/api/collections/{collectionId}/members/{principal}#groupType
+    @available(*, deprecated, message: "Groups are addressed by groupId alone. Removed by #7034.")
     public let groupType: String?
     public let role: CollectionRole
-    // DEPRECATED(#4718): the derived level goes when the server stops sending permission.
+    // DEPRECATED(#7034): the derived level goes when the server stops sending permission.
     let permissionSent: String?
     /// The member's level: the level sent, or the one for `role` when the
     /// server does not send it.
-    @available(*, deprecated, message: "Read role. Removed by #4718.")
+    /// - Serves: GET /app/{appId}/api/collections/{collectionId}/members#items[].permission
+    /// - Serves: PATCH /app/{appId}/api/collections/{collectionId}/members/{principal}#permission
+    @available(*, deprecated, message: "Read role. Removed by #7034.")
     public var permission: CollectionAccessLevel {
         compatCollectionLevel(sent: permissionSent, role: role)
     }
     public let addedAt: String?
-    @available(*, deprecated, message: "Read role. Removed by #4718.")
+    /// - Serves: GET /app/{appId}/api/collections/{collectionId}/members#items[].addedBy
+    /// - Serves: PATCH /app/{appId}/api/collections/{collectionId}/members/{principal}#addedBy
+    @available(*, deprecated, message: "Read role. Removed by #7034.")
     public let addedBy: String?
 
     private enum CodingKeys: String, CodingKey {

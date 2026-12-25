@@ -104,9 +104,12 @@ func recordLogNumeric(_ value: JSONValue?) -> Double {
 
 /// Whether an entry's guess stays out of the view: one of its mutations
 /// carries a guard (`condition` or `ifNotExists`) and the room has not yet
-/// acknowledged it. Only the room judges a guard (js-bao's `guessHeld`).
+/// acknowledged it. Only the room judges a guard (js-bao's `guessHeld`). A
+/// re-send of a save refused as stale whose guess was shown before it was
+/// refused (`stale.shown`) stays shown: only the generated guards are new.
 func recordLogGuessHeld(_ entry: RecordLogPendingEntry) -> Bool {
-    entry.acked == nil && entry.mutations.contains { $0.carriesGuard }
+    if entry.acked != nil || entry.stale?.shown == true { return false }
+    return entry.mutations.contains { $0.carriesGuard }
 }
 
 /// Apply one record's change from a result to a table of confirmed rows.

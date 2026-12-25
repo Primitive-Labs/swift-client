@@ -60,11 +60,12 @@ final class Db3BlobLargeLiveTests: XCTestCase {
         return Minted(url: try XCTUnwrap(url.string), blobId: minted.blobId)
     }
 
+    /// A db3 the app holds, which only the console creates (#6968).
     private func appHeldDb3() async throws -> String {
         var request = URLRequest(url: try XCTUnwrap(URL(string: "\(TestConfig.httpUrl)/app/\(live.app.appId)/api/db3")))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(live.app.ownerJWT)", forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer \(live.app.consoleJWT)", forHTTPHeaderField: "Authorization")
         request.setValue(TestConfig.globalAdminAppId, forHTTPHeaderField: "X-Global-Admin-App-Id")
         request.httpBody = try JSONSerialization.data(withJSONObject: ["title": "Swift 6253", "custodian": "app"])
         let (data, response) = try await URLSession(configuration: .ephemeral).data(for: request)
@@ -86,7 +87,7 @@ final class Db3BlobLargeLiveTests: XCTestCase {
 
     func testUploadSignedStores12MiBThroughASlotOfEitherKind() async throws {
         let data = Self.bytes(12 * Self.mib, seed: 3)
-        let bucketId = try await owner.blobBuckets.createBucket(params: CreateBlobBucketParams(
+        let bucketId = try await live.console().blobBuckets.createBucket(params: CreateBlobBucketParams(
             bucketKey: "swift6253-\(ULID.generate().lowercased())", name: "Swift 6253", ttlTier: .permanent, preset: .authenticated
         )).bucketId
         let db3Id = try await appHeldDb3()

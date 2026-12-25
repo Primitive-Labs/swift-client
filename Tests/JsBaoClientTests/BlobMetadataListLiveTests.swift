@@ -27,8 +27,9 @@ final class BlobMetadataListLiveTests: XCTestCase {
         await ctx?.cleanup()
     }
 
-    private func bucket(_ client: JsBaoClient, _ preset: BlobBucketPreset) async throws -> BlobBucketInfo {
-        try await client.blobBuckets.createBucket(params: CreateBlobBucketParams(
+    /// A bucket the console creates: no app user manages buckets (#6968).
+    private func bucket(_ preset: BlobBucketPreset) async throws -> BlobBucketInfo {
+        try await live.console().blobBuckets.createBucket(params: CreateBlobBucketParams(
             bucketKey: "swift6755-\(ULID.generate().lowercased())", name: "Swift 6755", ttlTier: .permanent, preset: preset
         ))
     }
@@ -78,7 +79,7 @@ final class BlobMetadataListLiveTests: XCTestCase {
 
     func testBucketMetadataBatchSendsOnePostAndAnswersEachIdsGetInInputOrder() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .authenticated)
+        let info = try await bucket(.authenticated)
         let stored = owner.blobBuckets.blobs(info.bucketId)
         let a = try await stored.upload(data: Data("swift meta a".utf8), options: BucketBlobUploadOptions(contentType: "text/plain"))
         let b = try await stored.upload(data: Data("swift meta b".utf8), options: BucketBlobUploadOptions(contentType: "text/plain"))
@@ -156,7 +157,7 @@ final class BlobMetadataListLiveTests: XCTestCase {
 
     func testListWithSignedUrlsSendsOnlyTheOptionsGivenAndEachUrlDownloadsWithNoToken() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .authenticated)
+        let info = try await bucket(.authenticated)
         _ = try await owner.blobBuckets.blobs(info.bucketId).upload(data: Data("signed bucket a".utf8), options: BucketBlobUploadOptions(contentType: "text/plain"))
         _ = try await owner.blobBuckets.blobs(info.bucketId).upload(data: Data("signed bucket b".utf8), options: BucketBlobUploadOptions(contentType: "text/plain"))
         let db3Id = try await createdOnServer(owner, title: "Signed list").id
@@ -214,7 +215,7 @@ final class BlobMetadataListLiveTests: XCTestCase {
 
     func testTheExistingListSendsWhatItSentAndNoItemCarriesAUrl() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .authenticated)
+        let info = try await bucket(.authenticated)
         _ = try await owner.blobBuckets.blobs(info.bucketId).upload(data: Data("plain a".utf8))
         _ = try await owner.blobBuckets.blobs(info.bucketId).upload(data: Data("plain b".utf8))
         let db3Id = try await createdOnServer(owner, title: "Plain list").id
@@ -275,8 +276,8 @@ final class BlobMetadataListLiveTests: XCTestCase {
 
     func testRefusalsOnAnAdminOnlyBucketAndFromAnotherApp() async throws {
         let owner = try await live.client("owner", models: [])
-        let adminOnly = try await bucket(owner, .adminOnly)
-        let secret = try await owner.blobBuckets.blobs(adminOnly.bucketId).upload(data: Data("secret".utf8))
+        let adminOnly = try await bucket(.adminOnly)
+        let secret = try await live.console().blobBuckets.blobs(adminOnly.bucketId).upload(data: Data("secret".utf8))
         let (_, client) = try await member()
         let (memberBucket, _) = bucketBlobs(client, adminOnly.bucketId)
         let batch = await refusal { _ = try await memberBucket.getMetadataBatch(blobIds: [secret.blobId]) }
@@ -284,7 +285,7 @@ final class BlobMetadataListLiveTests: XCTestCase {
         let listed = await refusal { _ = try await memberBucket.list(signedUrls: true) }
         XCTAssertEqual(listed.0, 403)
 
-        let info = try await bucket(owner, .authenticated)
+        let info = try await bucket(.authenticated)
         let blob = try await owner.blobBuckets.blobs(info.bucketId).upload(data: Data("app a".utf8))
         let db3Id = try await createdOnServer(owner, title: "App A").id
         let db3Blob = try await owner.db3.blobs(db3Id).upload(data: Data("app a db3".utf8))
@@ -312,7 +313,7 @@ final class BlobMetadataListLiveTests: XCTestCase {
 
     func testOfflineBothCallsThrowSendNothingAndQueueNothing() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .authenticated)
+        let info = try await bucket(.authenticated)
         let blob = try await owner.blobBuckets.blobs(info.bucketId).upload(data: Data("held here".utf8))
         let db3Id = try await createdOnServer(owner, title: "Offline").id
         let db3Blob = try await owner.db3.blobs(db3Id).upload(data: Data("held db3".utf8))
@@ -343,7 +344,7 @@ final class BlobMetadataListLiveTests: XCTestCase {
 
     func testOnlineNeitherCallKeepsAnythingOrLogsAUrl() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .authenticated)
+        let info = try await bucket(.authenticated)
         let blob = try await owner.blobBuckets.blobs(info.bucketId).upload(
             data: Data("not kept".utf8), options: BucketBlobUploadOptions(contentType: "text/plain", retainLocal: false)
         )

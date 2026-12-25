@@ -50,7 +50,7 @@ final class Db3PermissionLocalLiveTests: XCTestCase {
     private func pushType() async throws -> String {
         let name = "swift-local-\(UUID().uuidString.prefix(6).lowercased())"
         _ = try await ctx.appRequest(
-            method: "PUT", appId: live.app.appId, path: "/db3-types/\(name)", body: ["schema": Self.schema], jwt: live.app.ownerJWT
+            method: "PUT", appId: live.app.appId, path: "/db3-types/\(name)", body: ["schema": Self.schema], jwt: live.app.consoleJWT
         )
         return name
     }

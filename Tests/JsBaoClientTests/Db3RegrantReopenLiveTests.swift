@@ -274,9 +274,12 @@ final class Db3RegrantReopenLiveTests: XCTestCase {
         try await handle.ready()
 
         _ = try await ctx.appRequest(
-            method: "POST", appId: live.app.appId, path: "/db3/\(id)/transfer", body: ["to": "app"], jwt: live.app.ownerJWT
+            method: "POST", appId: live.app.appId, path: "/db3/\(id)/transfer", body: ["to": "app"], jwt: live.app.consoleJWT
         )
-        try await grant(id, member.userId, "reader")
+        // The app holds it now, so the console shares it.
+        try await ctx.grantPermission(
+            appId: live.app.appId, documentId: id, userId: member.userId, permission: "reader", jwt: live.app.consoleJWT
+        )
         try await settles(within: 5, "the handle live as reader") {
             try await eventually(timeout: 5, description: "live as reader") {
                 handle.state.phase == .live && handle.state.permission == .reader

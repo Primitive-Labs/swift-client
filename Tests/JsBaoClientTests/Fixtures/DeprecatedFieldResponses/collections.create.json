@@ -1,0 +1,28 @@
+{
+  "name": "collections.create",
+  "removal": "#7034",
+  "recordedFrom": "local dev",
+  "method": "POST",
+  "path": "/app/<appId>/api/collections",
+  "caller": "owner",
+  "request": {
+    "name": "Fields Collection",
+    "description": "Deprecated fields"
+  },
+  "status": 201,
+  "body": {
+    "collectionId": "<ulid>",
+    "appId": "<appId>",
+    "name": "Fields Collection",
+    "description": "Deprecated fields",
+    "collectionType": "default",
+    "documentCount": 0,
+    "createdBy": "<ulid>",
+    "createdAt": "<iso>",
+    "modifiedAt": "<iso>",
+    "custodian": "user:<ulid>",
+    "settings": {
+      "memberList": "members"
+    }
+  }
+}

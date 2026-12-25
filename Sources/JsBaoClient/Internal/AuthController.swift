@@ -85,10 +85,17 @@ public final class AuthController: @unchecked Sendable {
     // State
     private var currentToken: String?
     private var jwtPayload: [String: Any]?
-    private var currentUserId: String?
-    /// Advanced in the critical section that installs or clears a token whose
-    /// user differs from the one before (`identity()`), so a reader never
-    /// sees one user's token with the previous user's epoch.
+    private var currentUserId: String? {
+        didSet { if let userId = currentUserId, !userId.isEmpty { lastSignedInUserId = userId } }
+    }
+    /// The last non-empty known user, a token's (`currentUserId`) or an
+    /// offline identity's (`offlineIdentity`), kept after either ends: the
+    /// user a logout signs out when no user is known as it starts (#7212).
+    private var lastSignedInUserId: String?
+    /// Advanced in the critical section that changes the known user (a token
+    /// for another user, a cleared token, an offline identity set or ended;
+    /// `identity()`), so a reader never sees one user with the previous
+    /// user's epoch. A token for the offline identity's own user keeps it.
     private var identityEpoch: UInt64 = 0
     private var networkMode: NetworkMode = .auto
     private var authReady = false
@@ -185,8 +192,42 @@ public final class AuthController: @unchecked Sendable {
     private var pendingPersistTask: Task<Void, Never>?
 
     // Offline access grant
-    private let keychainHelper: KeychainHelper
-    private var offlineIdentity: OfflineIdentity?
+    private var _keychain: any OfflineGrantKeychain
+    /// The grant store, read under `lock`: a test build can swap it.
+    private var keychainHelper: any OfflineGrantKeychain { lock.withLock { _keychain } }
+    private var offlineIdentity: OfflineIdentity? {
+        // An offline identity that is the known user is the last user known,
+        // as a token's user is (`currentUserId`): a logout after it ends
+        // signs out this user, not an earlier token's (#7212).
+        didSet {
+            if let userId = offlineIdentity?.userId, !userId.isEmpty, knownUserIdLocked() == userId { lastSignedInUserId = userId }
+        }
+    }
+
+    /// Whether a launch that cannot reach the server unlocks the last user's
+    /// stored grant by itself (`JsBaoClientOptions.autoUnlockOfflineOnInit`).
+    private let autoUnlockOfflineOnInit: Bool
+
+    /// Advanced by every token application, sign-out and offline identity
+    /// change. The launch's offline resume captures it before it reads the
+    /// store and sets nothing once it moved: a sign-in, a logout or a
+    /// rejected refresh that lands meanwhile wins. Guarded by `lock`.
+    private var authGeneration: UInt64 = 0
+
+    /// Advanced, under `lock`, by every change of the stored grant this
+    /// controller makes (`enableOfflineAccess`, `revokeOfflineGrant`). A PIN
+    /// unlock captures it before asking for the PIN and commits only while
+    /// it is unchanged, so a revocation that completes before the commit
+    /// takes the lock is never undone by it. Guarded by `lock`.
+    private var offlineGrantRevision: UInt64 = 0
+
+    /// How long the last-user record lets a launch resume without a grant:
+    /// the server's refresh-cookie lifetime, 7 days. Within it the same device
+    /// opened with network would be signed in by the cookie anyway.
+    static let lastUserWindowSeconds: TimeInterval = 7 * 24 * 3600
+
+    /// A last-user record dated further ahead than this is not honoured.
+    static let lastUserFutureSkewSeconds: TimeInterval = 5 * 60
 
     // PKCE: code_verifier from the most recent startOAuthFlow call, held
     // until handleOAuthCallback consumes it. Native (iOS) Google OAuth
@@ -217,7 +258,9 @@ public final class AuthController: @unchecked Sendable {
         emitter: EventEmitter,
         refreshProxy: RefreshProxyConfig?,
         persistConfig: AuthConfig,
-        networkSession: URLSession = NetworkSession.uncached
+        networkSession: URLSession = NetworkSession.uncached,
+        autoUnlockOfflineOnInit: Bool = true,
+        keychain: (any OfflineGrantKeychain)? = nil
     ) {
         self.appId = appId
         self.apiUrl = apiUrl
@@ -227,7 +270,8 @@ public final class AuthController: @unchecked Sendable {
         self.refreshProxy = refreshProxy
         self.persistConfig = persistConfig
         self.networkSession = networkSession
-        self.keychainHelper = KeychainHelper(service: "com.primitive.\(appId).offline")
+        self._keychain = keychain ?? KeychainHelper.defaultStore(service: "com.primitive.\(appId).offline")
+        self.autoUnlockOfflineOnInit = autoUnlockOfflineOnInit
     }
 
     // MARK: - Transport injection
@@ -307,10 +351,12 @@ public final class AuthController: @unchecked Sendable {
         lock.withLock { identityChangedHandler = handler }
     }
 
-    /// The token in force, the user it names and the identity epoch, read
-    /// together under one lock.
+    /// The token in force, the known user and the identity epoch, read
+    /// together under one lock. With no token the user is the offline
+    /// identity's, so the user-scoped stores (the upload queue among them)
+    /// are bound for a user resumed or unlocked offline.
     func identity() -> (token: String?, userId: String?, epoch: UInt64) {
-        lock.withLock { (currentToken, Self.extractUserId(from: jwtPayload), identityEpoch) }
+        lock.withLock { (currentToken, knownUserIdLocked(), identityEpoch) }
     }
 
     #if DEBUG
@@ -319,6 +365,11 @@ public final class AuthController: @unchecked Sendable {
     /// `DEBUG`-only, so no shipping code can swap the transport mid-flight.
     func replaceTransportForTesting(_ transport: any Transport) {
         lock.withLock { _transport = transport }
+    }
+
+    /// Test-only: keep the offline grant somewhere other than the Keychain.
+    func replaceKeychainForTesting(_ keychain: any OfflineGrantKeychain) {
+        lock.withLock { _keychain = keychain }
     }
     #endif
 
@@ -337,22 +388,37 @@ public final class AuthController: @unchecked Sendable {
         return lock.withLock { currentToken }
     }
 
+    /// The signed-in user: the token's, or with no token the offline
+    /// identity's (an unlocked grant, or the last user resumed at a launch
+    /// that could not reach the server).
     public func getUserId() -> String? {
-        return lock.withLock { currentUserId }
+        return lock.withLock { knownUserIdLocked() }
     }
 
+    /// True when a user is known: signed in with a token, or known offline
+    /// with no token.
     public func isAuthenticated() -> Bool {
-        return lock.withLock { currentToken != nil && currentUserId != nil }
+        return lock.withLock {
+            (currentToken != nil && currentUserId != nil) || (currentToken == nil && offlineIdentity != nil)
+        }
     }
 
     public func getAuthState() -> AuthState {
         return lock.withLock {
-            AuthState(
-                authenticated: currentToken != nil,
+            let userId = knownUserIdLocked()
+            return AuthState(
+                authenticated: currentToken != nil || userId != nil,
                 mode: networkMode,
-                userId: currentUserId
+                userId: userId,
+                offline: currentToken == nil && userId != nil
             )
         }
+    }
+
+    /// - Precondition: `lock` is held.
+    private func knownUserIdLocked() -> String? {
+        if let currentUserId { return currentUserId }
+        return currentToken == nil ? offlineIdentity?.userId : nil
     }
 
     public func getJwtPayload() -> [String: Any]? {
@@ -387,14 +453,17 @@ public final class AuthController: @unchecked Sendable {
         let installed = lock.withLock { () -> Bool in
             if blockNonInteractiveAuth { return false }
             if let current = currentToken, current != token { return false }
-            let previousUser = Self.extractUserId(from: jwtPayload)
+            let previousUser = knownUserIdLocked()
             currentToken = token
             let payload = Self.parseJwtPayload(token: token)
             jwtPayload = payload
             currentUserId = Self.extractUserId(from: payload)
-            if currentUserId != previousUser { identityEpoch &+= 1 }
+            if offlineIdentity?.method == "lastUser" || offlineIdentity?.userId != currentUserId { offlineIdentity = nil }
+            if knownUserIdLocked() != previousUser { identityEpoch &+= 1 }
             heldTokenIsExplicitSignIn = true
             explicitSignInGeneration &+= 1
+            authGeneration &+= 1
+            if let payload { scheduleLastUserLocked(Self.activeRecord(from: payload)) }
             return true
         }
         guard installed else {
@@ -558,7 +627,8 @@ public final class AuthController: @unchecked Sendable {
         onlyWhenSignedOut: Bool = false,
         explicitSignIn: Bool = false,
         requiring precondition: HeldTokenPrecondition = .none,
-        byLogout: Bool = false
+        byLogout: Bool = false,
+        clearOfflineIdentity: Bool? = nil
     ) -> Bool {
         let isSignIn = explicitSignIn || Self.isInteractiveLogin(cause)
         // Logout race guard: a refresh/restore that resolves AFTER the
@@ -574,6 +644,7 @@ public final class AuthController: @unchecked Sendable {
         enum DropReason { case loggedOut, signedIn, superseded }
         var dropReason: DropReason = .loggedOut
         var userChanged = false
+        var endedUser: String?
         let applied: (newUserId: String?, newToken: String?)? = lock.withLock {
             if token != nil, blockNonInteractiveAuth, !isSignIn {
                 return nil
@@ -599,22 +670,51 @@ public final class AuthController: @unchecked Sendable {
                 heldTokenIsExplicitSignIn = true
                 explicitSignInGeneration &+= 1
             }
-            let previousUser = Self.extractUserId(from: jwtPayload)
+            // With no token held, the identity the client's storage is bound
+            // for is the offline one.
+            let previousUser = knownUserIdLocked()
             currentToken = token
 
             if let token = token {
-                let payload = Self.parseJwtPayload(token: token)
-                jwtPayload = payload
-                currentUserId = Self.extractUserId(from: payload)
+                jwtPayload = Self.parseJwtPayload(token: token)
+                currentUserId = Self.extractUserId(from: jwtPayload)
             } else {
                 jwtPayload = nil
                 currentUserId = nil
             }
-            // Same section as the token, so the epoch and the token it
-            // describes are never seen apart.
-            if currentUserId != previousUser {
-                identityEpoch &+= 1
+            // A resumed last user stands in only until a token is applied, and
+            // a grant's identity only for its own user. A cleared token ends
+            // an offline identity too, except that `logout()` itself says
+            // whether to keep it (`clearOfflineIdentity: false`); the cause
+            // string is the caller's and decides nothing here.
+            if token != nil {
+                if offlineIdentity?.method == "lastUser" || offlineIdentity?.userId != currentUserId {
+                    offlineIdentity = nil
+                }
+            } else if clearOfflineIdentity ?? true {
+                offlineIdentity = nil
+            }
+            // Same section as the token, so the epoch and the user it
+            // describes are never seen apart. The user is the known one, so
+            // a same-user refresh after an offline identity keeps the epoch.
+            if knownUserIdLocked() != previousUser {
                 userChanged = true
+                identityEpoch &+= 1
+            }
+            authGeneration &+= 1
+            // The last-user slot follows in the same section, so its writes
+            // reach the store in the order the changes happened. A token
+            // hydrated from storage is not a time online.
+            if token != nil {
+                if cause != "persisted-hydrate", let payload = jwtPayload, currentUserId != nil {
+                    scheduleLastUserLocked(Self.activeRecord(from: payload))
+                }
+            } else {
+                endedUser = previousUser
+                // `logout()` queued its marker with the signed-out record.
+                if !byLogout {
+                    scheduleLastUserLocked(.endedMarker(userId: previousUser, cause: Self.endCause(cause)))
+                }
             }
             return (currentUserId, currentToken)
         }
@@ -679,7 +779,7 @@ public final class AuthController: @unchecked Sendable {
             // events.
             let notify = lock.withLock { tokenAppliedHandler }
             notify?(newToken, previous)
-        } else if previous != nil {
+        } else if previous != nil || endedUser != nil {
             emitter?.emit(AuthStateEvent(
                 authenticated: false,
                 mode: getNetworkMode(),
@@ -766,6 +866,47 @@ public final class AuthController: @unchecked Sendable {
         }
     }
 
+    /// Queue a write of the last-user slot on the persistence chain, whatever
+    /// `persistJwtInStorage` says: the slot holds no credential. A failure is
+    /// logged; it never stops the change that queued it.
+    ///
+    /// - Precondition: `lock` is held, inside the critical section of the
+    ///   state change that causes the write.
+    private func scheduleLastUserLocked(_ record: LastUserRecord) {
+        let previousWrite = pendingPersistTask
+        let store = offlineStore
+        let appId = appId
+        let namespace = persistConfig.storageKeyPrefix ?? "default"
+        pendingPersistTask = Task { [logger] in
+            await previousWrite?.value
+            do {
+                try await store.persistLastUser(appId: appId, namespace: namespace, record: record)
+            } catch {
+                logger.warn("Failed to update the last-user record:", error.localizedDescription)
+            }
+        }
+    }
+
+    /// The active record a token's claims make.
+    static func activeRecord(from payload: [String: Any], at date: Date = Date()) -> LastUserRecord {
+        let user = payload["user"] as? [String: Any]
+        return .active(
+            userId: extractUserId(from: payload) ?? "",
+            email: (user?["email"] as? String) ?? (payload["email"] as? String),
+            name: (user?["name"] as? String) ?? (payload["name"] as? String),
+            lastOnlineAt: date
+        )
+    }
+
+    /// The ended marker's cause for a cleared token's cause.
+    private static func endCause(_ cause: String?) -> String {
+        switch cause {
+        case "logout": return "logout"
+        case "refreshFailed": return "rejected"
+        default: return "cleared"
+        }
+    }
+
     /// The storage providers have just been bound. A sign-out or sign-in made
     /// before then could not reach the store; the offline store kept the
     /// latest such record operation, and this queues it on the persistence
@@ -783,6 +924,7 @@ public final class AuthController: @unchecked Sendable {
                 await previousWrite?.value
                 do {
                     try await store.applyDeferredSignedOutRecord(appId: appId, namespace: namespace)
+                    try await store.applyDeferredLastUser(appId: appId, namespace: namespace)
                 } catch {
                     logger.warn("Failed to store the signed-out record made before storage bound:", error.localizedDescription)
                 }
@@ -1075,6 +1217,15 @@ public final class AuthController: @unchecked Sendable {
 
             let projectedAccum = refreshBackoffAccumMs + nextDelay
             if projectedAccum >= refreshBackoffCapMs {
+                // A user known without a token (an offline identity) is never
+                // taken offline: the client keeps trying at the cap interval,
+                // so it signs back in as soon as the server answers.
+                if currentToken == nil, offlineIdentity != nil {
+                    refreshBackoffDelayMs = refreshBackoffCapMs
+                    refreshRetryScheduled = true
+                    refreshRetryEpoch += 1
+                    return .schedule(delayMs: refreshBackoffCapMs)
+                }
                 return .capReached
             }
 
@@ -1947,10 +2098,22 @@ public final class AuthController: @unchecked Sendable {
         // removal of it, so that removal cannot land afterwards. Before
         // storage binds, the offline store keeps the write and stores it at
         // bind time (`storageDidBind`), ahead of the launch restore's check.
-        lock.withLock {
+        //
+        // The last-user slot's ended marker is queued in the same critical
+        // section: from now on no launch resumes this user offline, and no
+        // grant is unlocked by itself, until somebody signs in again.
+        //
+        // The user signing out is fixed here too, before the logout first
+        // suspends: a sign-in landing while the logout runs changes the
+        // known user, never whose store this logout's wipe deletes (#7212).
+        let signingOutUser = lock.withLock { () -> String? in
             blockNonInteractiveAuth = true
             heldTokenIsExplicitSignIn = false
+            authGeneration &+= 1
             scheduleSignedOutRecordLocked(.write)
+            let known = knownUserIdLocked()
+            scheduleLastUserLocked(.endedMarker(userId: known, cause: "logout"))
+            return known ?? lastSignedInUserId
         }
         await awaitPendingPersistence()
 
@@ -1968,14 +2131,14 @@ public final class AuthController: @unchecked Sendable {
         // device's refresh cookie goes too.
         removeRefreshCookies()
 
-        let previous = getToken()
-        applyToken(nil, previous: previous, cause: "logout", byLogout: true)
-
         // Default-true in JS: drop the in-memory offline identity unless the
-        // caller explicitly opts out.
-        if options.clearOfflineIdentity {
-            lock.withLock { offlineIdentity = nil }
-        }
+        // caller explicitly opts out. Dropped in the token's own critical
+        // section, so an offline identity's end is a change of user.
+        let previous = getToken()
+        applyToken(
+            nil, previous: previous, cause: "logout", byLogout: true,
+            clearOfflineIdentity: options.clearOfflineIdentity
+        )
 
         if options.revokeOffline {
             // revokeOfflineGrant clears the stored grant (and the in-memory
@@ -1998,7 +2161,7 @@ public final class AuthController: @unchecked Sendable {
         // a live socket — a Swift improvement over JS, which disconnects
         // before calling `auth.logout` — and no completion subscriber can
         // observe the signed-out user's documents or rows.
-        await onLogoutCleanup?(options)
+        await onLogoutCleanup?(options, signingOutUser)
 
         if options.waitForDisconnect {
             await onLogoutDisconnect?()
@@ -2034,7 +2197,9 @@ public final class AuthController: @unchecked Sendable {
     /// document, reset user-scoped document state, and — under `wipeLocal` —
     /// purge the local stores. Wired by `JsBaoClient` the same way
     /// `onLogoutDisconnect` is; `nil` when the controller is used standalone.
-    var onLogoutCleanup: (@Sendable (LogoutOptions) async -> Void)?
+    /// Called with the logout's options and the user it signs out, fixed when
+    /// the logout began (`nil` when no user was ever signed in here).
+    var onLogoutCleanup: (@Sendable (LogoutOptions, String?) async -> Void)?
 
     // MARK: - Network Mode
 
@@ -2170,9 +2335,11 @@ public final class AuthController: @unchecked Sendable {
     ///      when `persistJwtInStorage` is on).
     ///   2. Otherwise attempt a cookie-based refresh — the `rt-{appId}` refresh
     ///      cookie persists in `HTTPCookieStorage.shared` across app launches
-    ///      and lives up to 7d, so a user reopening the app after the 1h
+    ///      and lives up to 7d, so a user reopening the app after the 30-minute
     ///      access-token TTL shouldn't be forced back through login.
-    ///   3. Otherwise bootstrap as unauthenticated.
+    ///   3. When that refresh cannot reach the server, resume the last
+    ///      signed-in user offline (`resumeOffline`).
+    ///   4. Otherwise bootstrap as unauthenticated.
     ///
     /// Step 2 runs whenever there is no usable token — it is **not** gated on
     /// `persistJwtInStorage` (off by default) and not on a persisted record
@@ -2197,17 +2364,19 @@ public final class AuthController: @unchecked Sendable {
 
         if await honorSignedOutRecord(namespace: namespace) { return }
 
+        var unusablePersisted: PersistedJwtRecord?
         if persistConfig.persistJwtInStorage,
            let record = try? await offlineStore.loadPersistedJwt(appId: appId, namespace: namespace) {
             if Self.isPersistedTokenUsable(recordedExpiry: record.expiresAt, token: record.token) {
                 applyToken(record.token, previous: nil, cause: "persisted-hydrate")
                 return
             }
-            // Aged out, inside the leeway, or carrying no usable expiry: drop
-            // it so a later launch doesn't reconsider the same dead record,
-            // then fall through to the refresh.
+            // Aged out, inside the leeway, or carrying no usable expiry. It is
+            // kept until the refresh answers: a success replaces it and a 401
+            // deletes it, but a launch that cannot reach the server may need
+            // it to name the user it resumes (a store an older client wrote).
             logger.debug("Persisted JWT unusable; attempting cookie-based refresh")
-            try? await clearPersistedJwt()
+            unusablePersisted = record
         }
 
         let outcome = await refreshAccessToken(cause: "startup")
@@ -2228,9 +2397,270 @@ public final class AuthController: @unchecked Sendable {
             }
         case .network:
             // Transient. Leave any record in place so the next launch (or an
-            // online-again trigger) can try again.
+            // online-again trigger) can try again, and resume the last
+            // signed-in user offline if there is one to resume.
+            _ = await resumeOffline(namespace: namespace, persisted: unusablePersisted)
+        }
+    }
+
+    // MARK: - Offline launch
+
+    /// Try to resume the last signed-in user at a launch that could not reach
+    /// the server. The last-user slot names the user, and only a grant stored
+    /// for that user is considered:
+    ///
+    ///  1. An ended marker (`logout()`, a refresh answered 401, a cleared
+    ///     token) keeps the launch signed out, grant or not.
+    ///  2. An active record for user U (or one derived from the persisted
+    ///     token an older client left): U's `signed` grant is unlocked when
+    ///     `autoUnlockOfflineOnInit` is on; a biometric grant is the only way
+    ///     in for U, and a `pin` grant is never unlocked at launch. Otherwise
+    ///     the record itself resumes U when U was online within 7 days.
+    ///  3. No slot and nothing to derive one from: a stored grant is unlocked
+    ///     as before the slot existed.
+    ///
+    /// Answers whether an offline identity was set. Never writes the network
+    /// mode, and never sets anything once a sign-in, a logout or a token
+    /// change landed while it read the store.
+    func resumeOffline(namespace: String, persisted: PersistedJwtRecord?) async -> Bool {
+        let generation: UInt64? = lock.withLock {
+            guard currentToken == nil, offlineIdentity == nil, !blockNonInteractiveAuth else { return nil }
+            return authGeneration
+        }
+        guard let generation else { return false }
+        let slot = await offlineStore.loadLastUser(appId: appId, namespace: namespace)
+        var record: LastUserRecord?
+        switch slot {
+        case .unreadable:
+            logger.warn("The last-user record is unreadable; the launch stays signed out")
+            return false
+        case .ended:
+            return false
+        case .active(let active):
+            record = active
+        case .absent:
+            if let persisted, let derived = Self.deriveLastUser(from: persisted) {
+                let written = lock.withLock { () -> Bool in
+                    guard authGeneration == generation else { return false }
+                    scheduleLastUserLocked(derived)
+                    return true
+                }
+                guard written else { return false }
+                record = derived
+            }
+        }
+        if let record, let userId = record.userId {
+            return await resumeAs(userId: userId, record: record, generation: generation)
+        }
+        return await resumeFromGrantOnly(generation: generation)
+    }
+
+    /// The active record an older client's persisted token implies: the
+    /// record's `userId`, else the token's user claim, and its `storedAt`,
+    /// else the token's `iat`. `nil` when either is missing.
+    static func deriveLastUser(from persisted: PersistedJwtRecord) -> LastUserRecord? {
+        guard let payload = parseJwtPayload(token: persisted.token) else { return nil }
+        let userId = persisted.userId.flatMap { $0.isEmpty ? nil : $0 } ?? extractUserId(from: payload)
+        var lastOnline: Date?
+        if let storedAt = persisted.storedAt, let date = ISO8601DateFormatter().date(from: storedAt),
+           date.timeIntervalSince1970 > 0 {
+            lastOnline = date
+        } else if let iat = payload["iat"] as? TimeInterval {
+            lastOnline = Date(timeIntervalSince1970: iat)
+        }
+        guard let userId, let lastOnline else { return nil }
+        return .active(userId: userId, lastOnlineAt: lastOnline)
+    }
+
+    /// Whether a record lets a launch resume with no grant behind it.
+    static func isFresh(_ record: LastUserRecord, now: Date = Date()) -> Bool {
+        guard let lastOnlineAt = record.lastOnlineAt else { return false }
+        let age = now.timeIntervalSince1970 - lastOnlineAt / 1000
+        return age <= lastUserWindowSeconds && -age <= lastUserFutureSkewSeconds
+    }
+
+    private enum GrantUnlock { case unlocked, notUsable, failedClosed }
+
+    private func resumeAs(userId: String, record: LastUserRecord, generation: UInt64) async -> Bool {
+        // The method comes from the store's copy, so a `pin` grant is refused
+        // before the Keychain is read. When there is no copy that can answer
+        // (it cannot be read, or it is missing while the Keychain still holds
+        // a grant), the Keychain item is read instead and ignored unless it
+        // is U's: a protected grant of U's is never stood in for by the
+        // record, and a read that fails leaves the launch signed out.
+        var method: String?
+        var readGrant: OfflineGrant?
+        let readKeychain: Bool
+        switch await offlineStore.lookupGrant() {
+        case .found(let copy):
+            if copy.userId == userId { method = copy.method ?? "signed" }
+            readKeychain = false
+        case .absent:
+            readKeychain = keychainHelper.exists(key: "grant")
+        case .unreadable:
+            readKeychain = true
+        }
+        if readKeychain {
+            switch readKeychainGrantAtLaunch() {
+            case .failed:
+                return false
+            case .malformedPin(let owner):
+                // A `pin` record that does not decode is never stood in for,
+                // unless it is plainly another user's.
+                if owner == nil || owner == userId { return false }
+            case .read(let grant):
+                if let grant, grant.userId == userId {
+                    readGrant = grant
+                    method = grant.method ?? "signed"
+                }
+            }
+        }
+        switch method {
+        case "pin"?:
+            // No PIN can be verified at launch.
+            return false
+        case "largeBlob"?:
+            // A protected grant is the only way in for its user.
+            guard autoUnlockOfflineOnInit else { return false }
+            if let readGrant {
+                return unlockGrant(readGrant, expectedUser: userId, generation: generation) == .unlocked
+            }
+            return await unlockStoredGrant(expectedUser: userId, generation: generation) == .unlocked
+        case .some:
+            if autoUnlockOfflineOnInit {
+                let outcome: GrantUnlock
+                if let readGrant {
+                    outcome = unlockGrant(readGrant, expectedUser: userId, generation: generation)
+                } else {
+                    outcome = await unlockStoredGrant(expectedUser: userId, generation: generation)
+                }
+                switch outcome {
+                case .unlocked: return true
+                case .failedClosed: return false
+                case .notUsable: break
+                }
+            }
+        case nil:
             break
         }
+        guard Self.isFresh(record) else { return false }
+        let lastOnline = Date(timeIntervalSince1970: (record.lastOnlineAt ?? 0) / 1000)
+        let identity = OfflineIdentity(
+            userId: userId,
+            appId: appId,
+            rootDocId: nil,
+            email: record.email,
+            name: record.name,
+            expiresAt: ISO8601DateFormatter().string(from: lastOnline.addingTimeInterval(Self.lastUserWindowSeconds)),
+            method: "lastUser"
+        )
+        return installOfflineIdentity(identity, generation: generation)
+    }
+
+    /// A store with no slot and nothing to derive one from, which an older
+    /// client wrote: the stored grant is unlocked as it was before the slot.
+    private func resumeFromGrantOnly(generation: UInt64) async -> Bool {
+        guard autoUnlockOfflineOnInit else { return false }
+        if case .found(let copy) = await offlineStore.lookupGrant(), copy.method == "pin" { return false }
+        return await unlockStoredGrant(expectedUser: nil, generation: generation) == .unlocked
+    }
+
+    private enum KeychainGrantRead {
+        /// The read succeeded: the grant, or `nil` when there is none or it
+        /// does not decode and does not say `pin`.
+        case read(OfflineGrant?)
+        /// A record that says `method: "pin"` but does not decode as a grant,
+        /// with the `userId` it names when that could be read.
+        case malformedPin(userId: String?)
+        case failed
+    }
+
+    /// Read the Keychain grant at launch. A biometric read the user cancels
+    /// is reported; any failed read is `.failed`, which leaves the launch
+    /// signed out.
+    private func readKeychainGrantAtLaunch() -> KeychainGrantRead {
+        let data: Data?
+        do {
+            data = try keychainHelper.load(key: "grant")
+        } catch KeychainError.biometricCancelled {
+            emitter?.emit(OfflineAuthFailedEvent(reason: "biometric_cancelled"))
+            return .failed
+        } catch {
+            logger.warn("The offline grant could not be read; the launch stays signed out:", error.localizedDescription)
+            return .failed
+        }
+        guard let data else { return .read(nil) }
+        if let grant = try? JSONDecoder().decode(OfflineGrant.self, from: data) { return .read(grant) }
+        let stored = OfflineGrant.storedMethod(of: data)
+        if stored.method == "pin" { return .malformedPin(userId: stored.userId) }
+        return .read(nil)
+    }
+
+    /// Read the Keychain grant and set it as the offline identity, at launch.
+    private func unlockStoredGrant(expectedUser: String?, generation: UInt64) async -> GrantUnlock {
+        guard case .read(let grant) = readKeychainGrantAtLaunch() else { return .failedClosed }
+        guard let grant else { return .notUsable }
+        return unlockGrant(grant, expectedUser: expectedUser, generation: generation)
+    }
+
+    /// Set a grant already read from the Keychain as the offline identity,
+    /// at launch, when it is usable.
+    private func unlockGrant(_ grant: OfflineGrant, expectedUser: String?, generation: UInt64) -> GrantUnlock {
+        // A grant stored while nobody was signed in names no user.
+        guard !grant.userId.isEmpty else { return .notUsable }
+        if let expectedUser, grant.userId != expectedUser { return .notUsable }
+        if grant.method == "pin" { return .failedClosed }
+        if Self.isGrantExpired(grant) { return .notUsable }
+        let installed = installOfflineIdentity(Self.identity(of: grant), generation: generation, unlockedGrant: true)
+        return installed ? .unlocked : .failedClosed
+    }
+
+    /// A grant with no expiry, or one that cannot be read, counts as expired.
+    static func isGrantExpired(_ grant: OfflineGrant, now: Date = Date()) -> Bool {
+        guard let expiresAt = grant.expiresAt, let date = parseIsoDate(expiresAt) else { return true }
+        return date < now
+    }
+
+    /// An ISO-8601 timestamp with or without fractional seconds: the server
+    /// writes the grant's `expiresAt` with milliseconds (`toISOString()`),
+    /// which the default `ISO8601DateFormatter` does not read.
+    static func parseIsoDate(_ value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
+    }
+
+    private static func identity(of grant: OfflineGrant) -> OfflineIdentity {
+        OfflineIdentity(
+            userId: grant.userId,
+            appId: grant.appId,
+            rootDocId: grant.rootDocId,
+            email: grant.email,
+            name: grant.name,
+            expiresAt: grant.expiresAt,
+            method: grant.method ?? "signed"
+        )
+    }
+
+    /// Set an offline identity found at launch, unless anything changed the
+    /// session since the resume began. Rebinds the user-scoped storage through
+    /// the identity-changed path and reports the offline state.
+    private func installOfflineIdentity(_ identity: OfflineIdentity, generation: UInt64, unlockedGrant: Bool = false) -> Bool {
+        let installed = lock.withLock { () -> Bool in
+            guard authGeneration == generation, currentToken == nil, offlineIdentity == nil,
+                  !blockNonInteractiveAuth else { return false }
+            offlineIdentity = identity
+            identityEpoch &+= 1
+            authGeneration &+= 1
+            return true
+        }
+        guard installed else { return false }
+        logger.debug("Resumed offline", "userId:", identity.userId, "method:", identity.method)
+        let notify = lock.withLock { identityChangedHandler }
+        notify?("offlineResume", false)
+        if unlockedGrant { emitter?.emit(OfflineAuthUnlockedEvent(userId: identity.userId)) }
+        emitter?.emit(AuthStateEvent(authenticated: true, mode: getNetworkMode(), userId: identity.userId, offline: true))
+        return true
     }
 
     /// Make refreshes wait for the launch restore's signed-out check. Called
@@ -2328,6 +2758,13 @@ public final class AuthController: @unchecked Sendable {
     // MARK: - Offline Access Grants
 
     /// Enable offline access by requesting a grant from the server and storing it in the Keychain.
+    ///
+    /// With `allowPinFallback` (and not `preferBiometric`), `pinProvider` is
+    /// asked once for the PIN before the request, and the grant is stored
+    /// sealed under a key derived from it: only `userId`, `appId`,
+    /// `expiresAt` and `method` stay in clear. With no `pinProvider`, or one
+    /// that answers an empty PIN, nothing is requested or stored and the
+    /// result is `enabled: false` with reason `"pin_required"`.
     public func enableOfflineAccess(options: EnableOfflineAccessOptions = EnableOfflineAccessOptions()) async throws -> EnableOfflineAccessResult {
         let transport = try requireTransport()
 
@@ -2335,19 +2772,13 @@ public final class AuthController: @unchecked Sendable {
             throw JsBaoError(code: .invalidArgument, message: "Cannot enable offline access while in offline mode")
         }
 
-        let body: [String: JSONValue] = ["ttlDays": .number(Double(options.ttlDays))]
-        let response: OfflineGrantResponse = try await transport.request(
-            method: .post,
-            path: "/auth/offline-grant",
-            body: body
-        )
-
         // Grant-method selection (mirrors JS authController.enableOfflineAccess):
         // the default grant is the non-biometric "signed" method. Biometric is
         // strictly opt-in via `preferBiometric` — when set, the grant is stored
         // behind a Keychain biometric ACL and labeled "largeBlob" to match the
         // JS unlock-method taxonomy ("largeBlob" | "pin" | "signed"). PIN
-        // fallback (`allowPinFallback` + `pinProvider`) labels the grant "pin".
+        // fallback (`allowPinFallback` + `pinProvider`) seals the grant under
+        // the PIN and labels it "pin".
         let method: String
         if options.preferBiometric {
             method = "largeBlob"
@@ -2356,6 +2787,25 @@ public final class AuthController: @unchecked Sendable {
         } else {
             method = "signed"
         }
+
+        // The PIN is asked for before anything is requested: without one, no
+        // grant is stored unprotected under the "pin" label.
+        var pin: String?
+        if method == "pin" {
+            let answered = await options.pinProvider?() ?? ""
+            guard !answered.isEmpty else {
+                logger.debug("PIN fallback asked for without a PIN; offline access not enabled")
+                return EnableOfflineAccessResult(enabled: false, reason: "pin_required")
+            }
+            pin = answered
+        }
+
+        let body: [String: JSONValue] = ["ttlDays": .number(Double(options.ttlDays))]
+        let response: OfflineGrantResponse = try await transport.request(
+            method: .post,
+            path: "/auth/offline-grant",
+            body: body
+        )
 
         // Build grant record
         let userId = getUserId() ?? ""
@@ -2367,18 +2817,44 @@ public final class AuthController: @unchecked Sendable {
             email: response.email,
             name: response.name,
             expiresAt: response.expiresAt,
-            method: method
+            method: method,
+            token: response.token
         )
+
+        // What is stored: a PIN grant sealed, its store copy the clear part
+        // only; any other grant as it is.
+        let stored: OfflineGrant
+        let storeCopy: OfflineGrant
+        if let pin {
+            guard let wrapped = OfflineGrant.pinWrapped(claims: grant, pin: pin) else {
+                throw JsBaoError(code: .unavailable, message: "The offline grant could not be sealed under the PIN")
+            }
+            stored = wrapped
+            storeCopy = wrapped.pinHeader
+        } else {
+            stored = grant
+            storeCopy = grant
+        }
 
         // Store in Keychain. Biometric protection is gated on the opt-in
         // `preferBiometric` flag (JS default is the non-biometric grant).
-        let grantData = try JSONEncoder().encode(grant)
-        try keychainHelper.save(key: "grant", data: grantData, requireBiometric: options.preferBiometric)
-
-        // Also store in OfflineStore for metadata access
-        try await offlineStore.putGrant(appId: appId, userId: userId, key: "grant", record: grant)
+        // Also store in OfflineStore for metadata access. A PIN grant's copy
+        // is written first: a store write that fails or is cut short then
+        // leaves a copy that says `pin` over the earlier Keychain grant
+        // (refused, never unlocked), and never a copy without the label over
+        // a protected Keychain grant.
+        let grantData = try JSONEncoder().encode(stored)
+        if pin != nil {
+            try await offlineStore.putGrant(appId: appId, userId: userId, key: "grant", record: storeCopy)
+            try keychainHelper.save(key: "grant", data: grantData, requireBiometric: options.preferBiometric)
+        } else {
+            try keychainHelper.save(key: "grant", data: grantData, requireBiometric: options.preferBiometric)
+            try await offlineStore.putGrant(appId: appId, userId: userId, key: "grant", record: storeCopy)
+        }
 
         lock.withLock {
+            offlineGrantRevision &+= 1
+            let before = knownUserIdLocked()
             offlineIdentity = OfflineIdentity(
                 userId: grant.userId,
                 appId: grant.appId,
@@ -2386,11 +2862,12 @@ public final class AuthController: @unchecked Sendable {
                 email: grant.email,
                 name: grant.name,
                 expiresAt: grant.expiresAt,
-                method: grant.method ?? "signed"
+                method: method
             )
+            if knownUserIdLocked() != before { identityEpoch &+= 1 }
         }
 
-        emitter?.emit(OfflineAuthEnabledEvent(method: grant.method ?? "signed"))
+        emitter?.emit(OfflineAuthEnabledEvent(method: method))
 
         // Same projection `AuthAPI` used to perform on the raw grant dict:
         // a decodable response counts as enabled unless the server says
@@ -2404,40 +2881,65 @@ public final class AuthController: @unchecked Sendable {
 
     /// Unlock offline access by reading the grant from the Keychain.
     /// If biometric-protected, this triggers Face ID / Touch ID automatically.
+    ///
+    /// The grant's user becomes the signed-in user while no token is held:
+    /// `isAuthenticated()` is true and the user-scoped storage is rebound for
+    /// them. Refused, returning `false` with an `OfflineAuthFailedEvent`, for
+    /// a PIN-protected grant (`"pin_required"`: unlock it with
+    /// `unlockOffline(pinProvider:)`), for a `pin` grant an earlier build
+    /// stored without PIN protection (`"pin_unverified"`), and while a token
+    /// for another user is held (`"user_mismatch"`). No refusal changes
+    /// anything. A grant stored while nobody was signed in names no user and
+    /// is never unlocked.
     public func unlockOffline() async throws -> Bool {
+        try await unlockOffline(pinProvider: nil)
+    }
+
+    /// Unlock offline access, asking `pinProvider` for the PIN when the
+    /// stored grant is PIN-protected. Any other grant unlocks as
+    /// `unlockOffline()` unlocks it, and the provider is not asked.
+    ///
+    /// For a PIN-protected grant the provider is asked once, after every
+    /// check that needs no PIN passed, and with no lock held. A wrong or
+    /// empty PIN is refused with `"pin_incorrect"` and leaves the grant
+    /// stored; a grant whose wrapping does not decode, or whose sealed claims
+    /// disagree with its clear part, with `"invalid_grant"`; and an unlock
+    /// that a sign-out, a token or a change of the stored grant overtook
+    /// while the provider was asked, with `"interrupted"`.
+    func unlockOffline(pinProvider: (@Sendable () async -> String)?) async throws -> Bool {
         do {
             guard let grantData = try keychainHelper.load(key: "grant") else {
                 logger.debug("No offline grant found in Keychain")
                 return false
             }
-
-            let grant = try JSONDecoder().decode(OfflineGrant.self, from: grantData)
+            let grant: OfflineGrant
+            do {
+                grant = try JSONDecoder().decode(OfflineGrant.self, from: grantData)
+            } catch {
+                // A record that says `pin` is refused however the rest of it
+                // is formed; any other is a failure as before.
+                if OfflineGrant.storedMethod(of: grantData).method == "pin" { return refusePinGrant() }
+                throw error
+            }
+            guard !grant.userId.isEmpty else {
+                // Stored by `enableOfflineAccess` while nobody was signed in.
+                logger.debug("The offline grant names no user; nothing to unlock")
+                return false
+            }
+            var copySaysPin = false
+            if case .found(let copy) = await offlineStore.lookupGrant(), copy.method == "pin" { copySaysPin = true }
+            if (copySaysPin || grant.method == "pin") && !grant.isPinWrapped { return refusePinGrant() }
+            if grant.isPinWrapped {
+                return await unlockPinGrant(grant, data: grantData, pinProvider: pinProvider)
+            }
 
             // Check expiry
-            if let expiresAt = grant.expiresAt,
-               let date = ISO8601DateFormatter().date(from: expiresAt),
-               date < Date() {
+            if Self.isGrantExpired(grant) {
                 logger.warn("Offline grant expired")
                 emitter?.emit(OfflineAuthFailedEvent(reason: "expired"))
                 return false
             }
-
-            lock.withLock {
-                offlineIdentity = OfflineIdentity(
-                    userId: grant.userId,
-                    appId: grant.appId,
-                    rootDocId: grant.rootDocId,
-                    email: grant.email,
-                    name: grant.name,
-                    expiresAt: grant.expiresAt,
-                    method: grant.method ?? "signed"
-                )
-                // Set user context from grant
-                currentUserId = grant.userId
-            }
-
-            emitter?.emit(OfflineAuthUnlockedEvent(userId: grant.userId))
-            return true
+            return commitUnlock(Self.identity(of: grant), captured: nil, grantData: nil)
         } catch KeychainError.biometricCancelled {
             emitter?.emit(OfflineAuthFailedEvent(reason: "biometric_cancelled"))
             return false
@@ -2446,6 +2948,123 @@ public final class AuthController: @unchecked Sendable {
             emitter?.emit(OfflineAuthFailedEvent(reason: error.localizedDescription))
             return false
         }
+    }
+
+    /// Set `identity` as the offline identity of an explicit unlock and
+    /// report it. With `captured`, only when nothing changed the session or
+    /// the stored grant since it was captured (its `authGeneration` and
+    /// `offlineGrantRevision`) and the stored grant is still `grantData`
+    /// (`"interrupted"` otherwise). Refused with `"expired"` for an identity
+    /// past its expiry and `"user_mismatch"` while another user's token is
+    /// held.
+    private func commitUnlock(
+        _ identity: OfflineIdentity, captured: (generation: UInt64, revision: UInt64)?, grantData: Data?
+    ) -> Bool {
+        if captured != nil {
+            let current = try? keychainHelper.load(key: "grant")
+            guard current == grantData else { return refuseUnlock("interrupted") }
+            if Self.isIdentityExpired(identity) { return refuseUnlock("expired") }
+        }
+        enum Outcome { case mismatch, interrupted, unlocked(changed: Bool, offline: Bool) }
+        let outcome: Outcome = lock.withLock {
+            // The record read above may predate a revocation or a new grant
+            // that finished since; their revision bump is seen here, under
+            // the same lock that installs the identity.
+            if let captured, authGeneration != captured.generation || offlineGrantRevision != captured.revision {
+                return .interrupted
+            }
+            if currentToken != nil, let tokenUser = currentUserId, tokenUser != identity.userId {
+                return .mismatch
+            }
+            let before = knownUserIdLocked()
+            offlineIdentity = identity
+            authGeneration &+= 1
+            let changed = knownUserIdLocked() != before
+            if changed { identityEpoch &+= 1 }
+            return .unlocked(changed: changed, offline: currentToken == nil)
+        }
+        switch outcome {
+        case .interrupted:
+            return refuseUnlock("interrupted")
+        case .mismatch:
+            logger.warn("Not unlocking the offline grant: it is another user's than the signed-in one")
+            return refuseUnlock("user_mismatch")
+        case .unlocked(let changed, let offline):
+            if changed {
+                let notify = lock.withLock { identityChangedHandler }
+                notify?("offlineUnlock", false)
+            }
+            emitter?.emit(OfflineAuthUnlockedEvent(userId: identity.userId))
+            emitter?.emit(AuthStateEvent(authenticated: true, mode: getNetworkMode(), userId: identity.userId, offline: offline))
+            return true
+        }
+    }
+
+    /// Refuse an explicit unlock with `reason`; changes nothing.
+    private func refuseUnlock(_ reason: String) -> Bool {
+        emitter?.emit(OfflineAuthFailedEvent(reason: reason))
+        return false
+    }
+
+    /// Unlock a PIN-protected grant: every check that needs no PIN first,
+    /// then the provider, then the claims the PIN opens.
+    private func unlockPinGrant(
+        _ grant: OfflineGrant, data grantData: Data, pinProvider: (@Sendable () async -> String)?
+    ) async -> Bool {
+        guard let sealed = grant.pinSealed, Self.isWellFormed(sealed) else {
+            logger.warn("Not unlocking the offline grant: its PIN wrapping does not decode")
+            return refuseUnlock("invalid_grant")
+        }
+        if Self.isGrantExpired(grant) {
+            logger.warn("Offline grant expired")
+            return refuseUnlock("expired")
+        }
+        let mismatch = lock.withLock { currentToken != nil && currentUserId != nil && currentUserId != grant.userId }
+        if mismatch {
+            logger.warn("Not unlocking the offline grant: it is another user's than the signed-in one")
+            return refuseUnlock("user_mismatch")
+        }
+        guard let pinProvider else {
+            logger.debug("The offline grant is PIN-protected and no PIN was supplied")
+            return refuseUnlock("pin_required")
+        }
+        let captured = lock.withLock { (generation: authGeneration, revision: offlineGrantRevision) }
+        let pin = await pinProvider()
+        guard !pin.isEmpty, let plaintext = OfflinePinCipher.openWithPin(sealed, pin: pin) else {
+            return refuseUnlock("pin_incorrect")
+        }
+        guard let claims = try? JSONDecoder().decode(OfflineGrant.SealedClaims.self, from: plaintext),
+              claims.userId == grant.userId, claims.appId == grant.appId, claims.expiresAt == grant.expiresAt
+        else {
+            logger.warn("Not unlocking the offline grant: its sealed claims disagree with its clear part")
+            return refuseUnlock("invalid_grant")
+        }
+        let identity = OfflineIdentity(
+            userId: claims.userId, appId: claims.appId, rootDocId: claims.rootDocId,
+            email: claims.email, name: claims.name, expiresAt: claims.expiresAt, method: "pin"
+        )
+        return commitUnlock(identity, captured: captured, grantData: grantData)
+    }
+
+    /// Whether every part of a PIN wrapping decodes and its rounds are in
+    /// range, so a derivation can run.
+    static func isWellFormed(_ sealed: OfflinePinCipher.Sealed) -> Bool {
+        guard (1...OfflinePinCipher.maxIterations).contains(sealed.iterations) else { return false }
+        return [sealed.saltB64, sealed.wrappedDekIvB64, sealed.wrappedDekCtB64, sealed.ivB64, sealed.ciphertextB64]
+            .allSatisfy { OfflinePinCipher.decodeBase64Url($0) != nil }
+    }
+
+    static func isIdentityExpired(_ identity: OfflineIdentity, now: Date = Date()) -> Bool {
+        guard let expiresAt = identity.expiresAt, let date = parseIsoDate(expiresAt) else { return true }
+        return date < now
+    }
+
+    /// A `pin` grant with no PIN wrapping was stored unprotected by an
+    /// earlier build, and no PIN can be checked, so it is never unlocked.
+    private func refusePinGrant() -> Bool {
+        logger.warn("Not unlocking a PIN-fallback offline grant: its PIN cannot be verified")
+        emitter?.emit(OfflineAuthFailedEvent(reason: "pin_unverified"))
+        return false
     }
 
     /// Check if an offline grant exists in the Keychain.
@@ -2457,7 +3076,8 @@ public final class AuthController: @unchecked Sendable {
     public func getOfflineGrantStatus() -> OfflineGrantStatus {
         let identity = lock.withLock { offlineIdentity }
 
-        guard let identity = identity else {
+        // A resumed last user is not a grant.
+        guard let identity = identity, identity.method != "lastUser" else {
             return OfflineGrantStatus(
                 available: keychainHelper.exists(key: "grant"),
                 expiresAt: nil,
@@ -2468,7 +3088,7 @@ public final class AuthController: @unchecked Sendable {
 
         var daysLeft: Int?
         if let expiresAt = identity.expiresAt,
-           let date = ISO8601DateFormatter().date(from: expiresAt) {
+           let date = Self.parseIsoDate(expiresAt) {
             daysLeft = max(0, Calendar.current.dateComponents([.day], from: Date(), to: date).day ?? 0)
         }
 
@@ -2481,14 +3101,49 @@ public final class AuthController: @unchecked Sendable {
     }
 
     /// Renew the offline grant while online by requesting a new grant from the server.
+    ///
+    /// A PIN-protected grant of the signed-in user is renewed only under a
+    /// PIN: without `allowPinFallback` and a `pinProvider` (or
+    /// `preferBiometric`), this returns `false`, requests nothing and keeps
+    /// the stored grant. It does the same when the stored grant cannot be
+    /// read, which leaves its protection unknown. With them, the new grant is
+    /// sealed under a new data key and salt from the PIN the provider
+    /// answers; an empty PIN returns `false`.
     public func renewOfflineGrantOnline(options: EnableOfflineAccessOptions = EnableOfflineAccessOptions()) async throws -> Bool {
         guard getNetworkMode() != .offline else {
             throw JsBaoError(code: .invalidArgument, message: "Must be online to renew offline grant")
         }
+        let keepsProtection = options.preferBiometric || (options.allowPinFallback && options.pinProvider != nil)
+        if !keepsProtection, await mayHoldPinGrantOfSignedInUser() {
+            logger.debug("Not renewing an offline grant that is, or may be, PIN-protected without a PIN")
+            return false
+        }
 
-        let _ = try await enableOfflineAccess(options: options)
+        let result = try await enableOfflineAccess(options: options)
+        if !result.enabled, result.reason == "pin_required" { return false }
         emitter?.emit(OfflineAuthRenewedEvent())
         return true
+    }
+
+    /// Whether the stored grant is a PIN-protected one of the signed-in user,
+    /// or may be: a Keychain read that fails shows no grant to be unprotected,
+    /// so it answers `true`. The Keychain record decides. Only a store copy
+    /// that says `largeBlob` answers without it, so a biometric grant's
+    /// Keychain item is not read (which would prompt); a copy with any other
+    /// label may be stale and is not taken as evidence that the Keychain
+    /// grant is unprotected.
+    private func mayHoldPinGrantOfSignedInUser() async -> Bool {
+        guard let userId = getUserId() else { return false }
+        if case .found(let copy) = await offlineStore.lookupGrant(), copy.method == "largeBlob" { return false }
+        let data: Data?
+        do {
+            data = try keychainHelper.load(key: "grant")
+        } catch {
+            logger.warn("The stored offline grant could not be read:", error.localizedDescription)
+            return true
+        }
+        guard let data, let grant = try? JSONDecoder().decode(OfflineGrant.self, from: data) else { return false }
+        return grant.isPinWrapped && grant.userId == userId
     }
 
     /// Revoke the offline grant, removing it from the Keychain.
@@ -2498,7 +3153,14 @@ public final class AuthController: @unchecked Sendable {
         let userId = getUserId() ?? ""
         try? await offlineStore.deleteGrant(appId: appId, userId: userId, key: "grant")
 
-        lock.withLock { offlineIdentity = nil }
+        lock.withLock {
+            // A PIN unlock that read the record before the delete above does
+            // not commit after this.
+            offlineGrantRevision &+= 1
+            let before = knownUserIdLocked()
+            offlineIdentity = nil
+            if knownUserIdLocked() != before { identityEpoch &+= 1 }
+        }
 
         emitter?.emit(OfflineAuthRevokedEvent(wipeLocal: options.wipeLocal))
     }
@@ -2776,6 +3438,8 @@ struct PasskeyAuthFinishEnvelope: Decodable, Sendable {
 /// Keychain, plus the `enabled`/`method`/`reason` projection the public
 /// `EnableOfflineAccessResult` exposes.
 struct OfflineGrantResponse: Decodable, Sendable {
+    /// The grant the server signed; stored with the grant.
+    let token: String?
     let rootDocId: String?
     let email: String?
     let name: String?

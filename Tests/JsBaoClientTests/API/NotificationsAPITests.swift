@@ -137,38 +137,6 @@ final class NotificationsAPITests: XCTestCase {
         XCTAssertEqual(result.updated, 3)
     }
 
-    func test_send_POSTsParams_andDecodesResults() async throws {
-        let r = CallRecorder()
-        let api = NotificationsAPI(transport: r)
-        r.response = [
-            "results": [
-                ["channel": "in-app", "status": "delivered", "notificationId": "ntf9"],
-            ],
-            "deduplicated": false,
-        ]
-        let params = SendNotificationParams(
-            title: "Hi",
-            body: "There",
-            target: .init(userId: "u1"),
-            channels: ["in-app", "ios"],
-            idempotencyKey: "k1"
-        )
-        let result = try await api.send(params: params)
-        XCTAssertEqual(r.method, "POST")
-        XCTAssertEqual(r.path, "/notifications/send")
-        let body = r.body as? [String: Any]
-        XCTAssertEqual(body?["title"] as? String, "Hi")
-        XCTAssertEqual(body?["body"] as? String, "There")
-        XCTAssertEqual((body?["target"] as? [String: Any])?["userId"] as? String, "u1")
-        XCTAssertEqual(body?["channels"] as? [String], ["in-app", "ios"])
-        XCTAssertEqual(body?["idempotencyKey"] as? String, "k1")
-        XCTAssertEqual(result.results.count, 1)
-        XCTAssertEqual(result.results.first?.channel, "in-app")
-        XCTAssertEqual(result.results.first?.status, "delivered")
-        XCTAssertEqual(result.results.first?.notificationId, "ntf9")
-        XCTAssertEqual(result.deduplicated, false)
-    }
-
     // MARK: - Push device routes
 
     func test_registerDevice_POST_toPushTokens() async throws {

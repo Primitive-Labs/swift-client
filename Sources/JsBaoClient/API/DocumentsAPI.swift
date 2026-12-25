@@ -53,11 +53,13 @@ public final class DocumentsAPI: @unchecked Sendable {
     }
 
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/aliases
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public var aliases: DocumentAliasesAPI { _aliases }
     private let _aliases: DocumentAliasesAPI
     /// Bulk loads of a large document.
     /// - Stability: production
+    /// - Serves: POST /app/{appId}/api/documents/{documentId}/ingest
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public var ingests: DocumentIngestsAPI { _ingests }
     private let _ingests: DocumentIngestsAPI
@@ -450,6 +452,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// let open = try records.query("Note", ["done": false])
     /// ```
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "documents.records is deprecated with the documents family. Use client.db3.records, which answers the same records. It keeps answering until a later removal project. (api-surface-stability)")
     public func records(_ documentId: String) -> DocumentRecords {
         JsBaoClient.modelFreeRecords(documentId, client: client, logger: logger)
@@ -847,6 +850,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// alias — that path resolves as `GET /documents/:documentId` with the
     /// literal id `"root"` and fails.
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func getRoot() async throws -> DocumentInfo {
         guard let client else {
@@ -933,7 +937,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// Revoke a group's permission on a document, the group named by type
     /// and id.
     /// - Stability: production
-    @available(*, deprecated, message: "Groups are addressed by groupId alone: use revokeGroupPermission(documentId:groupId:). Removed by #4718.")
+    @available(*, deprecated, message: "Groups are addressed by groupId alone: use revokeGroupPermission(documentId:groupId:). Removed by #7034.")
     public func revokeGroupPermission(
         documentId: String,
         groupType: String,
@@ -1022,6 +1026,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// hit the server. Requires the `documentManager` to be wired by
     /// `JsBaoClient.setupSubApis`.
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func isOpen(documentId: String) -> Bool {
         return documentManager?.isOpen(documentId) ?? false
@@ -1030,6 +1035,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// Check whether a document has a pending local create that has
     /// not been committed to the server.
     /// - Stability: production
+    /// - Serves: POST /app/{appId}/api/documents
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func isPendingCreate(documentId: String) -> Bool {
         return documentManager?.isPendingCreate(documentId) ?? false
@@ -1037,6 +1043,7 @@ public final class DocumentsAPI: @unchecked Sendable {
 
     /// Check whether a document has a local copy stored on this device.
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func hasLocalCopy(documentId: String) -> Bool {
         return documentManager?.hasLocalCopy(documentId) ?? false
@@ -1046,6 +1053,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// cached permission is `reader`). Local-only check. Mirrors js-bao's
     /// `documents.isReadOnly(documentId)`.
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/permissions
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func isReadOnly(documentId: String) -> Bool {
         return documentManager?.getPermission(documentId) == .reader
@@ -1054,6 +1062,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// List the IDs of all currently open documents. Local-only. Mirrors
     /// js-bao's `documents.listOpen()`.
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func listOpen() -> [String] {
         return documentManager?.listOpenDocuments() ?? []
@@ -1063,6 +1072,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// Synchronous local read — an alias of `inSync`. Mirrors js-bao's
     /// `documents.isSynced(documentId)`.
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func isSynced(documentId: String) -> Bool {
         return documentManager?.isSynced(documentId) ?? false
@@ -1072,6 +1082,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// server, as `{ documentId, title?, createdAt }` entries sourced from
     /// local metadata. Mirrors js-bao's async `documents.listPendingCreates()`.
     /// - Stability: production
+    /// - Serves: POST /app/{appId}/api/documents
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func listPendingCreates() async -> [PendingCreateInfo] {
         guard let mgr = documentManager else { return [] }
@@ -1090,6 +1101,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// `listPendingCreates()` (`{ documentId, title?, createdAt }`),
     /// sourced from local metadata — no network.
     /// - Stability: production
+    /// - Serves: POST /app/{appId}/api/documents
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func getPendingCreate(documentId: String) async -> PendingCreateInfo? {
         guard let mgr = documentManager, mgr.isPendingCreate(documentId) else { return nil }
@@ -1105,6 +1117,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// the document's local data is also evicted after cancellation.
     /// Mirrors js-bao's `documents.cancelPendingCreate(documentId, { evictLocal })`.
     /// - Stability: production
+    /// - Serves: POST /app/{appId}/api/documents
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func cancelPendingCreate(
         documentId: String,
@@ -1129,6 +1142,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// when its create had already landed. A failure the client keeps
     /// retrying throws.
     /// - Stability: production
+    /// - Serves: POST /app/{appId}/api/documents
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func commitOfflineCreate(
         documentId: String,
@@ -1156,6 +1170,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// last observed by the local document manager. Returns `nil`
     /// when the document isn't open locally.
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/permissions
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func getDocumentPermission(documentId: String) -> DocumentPermission? {
         return documentManager?.getPermission(documentId)
@@ -1166,6 +1181,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// accessor (whose IndexedDB read is inherently asynchronous); the
     /// Swift read itself is a synchronous SQLite / in-memory lookup.
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func getLocalMetadata(documentId: String) async -> LocalMetadataEntry? {
         return documentManager?.getLocalMetadata(documentId)
@@ -1175,6 +1191,7 @@ public final class DocumentsAPI: @unchecked Sendable {
 
     /// Get a blob context scoped to a specific document.
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/blobs
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func blobs(documentId: String) -> DocumentBlobContext {
         return DocumentBlobContext(
@@ -1221,6 +1238,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// (the default) returns uploads across **all** documents; pass a
     /// `documentId` to scope to one. Mirrors JS `documents.uploads(documentId?)`.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, unavailable, renamed: "uploadsAsync(documentId:)")
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func uploads(documentId: String? = nil) -> [BlobUploadStatus] {
@@ -1231,6 +1249,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// (the default) returns uploads across **all** documents; pass a
     /// `documentId` to scope to one. Mirrors JS `documents.uploads(documentId?)`.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func uploadsAsync(documentId: String? = nil) async -> [BlobUploadStatus] {
         return await blobManager.listUploads(documentId: documentId)
@@ -1242,6 +1261,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// tracked. Mirrors JS `documents.pauseUpload(documentId, blobId)`
     /// (Swift makes `documentId` optional for the cross-document form).
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, unavailable, renamed: "pauseUploadAsync(blobId:documentId:)")
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     @discardableResult
@@ -1254,6 +1274,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// the match. Returns `false` if no matching, pausable upload is
     /// tracked. Mirrors JS `documents.pauseUpload(documentId, blobId)`.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     @discardableResult
     public func pauseUploadAsync(blobId: String, documentId: String? = nil) async -> Bool {
@@ -1265,6 +1286,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// the match. Returns `false` if no matching, paused upload is
     /// tracked. Mirrors JS `documents.resumeUpload(documentId, blobId)`.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, unavailable, renamed: "resumeUploadAsync(blobId:documentId:)")
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     @discardableResult
@@ -1277,6 +1299,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// the match. Returns `false` if no matching, paused upload is
     /// tracked. Mirrors JS `documents.resumeUpload(documentId, blobId)`.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     @discardableResult
     public func resumeUploadAsync(blobId: String, documentId: String? = nil) async -> Bool {
@@ -1287,6 +1310,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// paused. With `documentId == nil` (the default) pauses uploads across
     /// **all** documents; pass a `documentId` to scope.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func pauseAllUploadsAsync(documentId: String? = nil) async {
         await blobManager.pauseAll(documentId: documentId)
@@ -1296,6 +1320,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// in the retry rotation. With `documentId == nil` (the default) resumes
     /// uploads across **all** documents; pass a `documentId` to scope.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func resumeAllUploadsAsync(documentId: String? = nil) async {
         await blobManager.resumeAll(documentId: documentId)
@@ -1304,6 +1329,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// Set the maximum number of concurrent blob uploads (app-wide),
     /// returning once the setting is in effect.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func setUploadConcurrencyAsync(_ concurrency: Int) async {
         await blobManager.setUploadConcurrency(concurrency)
@@ -1315,6 +1341,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// `BlobManager` is an actor, so this is an `async` property: a
     /// synchronous snapshot would answer from a stale image.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public var uploadConcurrency: Int {
         get async { await blobManager.getUploadConcurrency() }
@@ -1542,6 +1569,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// on this device throws `.db3LocalOnly`, `force` or not: this copy is
     /// its only one, and `client.db3.delete` removes it.
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func evict(
         documentId: String,
@@ -1578,6 +1606,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// kept in either form. The top-level client doesn't expose a
     /// dedicated `evictAll` — we walk the index here.
     /// - Stability: production
+    /// - Serves: inbound subscribe
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func evictAll(
         options: EvictAllDocumentsOptions = EvictAllDocumentsOptions()
@@ -1738,6 +1767,7 @@ public final class DocumentBlobContext: @unchecked Sendable {
 
     /// Upload a blob to the document.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func upload(data: Data, options: BlobUploadSourceOptions = BlobUploadSourceOptions()) async throws -> BlobUploadResult {
         try await refuseIfLocalOnly()
@@ -1787,6 +1817,7 @@ public final class DocumentBlobContext: @unchecked Sendable {
     ///   - attachmentFilename: override the download filename (RFC 5987-encoded),
     ///     mirroring JS `BlobDownloadUrlParams.attachmentFilename`.
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/blobs/{blobId}/download
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func downloadUrl(
         blobId: String,
@@ -1833,6 +1864,7 @@ public final class DocumentBlobContext: @unchecked Sendable {
     ///     used and is not removed. Mirrors JS
     ///     `BlobReadOptions.retainLocal`.
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/blobs/{blobId}/download
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func read(
         blobId: String, force: Bool = false, disposition: BlobDisposition? = nil, retainLocal: Bool = true
@@ -1846,6 +1878,7 @@ public final class DocumentBlobContext: @unchecked Sendable {
 
     /// Read a blob and decode it as a UTF-8 `String`. Mirrors JS `read(blobId, { as: "text" })`.
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/blobs/{blobId}/download
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func read(
         blobId: String, as type: String.Type, force: Bool = false, disposition: BlobDisposition? = nil, retainLocal: Bool = true
@@ -1864,6 +1897,7 @@ public final class DocumentBlobContext: @unchecked Sendable {
     /// Read a blob and JSON-decode it into a `Decodable` type. Built on the
     /// raw `read(blobId:)`; mirrors a typed JSON read over the JS `read` bytes.
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/blobs/{blobId}/download
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func read<T: Decodable>(
         blobId: String, as type: T.Type, force: Bool = false, disposition: BlobDisposition? = nil, retainLocal: Bool = true
@@ -1885,6 +1919,7 @@ public final class DocumentBlobContext: @unchecked Sendable {
     /// - Throws: `.invalidArgument` when a blob id is exactly `.` or `..`,
     ///   before anything is removed.
     /// - Stability: beta
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/blobs/{blobId}/download
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3.blobs(_:).evict(blobIds:)). It keeps answering until a later removal project. (api-surface-stability)")
     @discardableResult
     public func evict(blobIds: [String]) async throws -> BlobEvictResult {
@@ -1900,6 +1935,7 @@ public final class DocumentBlobContext: @unchecked Sendable {
     ///   - blobIds: the blobs to warm into the cache.
     ///   - concurrency: max concurrent downloads (defaults to 2, matching JS).
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/blobs/{blobId}/download
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func prefetch(blobIds: [String], concurrency: Int = 2) async {
         if await refusal() != nil { return }
@@ -1917,6 +1953,7 @@ public final class DocumentBlobContext: @unchecked Sendable {
     /// path with `upload(data:)` but returns the narrowed `{ blobId, numBytes,
     /// bytesTransferred }` queue shape rather than the full result.
     /// - Stability: production
+    /// - Serves: PUT /app/{appId}/api/documents/{documentId}/blobs/{blobId}
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     @discardableResult
     public func uploadFile(data: Data, options: BlobUploadSourceOptions = BlobUploadSourceOptions()) async throws -> BlobUploadFileResult {
@@ -1943,6 +1980,7 @@ public final class DocumentBlobContext: @unchecked Sendable {
     /// The current status of all tracked uploads for this document, newest
     /// first. Mirrors JS `uploads()` (scoped to this document's id).
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, unavailable, renamed: "uploadsAsync()")
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func uploads() -> [BlobUploadStatus] {
@@ -1954,6 +1992,7 @@ public final class DocumentBlobContext: @unchecked Sendable {
     /// queue verbs of this context reach its documents uploads only: a db3
     /// upload of the same id is `client.db3.blobs(_:)`'s.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func uploadsAsync() async -> [BlobUploadStatus] {
         return await blobManager.listUploads(documentId: documentId, family: .documents)
@@ -1962,6 +2001,7 @@ public final class DocumentBlobContext: @unchecked Sendable {
     /// Pause an in-progress upload for this document by blob ID. Returns `false`
     /// if no matching, pausable upload is tracked. Mirrors JS `pauseUpload`.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, unavailable, renamed: "pauseUploadAsync(blobId:)")
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     @discardableResult
@@ -1972,6 +2012,7 @@ public final class DocumentBlobContext: @unchecked Sendable {
     /// Pause an in-progress upload for this document by blob ID. Returns `false`
     /// if no matching, pausable upload is tracked. Mirrors JS `pauseUpload`.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     @discardableResult
     public func pauseUploadAsync(blobId: String) async -> Bool {
@@ -1981,6 +2022,7 @@ public final class DocumentBlobContext: @unchecked Sendable {
     /// Resume a paused upload for this document by blob ID. Returns `false` if
     /// no matching, paused upload is tracked. Mirrors JS `resumeUpload`.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, unavailable, renamed: "resumeUploadAsync(blobId:)")
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     @discardableResult
@@ -1991,6 +2033,7 @@ public final class DocumentBlobContext: @unchecked Sendable {
     /// Resume a paused upload for this document by blob ID. Returns `false` if
     /// no matching, paused upload is tracked. Mirrors JS `resumeUpload`.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     @discardableResult
     public func resumeUploadAsync(blobId: String) async -> Bool {
@@ -2000,6 +2043,7 @@ public final class DocumentBlobContext: @unchecked Sendable {
     /// Pause all in-progress uploads for this document, returning once they
     /// are paused. Mirrors JS `pauseAll`.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func pauseAllAsync() async {
         await blobManager.pauseAll(documentId: documentId, family: .documents)
@@ -2008,6 +2052,7 @@ public final class DocumentBlobContext: @unchecked Sendable {
     /// Resume all paused uploads for this document, returning once they are
     /// back in the retry rotation. Mirrors JS `resumeAll`.
     /// - Stability: production
+    /// - Serves: inbound getUploadUrl
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func resumeAllAsync() async {
         await blobManager.resumeAll(documentId: documentId, family: .documents)
@@ -2095,18 +2140,22 @@ public struct DocumentSchemaAnswer: Codable, Sendable, Equatable {
 
     /// Every model, by name: declared, and (on a format-3 document) observed.
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/schema
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public let schema: Models
     /// The declared and live models' names.
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/schema
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public let modelNames: [String]
     /// How many names `modelNames` holds.
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/schema
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public let modelCount: Int
     /// The models with query tables.
     /// - Stability: production
+    /// - Serves: GET /app/{appId}/api/documents/{documentId}/schema
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public let tableModels: [String]
 }

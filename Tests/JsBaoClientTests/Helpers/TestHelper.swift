@@ -14,6 +14,7 @@ func createTestClient(
     logLevel: LogLevel = .warn,
     analyticsAutoEvents: AnalyticsAutoEventsConfig = AnalyticsAutoEventsConfig(),
     deviceIndexes: Db3DeviceIndexes = .all,
+    staleWrites: Db3StaleWrites = .resend,
     storageReadyHoldForTest: (@Sendable () async -> Void)? = nil
 ) -> JsBaoClient {
     JsBaoClient(options: JsBaoClientOptions(
@@ -28,7 +29,8 @@ func createTestClient(
         storageConfig: storageConfig,
         autoNetwork: autoNetwork,
         analyticsAutoEvents: analyticsAutoEvents,
-        deviceIndexes: deviceIndexes
+        deviceIndexes: deviceIndexes,
+        staleWrites: staleWrites
     ), connectivityMonitor: nil, storageReadyHoldForTest: storageReadyHoldForTest)
 }
 

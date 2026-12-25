@@ -5,9 +5,9 @@ import XCTest
 ///
 /// A bucket's access is one of four presets: `BlobBucketPreset` has no
 /// `.custom` case, and the bucket params and `BlobBucketInfo` carry no
-/// `ruleSetId`. A bucket the server stored with a rule set answers
-/// `preset: "admin-only"` and `convertedFromRuleSet: true`; a response without
-/// the key (an older server) decodes it as `false`.
+/// `ruleSetId`. #7337 removed the converted-bucket mark: `BlobBucketInfo`
+/// has no `convertedFromRuleSet` member, and a response that still carries
+/// the key (an older server) decodes as one without it.
 ///
 /// Server-free (`*HermeticTests`): decoding and encoding are entirely
 /// client-side, so the payloads are literals.
@@ -41,18 +41,20 @@ final class BlobBucketRuleSetsRetiredHermeticTests: XCTestCase {
         return Set(object?.keys.map { $0 } ?? [])
     }
 
-    func testDecodesAConvertedBucket() throws {
+    func testBucketInfoHasNoConvertedFromRuleSetMember() throws {
+        let info = try JSONDecoder().decode(BlobBucketInfo.self, from: bucketJSON())
+        XCTAssertEqual(info.preset, .adminOnly)
+        XCTAssertFalse(labels(info).contains("convertedFromRuleSet"))
+    }
+
+    func testDecodesAResponseThatStillCarriesTheMark() throws {
         let info = try JSONDecoder().decode(
             BlobBucketInfo.self,
             from: bucketJSON(extra: "\"convertedFromRuleSet\": true,")
         )
         XCTAssertEqual(info.preset, .adminOnly)
-        XCTAssertTrue(info.convertedFromRuleSet)
-    }
-
-    func testDecodesAnAbsentMarkAsFalse() throws {
-        let info = try JSONDecoder().decode(BlobBucketInfo.self, from: bucketJSON())
-        XCTAssertFalse(info.convertedFromRuleSet)
+        XCTAssertEqual(info.bucketKey, "uploads")
+        XCTAssertFalse(labels(info).contains("convertedFromRuleSet"))
     }
 
     func testBucketInfoHasNoRuleSetIdMember() throws {

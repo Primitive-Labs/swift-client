@@ -5,11 +5,11 @@ import XCTest
 /// (#4737, project `role-based-groups-collections` phase 3).
 ///
 /// The collection's owner `C` is an ordinary app member who creates it from
-/// their own session, never the app owner: the app owner's session holds app
-/// authority, which the server admits before it reads the collection role.
+/// their own session. No app user holds app authority (#6968); the console
+/// does, which the server admits before it reads the collection role.
 /// `V` (viewer), `E` (editor), `M` (manager) and `G` (only in a group) are
-/// ordinary members too. The app owner's session is used once, where app
-/// authority is the point: naming another user on `resolveRole`.
+/// ordinary members too. The console is used once, where app authority is the
+/// point: naming another user on `resolveRole`.
 final class CollectionRolesLiveTests: XCTestCase {
     var ctx: TestContext!
     var testApp: TestApp!
@@ -133,10 +133,10 @@ final class CollectionRolesLiveTests: XCTestCase {
         ))
         XCTAssertEqual(named?.status, 403)
         XCTAssertEqual(named?.serverCode, "SUBJECT_USER_FORBIDDEN")
-        let byAppOwner = try await client(testApp.ownerJWT).collections.resolveRole(
+        let byConsole = try await client(testApp.consoleJWT).collections.resolveRole(
             collectionId: id, userId: viewer.userId
         )
-        XCTAssertEqual(byAppOwner, ResolvedCollectionRole(role: .viewer, source: .direct))
+        XCTAssertEqual(byConsole, ResolvedCollectionRole(role: .viewer, source: .direct))
 
         let lowered = try await ownerClient.collections.setMemberRole(
             collectionId: id, principal: "group:\(groupId)", role: .viewer

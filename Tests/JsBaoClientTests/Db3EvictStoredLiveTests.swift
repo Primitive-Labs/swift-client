@@ -87,8 +87,13 @@ final class Db3EvictStoredLiveTests: XCTestCase {
         _ = try await plain.openDocument(formatOne, options: OpenDocumentOptions(waitForLoad: .local))
         try plain.codegen.save(Self.note, id: RecordLogLiveApp.ulid(), values: ["title": .string("one")], in: formatOne)
         _ = await plain.closeDocument(formatOne)
+        // No record-log store of the user's is made (#7212), and the app file holds no record-log table.
         let host = await plain.db3Host()
-        XCTAssertFalse(try RecordLogStore.hasTables(host: XCTUnwrap(host)))
+        XCTAssertNil(host)
+        let storeFile = try await recordLogStoreFile(of: plain, live.app.ownerUserId)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storeFile))
+        let app = await plain.offlineStore.getStorageProvider()
+        XCTAssertFalse(try RecordLogStore.hasTables(host: XCTUnwrap(app as? any Format2SqlHost)))
         let none = try await plain.db3.stored()
         XCTAssertEqual(none, [])
     }
@@ -253,12 +258,12 @@ final class Db3EvictStoredLiveTests: XCTestCase {
 
     // MARK: - Behaviour 33
 
-    private func viewRows(_ client: JsBaoClient, _ id: String) async throws -> Int {
-        let found = await client.db3Host()
-        let host = try XCTUnwrap(found)
-        return try host.withConnection {
-            try $0.query("SELECT COUNT(*) AS n FROM record_log_view WHERE doc_id = ?", [.text(id)]).first?["n"].intValue ?? -1
-        }
+    /// The rows of `id` in `userId`'s record-log store file (the app owner's
+    /// by default), read from the file itself: signed out no user is known,
+    /// so the client answers no store (#7212). 0 when the file is gone.
+    private func viewRows(_ client: JsBaoClient, _ id: String, userId: String? = nil) async throws -> Int {
+        let file = try await recordLogStoreFile(of: client, userId ?? live.app.ownerUserId)
+        return try recordLogStoreCount(file, "SELECT COUNT(*) FROM record_log_view WHERE doc_id = ?", [id])
     }
 
     private func code(_ body: () throws -> Void) -> String {
@@ -350,8 +355,18 @@ final class Db3EvictStoredLiveTests: XCTestCase {
         XCTAssertEqual(try titles(x), [])
         let stored = try await x.db3.stored()
         XCTAssertEqual(stored, [])
-        let found = await x.db3Host()
-        let host = try XCTUnwrap(found)
-        XCTAssertEqual(try RecordLogStore.owner(host: host), member.userId)
+        // The previous user's store is kept, whole, in their own file (#7212);
+        // the member's store is the member's, when one exists yet.
+        let kept = try await viewRows(x, id)
+        XCTAssertEqual(kept, 2, "the previous user's rows wait for their next sign-in")
+        let ownerFile = try await recordLogStoreFile(of: x, live.app.ownerUserId)
+        XCTAssertEqual(
+            try recordLogStoreCount(ownerFile, "SELECT COUNT(*) FROM record_log_owner WHERE user_id = ?", [live.app.ownerUserId]), 1
+        )
+        if let host = await x.db3Host() {
+            XCTAssertEqual(try RecordLogStore.owner(host: host), member.userId)
+        }
+        let memberRows = try await viewRows(x, id, userId: member.userId)
+        XCTAssertEqual(memberRows, 0, "none of the previous user's rows are in the member's store")
     }
 }

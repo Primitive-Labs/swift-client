@@ -97,6 +97,12 @@ final class JsBaoEventPayloadTests: XCTestCase {
         accessRequestResolved,
         Db3AccessRequestCreatedEvent(accessRequestCreated),
         Db3AccessRequestResolvedEvent(accessRequestResolved),
+        RequestTimingEvent(
+            transport: .http, method: "GET", path: "/me", route: "/me", durationMs: 12, status: 200, ok: true,
+            serverMs: nil, networkMs: nil, serverTiming: nil, requestId: nil, slow: false
+        ),
+        Db3ChangedEvent(changes: [Db3LiveChange(id: "d1", reason: .deleted, changedAt: nil)], more: false),
+        SourceChangedEvent(sources: [Db3LiveSourceChange(container: .appWide, reason: .modified)], more: true),
     ]
 
     private static let accessRequestCreated = DocumentAccessRequestCreatedEvent(

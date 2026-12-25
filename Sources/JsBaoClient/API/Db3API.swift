@@ -324,13 +324,19 @@ public final class Db3API: @unchecked Sendable {
     private let blobManager: BlobManager
     /// The sender behind `uploadSigned(url:data:contentType:)`.
     let signedUploads: SignedUploadSender
+    /// The share-link keys this client presents (`useLink(_:)`).
+    private let linkKeys: Db3LinkKeys
 
     /// `blobManager` is the client's; without one, `blobs(_:)` uses a
     /// manager of this transport alone, with no storage.
-    init(lifecycle: Db3Lifecycle, transport: any Transport, client: JsBaoClient? = nil, blobManager: BlobManager? = nil) {
+    init(
+        lifecycle: Db3Lifecycle, transport: any Transport, client: JsBaoClient? = nil, blobManager: BlobManager? = nil,
+        linkKeys: Db3LinkKeys = Db3LinkKeys(identity: { nil })
+    ) {
         self.lifecycle = lifecycle
         self.transport = transport
         self.client = client
+        self.linkKeys = linkKeys
         let blobManager = blobManager ?? BlobManager(logger: createLogger(level: .error, scope: "db3"), transport: transport)
         self.blobManager = blobManager
         self.signedUploads = SignedUploadSender(transport: transport, blobManager: blobManager)
@@ -389,6 +395,45 @@ public final class Db3API: @unchecked Sendable {
     /// - Stability: beta
     public func subscribe(_ db3Id: String, options: Db3SubscribeOptions = Db3SubscribeOptions()) throws -> Db3Subscription {
         try lifecycle.subscribe(db3Id, options: options)
+    }
+
+    /// Open a db3 by its share link from now on: the link (`<db3Id>.<key>`,
+    /// as `setLinkAccess` and `rotateLink` answer it) is remembered in memory
+    /// for its db3, and every request this client sends for that db3 (its
+    /// `client.db3` calls, its blobs, its index models) and every open of it
+    /// on the socket, a reconnect's included, presents the key. Subscribe and
+    /// read by the db3 id it answers.
+    ///
+    /// The key is kept in memory only, for the user signed in now: it is
+    /// forgotten on sign-out or when another user signs in, and when the db3
+    /// refuses an open that presented it (the link was rotated or turned
+    /// off), so a dead link is presented once. Save the link yourself to use
+    /// it in a later session.
+    ///
+    /// ```swift
+    /// let opened = try client.db3.useLink(link)
+    /// let sub = try client.db3.subscribe(opened.db3Id)
+    /// try await sub.ready()
+    /// ```
+    ///
+    /// - Parameter link: The db3's share link.
+    /// - Returns: The db3 the link opens.
+    /// - Throws: `JsBaoError` `.invalidArgument` when the string is not a db3 share link.
+    /// - Stability: beta
+    @discardableResult
+    public func useLink(_ link: String) throws -> Db3LinkUse {
+        let parts = try parseDb3Link(link)
+        linkKeys.remember(parts.db3Id, key: parts.key)
+        return Db3LinkUse(db3Id: parts.db3Id)
+    }
+
+    /// Stop presenting a db3's share link: forget the key `useLink(_:)`
+    /// remembered for it. Its next requests and opens carry none.
+    ///
+    /// - Parameter db3Id: The db3.
+    /// - Stability: beta
+    public func forgetLink(_ db3Id: String) {
+        linkKeys.forget(db3Id)
     }
 
     /// Dispose every subscription this client holds to a db3. The local copy stays readable.
@@ -1006,6 +1051,81 @@ public final class Db3API: @unchecked Sendable {
         let items: [Db3Info]
         let hasMore: Bool?
         let nextCursor: String?
+    }
+
+    /// Which db3s you can reach changed since `since`: one page of the db3s
+    /// you reach directly (as items) and of the containers you reach them
+    /// through (as sources, with a count). Follow `nextCursor` to the end and
+    /// keep the last page's `since` for your next call. Without `since` it
+    /// pages your full current state, every entry `.current`. Pass a source's
+    /// `container` back as `source` to list its changed db3s, or set
+    /// `expandAll` for every changed db3 as an item. A resync is an answer,
+    /// not an error. Admin tokens are refused `DB3_CHANGES_USER_ONLY`: call
+    /// it with the user's own token.
+    ///
+    /// ```swift
+    /// var page = try await client.db3.changes(Db3ChangesOptions(since: lastSince))
+    /// while true {
+    ///     for item in page.items { print(item.reason.rawValue, item.id) }
+    ///     for source in page.sources { print(source.reason.rawValue, source.changed ?? 0) }
+    ///     if !page.hasMore { break }
+    ///     page = try await client.db3.changes(Db3ChangesOptions(since: lastSince, cursor: page.nextCursor))
+    /// }
+    /// lastSince = page.since ?? lastSince
+    /// ```
+    ///
+    /// - Parameter options: `since`, a `source` or `expandAll`, a `cursor` and a page size.
+    /// - Stability: beta
+    public func changes(_ options: Db3ChangesOptions = Db3ChangesOptions()) async throws -> Db3ChangesPage {
+        var query: [String] = []
+        if let since = options.since { query.append("since=\(URLEncoding.encodeComponent(since))") }
+        if let source = options.source { query.append("source=\(URLEncoding.encodeComponent(source.queryJSON))") }
+        if options.expandAll { query.append("expand=all") }
+        if let cursor = options.cursor { query.append("cursor=\(URLEncoding.encodeComponent(cursor))") }
+        if let limit = options.limit { query.append("limit=\(limit)") }
+        let path = "/db3/changes" + (query.isEmpty ? "" : "?" + query.joined(separator: "&"))
+        return try await transport.request(method: .get, path: path)
+    }
+
+    /// Search the db3s you can reach (as owner, by a direct or group grant,
+    /// through a collection, or by the app-wide grant) by title `text`,
+    /// `tags`, `type` and `changedSince`, a page at a time. With `text` each
+    /// item has a `score` and the default order is relevance; otherwise
+    /// newest first. Link, public and resource-held db3s are not searched.
+    /// While the app's db3 directory is building or behind it throws an
+    /// `HttpError` whose `db3DirectoryUnavailable` says why and when to try
+    /// again. Admin tokens are refused `DB3_CHANGES_USER_ONLY`: call it with
+    /// the user's own token.
+    ///
+    /// ```swift
+    /// var options = Db3SearchOptions(text: "quarterly report", tags: ["finance"])
+    /// var page = try await client.db3.search(options)
+    /// while true {
+    ///     for item in page.items { print(item.title, item.score ?? 0) }
+    ///     if !page.hasMore { break }
+    ///     options.cursor = page.nextCursor
+    ///     page = try await client.db3.search(options)
+    /// }
+    /// ```
+    ///
+    /// - Parameter options: The filters, the order, a page size and a `cursor`.
+    /// - Stability: beta
+    public func search(_ options: Db3SearchOptions = Db3SearchOptions()) async throws -> Db3SearchPage {
+        var query: [String] = []
+        if let text = options.text { query.append("text=\(URLEncoding.encodeComponent(text))") }
+        if options.matchAnyWord { query.append("mode=any") }
+        if options.prefix { query.append("prefix=true") }
+        if let tags = options.tags {
+            let json = String(decoding: try JSONEncoder().encode(tags), as: UTF8.self)
+            query.append("tags=\(URLEncoding.encodeComponent(json))")
+        }
+        if let type = options.type { query.append("type=\(URLEncoding.encodeComponent(type))") }
+        if let changedSince = options.changedSince { query.append("changedSince=\(URLEncoding.encodeComponent(changedSince))") }
+        if let orderBy = options.orderBy { query.append("orderBy=\(orderBy.rawValue)") }
+        if let limit = options.limit { query.append("limit=\(limit)") }
+        if let cursor = options.cursor { query.append("cursor=\(URLEncoding.encodeComponent(cursor))") }
+        let path = "/db3/search" + (query.isEmpty ? "" : "?" + query.joined(separator: "&"))
+        return try await transport.request(method: .get, path: path)
     }
 
     /// A listing's path with its `limit` and `cursor`.

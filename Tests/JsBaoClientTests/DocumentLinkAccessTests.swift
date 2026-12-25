@@ -156,37 +156,45 @@ final class DocumentLinkAccessTests: XCTestCase {
         XCTAssertNil(cleared.linkAccess)
     }
 
-    /// Behavior 7: the reason the dedicated endpoint exists (#1623) — an app
-    /// owner who can MANAGE a member's private document but holds no content
-    /// grant can read its link state via `getLinkAccess`, while the
-    /// content-gated `get` refuses them.
-    func testAppOwnerWithoutContentGrantCanGetLinkAccess() async throws {
+    /// Behavior 7: the console, which manages a member's private document with
+    /// no content grant, reads and sets its link state (#1623). The app's first
+    /// user, a member with no grant, is refused both that read and the
+    /// document itself: no app user has app authority (#6968).
+    func testTheConsoleManagesLinkAccessAndTheFirstUserWithoutAGrantIsRefused() async throws {
         let member = try await ctx.createTestUser(appId: testApp.appId, role: "member")
-        // The document is created BY the member, so the app owner has no
-        // content grant on it — only app-level management authority.
+        // The document is created BY the member, so neither the app's first
+        // user nor the console has a content grant on it.
         let docId = try await ctx.createDocument(
             appId: testApp.appId, jwt: member.jwt, title: "Member Private Doc"
         )
 
-        let ownerClient = createTestClient(appId: testApp.appId, token: testApp.ownerJWT)
-        defer { Task { await ownerClient.destroy() } }
-        try await skipUnlessLinkAccessGetIsDeployed(client: ownerClient, documentId: docId)
+        let console = createTestClient(appId: testApp.appId, token: testApp.consoleJWT)
+        defer { Task { await console.destroy() } }
+        try await skipUnlessLinkAccessGetIsDeployed(client: console, documentId: docId)
 
-        // The content-gated document GET refuses the app owner...
-        await XCTAssertThrowsErrorAsync(
-            try await ownerClient.documents.get(documentId: docId),
-            "the document GET requires content access, which the app owner lacks"
-        )
+        let firstUser = createTestClient(appId: testApp.appId, token: testApp.ownerJWT)
+        defer { Task { await firstUser.destroy() } }
+        await assertForbidden("the document GET") { _ = try await firstUser.documents.get(documentId: docId) }
+        await assertForbidden("the link-access read") { _ = try await firstUser.documents.getLinkAccess(documentId: docId) }
 
-        // ...but the dedicated link-access read admits them.
-        let state = try await ownerClient.documents.getLinkAccess(documentId: docId)
+        let state = try await console.documents.getLinkAccess(documentId: docId)
         XCTAssertEqual(state.documentId, docId)
         XCTAssertNil(state.linkAccess, "link access is off, and that is readable")
 
-        // And it tracks a write the app owner is already authorized to make.
-        _ = try await ownerClient.documents.setLinkAccess(documentId: docId, level: .reader)
-        let afterSet = try await ownerClient.documents.getLinkAccess(documentId: docId)
+        // And it tracks a write the console is authorized to make.
+        _ = try await console.documents.setLinkAccess(documentId: docId, level: .reader)
+        let afterSet = try await console.documents.getLinkAccess(documentId: docId)
         XCTAssertEqual(afterSet.linkAccess, .reader)
+    }
+
+    /// `call` is refused 403 by the server.
+    private func assertForbidden(_ what: String, _ call: () async throws -> Void) async {
+        do {
+            try await call()
+            XCTFail("\(what) must refuse a member with no grant")
+        } catch {
+            XCTAssertEqual((error as? HttpError)?.status, 403, "\(what): \(error)")
+        }
     }
 
     // MARK: - Authorization and guards

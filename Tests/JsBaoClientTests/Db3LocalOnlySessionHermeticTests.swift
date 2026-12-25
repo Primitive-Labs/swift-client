@@ -78,8 +78,9 @@ final class Db3LocalOnlySessionHermeticTests: XCTestCase {
     func testAVersion3StoreOfTheSameUserListsItsSyncedDb3sAfterTheUpgrade() async throws {
         let directory = world.directory()
         let first = try await world.client(directory: directory)
-        let firstHost = await first.db3Host()
-        let host = try XCTUnwrap(firstHost)
+        // The user's own record-log store (#7212), opened as a bind opens it.
+        let opened = try await first.recordLogStores.store(for: "user-a")
+        let host = try XCTUnwrap(opened)
         let store = RecordLogStore(host: host, documentId: Self.synced, clientId: "client-1")
         try store.initialize()
         let writer = try store.mintWriter()

@@ -1,0 +1,23 @@
+{
+  "name": "collections.addGroupMember",
+  "removal": "#7034",
+  "recordedFrom": "local dev",
+  "method": "POST",
+  "path": "/app/<appId>/api/collections/<ulid>/members",
+  "caller": "owner",
+  "request": {
+    "groupId": "<ulid>",
+    "role": "viewer"
+  },
+  "status": 201,
+  "body": {
+    "status": "added",
+    "principal": "group:<ulid>",
+    "groupId": "<ulid>",
+    "groupType": "group",
+    "role": "viewer",
+    "permission": "reader",
+    "addedAt": "<iso>",
+    "addedBy": "<ulid>"
+  }
+}

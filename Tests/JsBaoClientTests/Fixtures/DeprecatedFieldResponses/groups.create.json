@@ -1,0 +1,29 @@
+{
+  "name": "groups.create",
+  "removal": "#7034",
+  "recordedFrom": "local dev",
+  "note": "The answer a server function's ctx.api.groups.create returns: a session's own POST /groups is refused.",
+  "method": "POST",
+  "path": "/app/<appId>/api/groups",
+  "caller": "member",
+  "request": {
+    "name": "Fields Team",
+    "description": "Deprecated fields"
+  },
+  "status": 201,
+  "body": {
+    "appId": "<appId>",
+    "groupType": "group",
+    "groupId": "<ulid>",
+    "name": "Fields Team",
+    "description": "Deprecated fields",
+    "memberCount": 1,
+    "custodian": "user:<ulid>",
+    "settings": {
+      "memberList": "members"
+    },
+    "createdAt": "<iso>",
+    "createdBy": "<ulid>",
+    "modifiedAt": "<iso>"
+  }
+}

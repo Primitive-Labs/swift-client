@@ -1,0 +1,20 @@
+{
+  "name": "collections.setMemberRole",
+  "removal": "#7034",
+  "recordedFrom": "local dev",
+  "method": "PATCH",
+  "path": "/app/<appId>/api/collections/<ulid>/members/<ulid>",
+  "caller": "owner",
+  "request": {
+    "role": "editor"
+  },
+  "status": 200,
+  "body": {
+    "principal": "<ulid>",
+    "userId": "<ulid>",
+    "role": "editor",
+    "permission": "read-write",
+    "addedAt": "<iso>",
+    "addedBy": "<ulid>"
+  }
+}

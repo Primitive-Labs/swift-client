@@ -7,7 +7,8 @@ import Foundation
 /// method-for-method.
 ///
 /// Inbox reads/writes act on the signed-in user's own notifications.
-/// `send()` requires app admin permission. Live in-app notifications arrive
+/// Sending is done from a server function (`ctx.api.notifications.send`).
+/// Live in-app notifications arrive
 /// as the `.notification` client event
 /// (`for await e in client.stream(for: NotificationEvent.self)`) — the
 /// durable inbox row is the source of truth, fetched via `list()`.
@@ -59,12 +60,6 @@ public final class NotificationsAPI: @unchecked Sendable {
             path: "/notifications/read-all",
             body: EmptyObjectBody()
         )
-    }
-
-    /// Send a notification to an app user (requires app admin permission).
-    /// - Stability: experimental
-    public func send(params: SendNotificationParams) async throws -> NotificationSendResponse {
-        try await transport.request(method: .post, path: "/notifications/send", body: params)
     }
 
     // MARK: - Push devices

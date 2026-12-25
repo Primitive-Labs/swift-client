@@ -174,6 +174,12 @@ public struct OfflineAuthFailedEvent: JsBaoEventPayload {
     public static var eventKey: JsBaoEvent { .offlineAuthFailed }
 
     /// Why the unlock failed, e.g. `"expired"` or `"biometric_cancelled"`.
+    /// For a PIN-protected grant: `"pin_required"` (no PIN provider was
+    /// given), `"pin_incorrect"` (a wrong or empty PIN; the grant is kept),
+    /// `"invalid_grant"` (the stored grant cannot be read), `"interrupted"`
+    /// (a sign-out, a token or a change of the stored grant came while the
+    /// PIN was asked), and `"pin_unverified"` for a PIN grant stored without
+    /// PIN protection.
     public let reason: String
 
     public init(reason: String) {
@@ -313,6 +319,10 @@ extension SyncEvent: JsBaoEventPayload {
 
 extension SyncPerfEvent: JsBaoEventPayload {
     public static var eventKey: JsBaoEvent { .syncPerf }
+}
+
+extension RequestTimingEvent: JsBaoEventPayload {
+    public static var eventKey: JsBaoEvent { .requestTiming }
 }
 
 extension AwarenessEvent: JsBaoEventPayload {
@@ -473,6 +483,9 @@ let allJsBaoEventPayloadTypes: [any JsBaoEventPayload.Type] = [
     DocumentAccessRequestResolvedEvent.self,
     Db3AccessRequestCreatedEvent.self,
     Db3AccessRequestResolvedEvent.self,
+    RequestTimingEvent.self,
+    Db3ChangedEvent.self,
+    SourceChangedEvent.self,
 ]
 
 /// The event keys that have no payload type, and why.

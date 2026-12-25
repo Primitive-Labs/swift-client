@@ -274,6 +274,10 @@ final class Db3Lifecycle: @unchecked Sendable {
     private var statuses: [String: RecordLogSessionStatus] = [:]
     /// Reads of a db3's state in progress, and whether another is owed after.
     private var reading: [String: ReadMark] = [:]
+    /// How many statuses each db3's session reported: a read that one was
+    /// reported during took the store's marks before it and the lifecycle's
+    /// sets after its state was told, so it is read again, not applied over it.
+    private var reported: [String: Int] = [:]
     /// The db3s a document door (`documents.open`, `openDocument`) holds open:
     /// the last subscription's dispose leaves them open on the socket.
     private var doorHeld: Set<String> = []
@@ -1215,7 +1219,10 @@ final class Db3Lifecycle: @unchecked Sendable {
 
     /// The db3's session reported a status (a phase, or a progress step).
     func statusChanged(_ db3Id: String, _ status: RecordLogSessionStatus) {
-        lock.withLock { statuses[db3Id] = status }
+        lock.withLock {
+            statuses[db3Id] = status
+            reported[db3Id, default: 0] += 1
+        }
         if status.progress != nil || status.phase != .idle { progressed(db3Id) }
         // The phase and progress step are told at once, over the last numbers
         // read; the store's numbers follow.
@@ -2080,7 +2087,13 @@ final class Db3Lifecycle: @unchecked Sendable {
         guard started else { return }
         while true {
             do {
-                apply(db3Id, try await read(db3Id))
+                let before = lock.withLock { reported[db3Id] ?? 0 }
+                let state = try await read(db3Id)
+                // A status reported meanwhile was told with the marks after
+                // it; this read may mix the marks before it with the sets
+                // after (a `gone` over a reopen's `live`, #5101): read again.
+                if lock.withLock({ reported[db3Id] ?? 0 }) != before { continue }
+                apply(db3Id, state)
             } catch {
                 deps.logger?.debug("[db3] \(db3Id): reading its state failed:", error.localizedDescription)
                 lock.withLock { reading[db3Id] = nil }

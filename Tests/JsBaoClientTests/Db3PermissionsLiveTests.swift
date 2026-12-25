@@ -44,7 +44,7 @@ final class Db3PermissionsLiveTests: XCTestCase {
     private func pushType() async throws -> String {
         let name = "swift-share-\(UUID().uuidString.prefix(6).lowercased())"
         _ = try await ctx.appRequest(
-            method: "PUT", appId: live.app.appId, path: "/db3-types/\(name)", body: ["schema": Self.schema], jwt: live.app.ownerJWT
+            method: "PUT", appId: live.app.appId, path: "/db3-types/\(name)", body: ["schema": Self.schema], jwt: live.app.consoleJWT
         )
         return name
     }
@@ -61,11 +61,26 @@ final class Db3PermissionsLiveTests: XCTestCase {
         }
     }
 
+    /// The db3's member list once `settled` holds of it. The list is read from
+    /// an index that can trail a grant or removal written a moment ago, so a
+    /// read straight after one may still show the row before it.
+    private func listSettled(
+        _ sharing: Db3PermissionsAPI, timeout: TimeInterval = 10, _ settled: ([DocumentPermissionEntry]) -> Bool
+    ) async throws -> [DocumentPermissionEntry] {
+        let deadline = Date().addingTimeInterval(timeout)
+        var listed = try await sharing.list()
+        while !settled(listed), Date() < deadline {
+            try await Task.sleep(nanoseconds: 200_000_000)
+            listed = try await sharing.list()
+        }
+        return listed
+    }
+
     private func titles(_ client: JsBaoClient, _ db3Id: String) throws -> [String] {
         try XCTUnwrap(client.sharedModel("Note")?.member(docId: db3Id)).query().compactMap { $0["title"]?.stringValue }.sorted()
     }
 
-    /// A typed db3 the app owner holds, with one Note the room has.
+    /// A typed db3 the app's first user holds, with one Note the room has.
     private func ownedDb3(_ owner: JsBaoClient) async throws -> String {
         let type = try await pushType()
         let info = try await owner.db3.create(title: "Shared", type: type)
@@ -107,6 +122,8 @@ final class Db3PermissionsLiveTests: XCTestCase {
         let updated = try await sharing.list()
         XCTAssertEqual(updated.first { $0.userId == bob.userId }?.permission, .readWrite)
 
+        // A member invites by email once the app allows it (#6968: the db3's holder is a member).
+        try await ctx.updateAppSettings(appId: live.app.appId, body: ["memberInvitationsEnabled": true])
         let invited = "swift-invitee-\(UUID().uuidString.prefix(6).lowercased())@test.local"
         _ = try await sharing.set(.email(invited, permission: "reader", sendEmail: false))
         let pending = try await sharing.listPendingInvitations()
@@ -118,7 +135,7 @@ final class Db3PermissionsLiveTests: XCTestCase {
         XCTAssertEqual(afterCancel.count, 0)
 
         try await sharing.remove(.userId(bob.userId))
-        let afterRemove = try await sharing.list()
+        let afterRemove = try await listSettled(sharing) { !$0.contains { $0.userId == bob.userId } }
         XCTAssertFalse(afterRemove.contains { $0.userId == bob.userId })
         let gone = await status { _ = try await bobClient.db3.get(db3Id) }
         XCTAssertEqual(gone.0, 403)
@@ -162,7 +179,7 @@ final class Db3PermissionsLiveTests: XCTestCase {
         let none = try await sharing.listGroups()
         XCTAssertEqual(none.count, 0)
 
-        _ = try await owner.db3.setAppAccess(db3Id, level: .reader)
+        _ = try await live.console().db3.setAppAccess(db3Id, level: .reader)
         let plain = try await sharing.listGroups()
         XCTAssertFalse(plain.contains { $0.groupType.hasPrefix("_") }, "the default omits the app row: \(plain)")
         let all = try await sharing.listGroups(includeSystem: true)
@@ -193,9 +210,10 @@ final class Db3PermissionsLiveTests: XCTestCase {
         XCTAssertEqual(set.documentId, db3Id)
         XCTAssertEqual(set.linkAccess, .reader)
         XCTAssertEqual(set.linkAccessUpdatedBy, live.app.ownerUserId)
-        let viaLink = try await memberClient.db3.get(db3Id)
-        XCTAssertEqual(viaLink.accessSource, .link)
-        XCTAssertEqual(viaLink.permission, .reader)
+        // A link shared now is keyed: the db3's id alone admits nobody (#6686).
+        let byIdAlone = await status { _ = try await memberClient.db3.get(db3Id) }
+        XCTAssertEqual(byIdAlone.0, 403)
+        XCTAssertEqual(byIdAlone.1, "DOC_ACCESS_DENIED")
 
         let overwritten = try await sharing.setLinkAccess(.readWrite)
         XCTAssertEqual(overwritten.linkAccess, .readWrite)
@@ -262,7 +280,7 @@ final class Db3PermissionsLiveTests: XCTestCase {
         _ = try await sharing.set(.user(bob.userId, permission: "reader"))
         let asked = try await carolClient.db3.permissions(db3Id).requestAccess(RequestAccessOptions(permission: .reader, sendEmail: false))
 
-        _ = try await owner.db3.setSync(db3Id, sync: false)
+        _ = try await live.console().db3.setSync(db3Id, sync: false)
         let code = "DB3_SYNC_OFF_NO_SHARING"
         let set = await status { _ = try await sharing.set(.user(carol.userId, permission: "reader")) }
         XCTAssertEqual(set.0, 409)
@@ -277,20 +295,24 @@ final class Db3PermissionsLiveTests: XCTestCase {
         XCTAssertEqual(approve.0, 409)
         XCTAssertEqual(approve.1, code)
 
-        // Reads and removals answer.
-        let listed = try await sharing.list()
+        // Reads and removals answer the console; with sync off the holder, a
+        // member, is refused even the list (#6968).
+        let holderList = await status { _ = try await sharing.list() }
+        XCTAssertEqual(holderList.0, 403)
+        let console = try await live.console().db3.permissions(db3Id)
+        let listed = try await console.list()
         XCTAssertTrue(listed.contains { $0.userId == bob.userId }, "the suspended grant is listed: \(listed)")
-        let linkState = try await sharing.getLinkAccess()
+        let linkState = try await console.getLinkAccess()
         XCTAssertNil(linkState.linkAccess)
-        let pending = try await sharing.listPendingInvitations()
+        let pending = try await console.listPendingInvitations()
         XCTAssertEqual(pending.count, 0)
-        try await sharing.remove(.userId(bob.userId))
-        let afterRemove = try await sharing.list()
+        try await console.remove(.userId(bob.userId))
+        let afterRemove = try await console.list()
         XCTAssertFalse(afterRemove.contains { $0.userId == bob.userId })
 
-        _ = try await owner.db3.setSync(db3Id, sync: true)
+        _ = try await live.console().db3.setSync(db3Id, sync: true)
         _ = try await sharing.set(.user(carol.userId, permission: "reader"))
-        let landed = try await sharing.list()
+        let landed = try await listSettled(sharing) { $0.contains { $0.userId == carol.userId } }
         XCTAssertEqual(landed.first { $0.userId == carol.userId }?.permission, .reader)
     }
 

@@ -288,7 +288,8 @@ final class Db3LocalOnlyHermeticTests: XCTestCase {
         let info = try await createLocalOnly(client, transport: RecordingTransport(status: 500, json: "{}"))
         let notes = try notes(client, info.id)
         let binding = try XCTUnwrap(client.recordLogBinding(info.id))
-        let storage = await client.offlineStore.getStorageProvider()
+        // The signed-in user's own record-log store (#7212).
+        let storage = client.recordLogStores.activeUser.flatMap { client.recordLogStores.openStore(for: $0) }
         let provider = try XCTUnwrap(storage as? SQLiteStorageProvider)
         provider.recordLogGroupCommit.commitAfterMs = 60_000
         try provider.withConnection { connection in

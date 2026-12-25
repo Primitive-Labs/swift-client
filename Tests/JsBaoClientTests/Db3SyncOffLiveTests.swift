@@ -38,7 +38,7 @@ final class Db3SyncOffLiveTests: XCTestCase {
 
     private func setSync(_ db3Id: String, _ sync: Bool) async throws {
         _ = try await ctx.appRequest(
-            method: "PUT", appId: live.app.appId, path: "/db3/\(db3Id)/sync", body: ["sync": sync], jwt: live.app.ownerJWT
+            method: "PUT", appId: live.app.appId, path: "/db3/\(db3Id)/sync", body: ["sync": sync], jwt: live.app.consoleJWT
         )
     }
 

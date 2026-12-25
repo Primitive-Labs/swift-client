@@ -1,0 +1,649 @@
+{
+  "$comment": [
+    "Every deprecated response field of an operation that is not itself deprecated (#7061), and how the JS and Swift clients read it.",
+    "fields: `field` is `<table> <METHOD> <pattern>#<dotted name>` and `status` the response it is declared under. `js` and `swift` name the `Type.property` that reads it (`reads`), or a checked reason none does: `no-caller` (docs/spec/operation-ids.json lists no member of that client on the operation) or `not-declared` with the response `type` that has no such property.",
+    "`specLabel: \"missing\"` marks an unlabelled field: the JS client tags the property @deprecated but the route schema declares it without `deprecated: true`. Remove the marker when the schema gains the flag.",
+    "Every other entry is derived from the route tables, and tests/unit/workflows/deprecated-response-fields-table-7061.test.ts fails until this list matches them. Delete an entry only when its operation is deprecated or soft-deleted; a field that is soft-deleted keeps its entry.",
+    "fixtures: recorded responses (under swift-client/Tests/JsBaoClientTests/Fixtures) of the operations a client reads, with the JS and Swift type each is read as. exemptTypes: JS interfaces that keep a required @deprecated property, with the reason."
+  ],
+  "fields": [
+    {
+      "field": "app GET analytics/events#_timing",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "app GET analytics/events#page",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "app GET analytics/events#page_size",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "app GET analytics/events#rows",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "app GET analytics/events#total_rows",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "admin GET apps/:appId/analytics/events#_timing",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "admin GET apps/:appId/analytics/events#page",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "admin GET apps/:appId/analytics/events#page_size",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "admin GET apps/:appId/analytics/events#rows",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "admin GET apps/:appId/analytics/events#total_rows",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "app GET collections#items[].collectionType",
+      "status": "200",
+      "js": {
+        "reads": [
+          "CollectionInfo.collectionType"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "CollectionInfo.collectionType"
+        ]
+      }
+    },
+    {
+      "field": "app GET collections#items[].permission",
+      "status": "200",
+      "js": {
+        "reads": [
+          "CollectionInfo.permission"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "CollectionInfo.permission"
+        ]
+      }
+    },
+    {
+      "field": "app GET collections/:collectionId#collectionType",
+      "status": "200",
+      "js": {
+        "reads": [
+          "CollectionInfo.collectionType"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "CollectionInfo.collectionType"
+        ]
+      }
+    },
+    {
+      "field": "app GET collections/:collectionId/members#items[].addedBy",
+      "status": "200",
+      "js": {
+        "reads": [
+          "CollectionMemberEntry.addedBy"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "CollectionMemberEntry.addedBy"
+        ]
+      }
+    },
+    {
+      "field": "app GET collections/:collectionId/members#items[].groupType",
+      "status": "200",
+      "js": {
+        "reads": [
+          "CollectionMemberEntry.groupType"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "CollectionMemberEntry.groupType"
+        ]
+      }
+    },
+    {
+      "field": "app GET collections/:collectionId/members#items[].permission",
+      "status": "200",
+      "js": {
+        "reads": [
+          "CollectionMemberEntry.permission"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "CollectionMemberEntry.permission"
+        ]
+      }
+    },
+    {
+      "field": "app GET collections/:collectionId/pending-invitations#items[].permission",
+      "status": "200",
+      "js": {
+        "reads": [
+          "PendingCollectionInvitationEntry.permission"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "PendingCollectionInvitationEntry.permission"
+        ]
+      }
+    },
+    {
+      "field": "app GET holdings/collections#items[].collectionType",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "app GET users/:userId/collections#items[].collectionType",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "app GET users/:userId/collections#items[].permission",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "app PATCH collections/:collectionId#collectionType",
+      "status": "200",
+      "js": {
+        "reads": [
+          "CollectionInfo.collectionType"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "CollectionInfo.collectionType"
+        ]
+      }
+    },
+    {
+      "field": "app PATCH collections/:collectionId/members/:principal#addedBy",
+      "status": "200",
+      "js": {
+        "reads": [
+          "CollectionMemberEntry.addedBy"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "CollectionMemberEntry.addedBy"
+        ]
+      }
+    },
+    {
+      "field": "app PATCH collections/:collectionId/members/:principal#groupType",
+      "status": "200",
+      "js": {
+        "reads": [
+          "CollectionMemberEntry.groupType"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "CollectionMemberEntry.groupType"
+        ]
+      }
+    },
+    {
+      "field": "app PATCH collections/:collectionId/members/:principal#permission",
+      "status": "200",
+      "js": {
+        "reads": [
+          "CollectionMemberEntry.permission"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "CollectionMemberEntry.permission"
+        ]
+      }
+    },
+    {
+      "field": "app POST collections#collectionType",
+      "status": "201",
+      "js": {
+        "reads": [
+          "CollectionInfo.collectionType"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "CollectionInfo.collectionType"
+        ]
+      }
+    },
+    {
+      "field": "app POST collections/:collectionId/members#addedBy",
+      "status": "200",
+      "js": {
+        "reads": [
+          "DirectCollectionAdd.addedBy",
+          "CollectionGroupMemberAdd.addedBy"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "DirectCollectionAdd.addedBy",
+          "CollectionGroupMemberAdd.addedBy"
+        ]
+      }
+    },
+    {
+      "field": "app POST collections/:collectionId/members#groupType",
+      "status": "200",
+      "js": {
+        "reads": [
+          "CollectionGroupMemberAdd.groupType"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "CollectionGroupMemberAdd.groupType"
+        ]
+      }
+    },
+    {
+      "field": "app POST collections/:collectionId/members#permission",
+      "status": "200",
+      "js": {
+        "reads": [
+          "DirectCollectionAdd.permission",
+          "DeferredCollectionAdd.permission",
+          "CollectionGroupMemberAdd.permission"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "DirectCollectionAdd.permission",
+          "DeferredCollectionAdd.permission",
+          "CollectionGroupMemberAdd.permission"
+        ]
+      }
+    },
+    {
+      "field": "app POST collections/:collectionId/members#addedBy",
+      "status": "201",
+      "js": {
+        "reads": [
+          "DirectCollectionAdd.addedBy",
+          "CollectionGroupMemberAdd.addedBy"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "DirectCollectionAdd.addedBy",
+          "CollectionGroupMemberAdd.addedBy"
+        ]
+      }
+    },
+    {
+      "field": "app POST collections/:collectionId/members#groupType",
+      "status": "201",
+      "js": {
+        "reads": [
+          "CollectionGroupMemberAdd.groupType"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "CollectionGroupMemberAdd.groupType"
+        ]
+      }
+    },
+    {
+      "field": "app POST collections/:collectionId/members#permission",
+      "status": "201",
+      "js": {
+        "reads": [
+          "DirectCollectionAdd.permission",
+          "CollectionGroupMemberAdd.permission"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "DirectCollectionAdd.permission",
+          "CollectionGroupMemberAdd.permission"
+        ]
+      }
+    },
+    {
+      "field": "app POST collections/:collectionId/transfer#collectionType",
+      "status": "200",
+      "js": {
+        "reads": [
+          "CollectionInfo.collectionType"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "CollectionInfo.collectionType"
+        ]
+      }
+    },
+    {
+      "field": "app GET groups#items[].groupType",
+      "status": "200",
+      "specLabel": "missing",
+      "js": {
+        "reads": [
+          "GroupInfo.groupType"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "GroupInfo.groupType"
+        ]
+      }
+    },
+    {
+      "field": "app GET groups/:groupId#groupType",
+      "status": "200",
+      "specLabel": "missing",
+      "js": {
+        "reads": [
+          "GroupInfo.groupType"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "GroupInfo.groupType"
+        ]
+      }
+    },
+    {
+      "field": "app GET holdings/groups#items[].groupType",
+      "status": "200",
+      "specLabel": "missing",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "app PATCH groups/:groupId#groupType",
+      "status": "200",
+      "specLabel": "missing",
+      "js": {
+        "reads": [
+          "GroupInfo.groupType"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "GroupInfo.groupType"
+        ]
+      }
+    },
+    {
+      "field": "app POST groups#groupType",
+      "status": "201",
+      "specLabel": "missing",
+      "js": {
+        "reads": [
+          "GroupInfo.groupType"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "GroupInfo.groupType"
+        ]
+      }
+    },
+    {
+      "field": "app POST groups/:groupId/transfer#groupType",
+      "status": "200",
+      "specLabel": "missing",
+      "js": {
+        "reads": [
+          "GroupInfo.groupType"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "GroupInfo.groupType"
+        ]
+      }
+    },
+    {
+      "field": "admin GET apps/:appId/settings#protected",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "admin PUT apps/:appId/settings#protected",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    }
+  ],
+  "fixtures": [
+    {
+      "name": "DeprecatedFieldResponses/collections.addGroupMember",
+      "operation": "app POST collections/:collectionId/members",
+      "js": "CollectionGroupMemberAdd",
+      "swift": "CollectionGroupMemberAdd"
+    },
+    {
+      "name": "DeprecatedFieldResponses/collections.addGroupMember.again",
+      "operation": "app POST collections/:collectionId/members",
+      "js": "CollectionGroupMemberAdd",
+      "swift": "CollectionGroupMemberAdd"
+    },
+    {
+      "name": "DeprecatedFieldResponses/collections.addMember.again",
+      "operation": "app POST collections/:collectionId/members",
+      "js": "CollectionAddMemberResult",
+      "swift": "CollectionAddMemberResult"
+    },
+    {
+      "name": "DeprecatedFieldResponses/collections.addMember.email",
+      "operation": "app POST collections/:collectionId/members",
+      "js": "CollectionAddMemberResult",
+      "swift": "CollectionAddMemberResult"
+    },
+    {
+      "name": "DeprecatedFieldResponses/collections.addMember.user",
+      "operation": "app POST collections/:collectionId/members",
+      "js": "CollectionAddMemberResult",
+      "swift": "CollectionAddMemberResult"
+    },
+    {
+      "name": "DeprecatedFieldResponses/collections.create",
+      "operation": "app POST collections",
+      "js": "CollectionInfo",
+      "swift": "CollectionInfo"
+    },
+    {
+      "name": "DeprecatedFieldResponses/collections.get",
+      "operation": "app GET collections/:collectionId",
+      "js": "CollectionInfo",
+      "swift": "CollectionInfo"
+    },
+    {
+      "name": "DeprecatedFieldResponses/collections.list",
+      "operation": "app GET collections",
+      "js": "ListResult<CollectionInfo>",
+      "swift": "CollectionInfoPage"
+    },
+    {
+      "name": "DeprecatedFieldResponses/collections.listMembers",
+      "operation": "app GET collections/:collectionId/members",
+      "js": "CollectionMemberList",
+      "swift": "ItemsEnvelope<CollectionMemberEntry>"
+    },
+    {
+      "name": "DeprecatedFieldResponses/collections.listPendingInvitations",
+      "operation": "app GET collections/:collectionId/pending-invitations",
+      "js": "{ items: PendingCollectionInvitationEntry[] }",
+      "swift": "ItemsEnvelope<PendingCollectionInvitationEntry>"
+    },
+    {
+      "name": "DeprecatedFieldResponses/collections.setMemberRole",
+      "operation": "app PATCH collections/:collectionId/members/:principal",
+      "js": "CollectionMemberEntry",
+      "swift": "CollectionMemberEntry"
+    },
+    {
+      "name": "DeprecatedFieldResponses/collections.setMemberRole.group",
+      "operation": "app PATCH collections/:collectionId/members/:principal",
+      "js": "CollectionMemberEntry",
+      "swift": "CollectionMemberEntry"
+    },
+    {
+      "name": "DeprecatedFieldResponses/collections.transfer",
+      "operation": "app POST collections/:collectionId/transfer",
+      "js": "CollectionInfo",
+      "swift": "CollectionInfo"
+    },
+    {
+      "name": "DeprecatedFieldResponses/collections.update",
+      "operation": "app PATCH collections/:collectionId",
+      "js": "CollectionInfo",
+      "swift": "CollectionInfo"
+    },
+    {
+      "name": "DeprecatedFieldResponses/groups.create",
+      "operation": "app POST groups",
+      "js": "GroupInfo",
+      "swift": "GroupInfo"
+    },
+    {
+      "name": "DeprecatedFieldResponses/groups.get",
+      "operation": "app GET groups/:groupId",
+      "js": "GroupInfo",
+      "swift": "GroupInfo"
+    },
+    {
+      "name": "DeprecatedFieldResponses/groups.list",
+      "operation": "app GET groups",
+      "js": "ListResult<GroupInfo>",
+      "swift": "PaginatedResult<GroupInfo>"
+    },
+    {
+      "name": "DeprecatedFieldResponses/groups.transfer",
+      "operation": "app POST groups/:groupId/transfer",
+      "js": "GroupInfo",
+      "swift": "GroupInfo"
+    },
+    {
+      "name": "DeprecatedFieldResponses/groups.update",
+      "operation": "app PATCH groups/:groupId",
+      "js": "GroupInfo",
+      "swift": "GroupInfo"
+    }
+  ],
+  "exemptTypes": [
+    {
+      "type": "CollectionGroupPermissionInfo",
+      "reason": "Returned only by the deprecated getAccess and grantGroupPermission operations, which are withheld whole with their family; the field label never withholds a field from them."
+    },
+    {
+      "type": "CollectionMemberInfo",
+      "reason": "Returned only by the deprecated getAccess operation, which is withheld whole with its family; the field label never withholds a field from it."
+    }
+  ]
+}

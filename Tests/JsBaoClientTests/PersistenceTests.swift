@@ -21,8 +21,13 @@ final class PersistenceTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        await ctx.cleanup()
-        try? FileManager.default.removeItem(atPath: tempDir)
+        // setUp may throw before these are assigned (the dev server is not
+        // reachable). A nil read here would trap and take the whole xctest
+        // process, and every class after this one, down with it.
+        if let ctx: TestContext = ctx { await ctx.cleanup() }
+        if let tempDir: String = tempDir {
+            try? FileManager.default.removeItem(atPath: tempDir)
+        }
     }
 
     /// #853: with `.sqlite()` (no explicit directory), the auth flow

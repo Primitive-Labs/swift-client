@@ -242,9 +242,93 @@ public enum JsBaoEvent: String, Sendable {
     /// A db3 copy that is not live is near its write deadline, or past it.
     /// Payload: `Db3WriteDeadlineEvent`.
     case db3WriteDeadline = "db3:write-deadline"
+    // Appended (#7028), so no earlier case's ordinal moves.
+    /// One app-API request or request-shaped socket operation finished, with
+    /// how long it took. Payload: `RequestTimingEvent`.
+    case requestTiming
+    // The change feed's events (#6886), appended so no earlier case's ordinal
+    // moves; each is the JS client's key verbatim.
+    /// db3s this user reaches directly changed, or access to one was gained
+    /// or lost; a hint to call `client.db3.changes(_:)`. Payload: `Db3ChangedEvent`.
+    case db3Changed
+    /// Activity inside containers this user reaches through, or a container
+    /// gained or lost; a hint to call `client.db3.changes(_:)`. Payload:
+    /// `SourceChangedEvent`.
+    case sourceChanged
 }
 
 // MARK: - Event Payloads
+
+/// How a timed request travelled (``RequestTimingEvent/transport``).
+public enum RequestTimingTransport: String, Sendable, Equatable {
+    /// An HTTP call to the app API.
+    case http
+    /// A request-shaped WebSocket operation.
+    case ws
+}
+
+/// Payload for `.requestTiming`: one timed app-API call or request-shaped
+/// socket operation. Field for field the JS client's `RequestTimingEvent`.
+///
+/// The client emits one for every HTTP call to the app API (one per attempt,
+/// so a 401 that is refreshed and retried emits two) and for the socket
+/// operations `channel.subscribe`, `document.uploadUrl` and
+/// `document.stateVectorCheck`, whether or not `performanceReporting` is on.
+public struct RequestTimingEvent: Sendable, Equatable {
+    /// `.http` for an app-API call, `.ws` for a socket operation.
+    public let transport: RequestTimingTransport
+    /// The HTTP method, or `WS`.
+    public let method: String
+    /// The path after `/app/{appId}/api`, without its query; the operation name for `.ws`.
+    public let path: String
+    /// The path with id-shaped segments replaced by `:id`; the operation name for `.ws`.
+    public let route: String
+    /// Milliseconds from sending until the response's status and headers were
+    /// handed to the client (`.ws`: until the answering frame arrived).
+    public let durationMs: Double
+    /// The HTTP status; `nil` when no answer arrived, and for `.ws`.
+    public let status: Int?
+    /// True for a 2xx answer, or a socket operation that was answered.
+    public let ok: Bool
+    /// The `total` entry of the response's `Server-Timing`; `nil` when absent, and for `.ws`.
+    public let serverMs: Double?
+    /// `durationMs - serverMs`, floored at 0: the network-and-device share; `nil` when `serverMs` is.
+    public let networkMs: Double?
+    /// Each `Server-Timing` entry's `dur` by name; `nil` when the header is absent or does not parse.
+    public let serverTiming: [String: Double]?
+    /// The `CF-Ray` id without its `-<colo>` suffix (16 lowercase hex characters); `nil` otherwise.
+    public let requestId: String?
+    /// `durationMs` over the slow threshold: 500 ms unless `performanceReporting` sets another.
+    public let slow: Bool
+
+    public init(
+        transport: RequestTimingTransport,
+        method: String,
+        path: String,
+        route: String,
+        durationMs: Double,
+        status: Int?,
+        ok: Bool,
+        serverMs: Double?,
+        networkMs: Double?,
+        serverTiming: [String: Double]?,
+        requestId: String?,
+        slow: Bool
+    ) {
+        self.transport = transport
+        self.method = method
+        self.path = path
+        self.route = route
+        self.durationMs = durationMs
+        self.status = status
+        self.ok = ok
+        self.serverMs = serverMs
+        self.networkMs = networkMs
+        self.serverTiming = serverTiming
+        self.requestId = requestId
+        self.slow = slow
+    }
+}
 
 public struct StatusChangedEvent: Sendable {
     public let status: ConnectionStatus
@@ -268,9 +352,20 @@ public struct AuthFailedEvent: Sendable {
 }
 
 public struct AuthStateEvent: Sendable {
+    /// A user is known: signed in with a token, or known offline.
     public let authenticated: Bool
     public let mode: NetworkMode
     public let userId: String?
+    /// The user is known but no token is held: an offline identity, from an
+    /// unlocked grant or a launch that resumed the last signed-in user.
+    public let offline: Bool
+
+    init(authenticated: Bool, mode: NetworkMode, userId: String?, offline: Bool = false) {
+        self.authenticated = authenticated
+        self.mode = mode
+        self.userId = userId
+        self.offline = offline
+    }
 }
 
 public struct DocumentLoadedEvent: Sendable {
@@ -1151,7 +1246,20 @@ public final class AnalyticsContext: Sendable {
 // MARK: - Auth State
 
 public struct AuthState: Sendable {
+    /// A user is known: signed in with a token, or known offline (see
+    /// `offline`).
     public let authenticated: Bool
     public let mode: NetworkMode
     public let userId: String?
+    /// The user is known but no token is held: an offline identity, from an
+    /// unlocked grant or a launch that resumed the last signed-in user. The
+    /// client refreshes when the server is reachable again.
+    public let offline: Bool
+
+    init(authenticated: Bool, mode: NetworkMode, userId: String?, offline: Bool = false) {
+        self.authenticated = authenticated
+        self.mode = mode
+        self.userId = userId
+        self.offline = offline
+    }
 }

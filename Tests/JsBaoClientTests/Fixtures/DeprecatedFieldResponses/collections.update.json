@@ -1,0 +1,27 @@
+{
+  "name": "collections.update",
+  "removal": "#7034",
+  "recordedFrom": "local dev",
+  "method": "PATCH",
+  "path": "/app/<appId>/api/collections/<ulid>",
+  "caller": "owner",
+  "request": {
+    "name": "Fields Collection Renamed"
+  },
+  "status": 200,
+  "body": {
+    "collectionId": "<ulid>",
+    "appId": "<appId>",
+    "name": "Fields Collection Renamed",
+    "description": "Deprecated fields",
+    "collectionType": "default",
+    "documentCount": 0,
+    "createdBy": "<ulid>",
+    "createdAt": "<iso>",
+    "modifiedAt": "<iso>",
+    "custodian": "user:<ulid>",
+    "settings": {
+      "memberList": "members"
+    }
+  }
+}

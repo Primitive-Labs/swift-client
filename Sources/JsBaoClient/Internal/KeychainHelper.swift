@@ -1,8 +1,17 @@
 import Foundation
 import Security
 
+/// Where the auth controller keeps the offline grant. `KeychainHelper` in
+/// the app; tests hand in another store.
+protocol OfflineGrantKeychain: Sendable {
+    func save(key: String, data: Data, requireBiometric: Bool) throws
+    func load(key: String) throws -> Data?
+    func delete(key: String) throws
+    func exists(key: String) -> Bool
+}
+
 /// Thin wrapper around the iOS/macOS Keychain for storing offline access grants.
-final class KeychainHelper: @unchecked Sendable {
+final class KeychainHelper: OfflineGrantKeychain, @unchecked Sendable {
     private let service: String
 
     init(service: String) {
@@ -99,6 +108,36 @@ final class KeychainHelper: @unchecked Sendable {
         let status = SecItemCopyMatching(query as CFDictionary, nil)
         return status == errSecSuccess
     }
+}
+
+extension KeychainHelper {
+    /// The store a client built with no keychain of its own keeps its offline
+    /// grant in: the Keychain, under `service`.
+    ///
+    /// In a debug build that has this package's own test bundle loaded, the
+    /// test bundle's store instead (a keychain of the test process's own):
+    /// tests never read or write the user's keychains.
+    static func defaultStore(service: String) -> any OfflineGrantKeychain {
+        #if DEBUG
+        if let store = testBundleStore(service: service) { return store }
+        #endif
+        return KeychainHelper(service: service)
+    }
+
+    #if DEBUG
+    /// The Objective-C name of the class the test bundle declares to supply
+    /// that store, with an instance method `offlineGrantKeychainWithService:`.
+    static let testStoreSourceClassName = "JsBaoClientTestKeychainSource"
+
+    private static func testBundleStore(service: String) -> (any OfflineGrantKeychain)? {
+        guard let source = NSClassFromString(testStoreSourceClassName) as? NSObject.Type else { return nil }
+        let selector = NSSelectorFromString("offlineGrantKeychainWithService:")
+        let instance = source.init()
+        guard instance.responds(to: selector),
+              let made = instance.perform(selector, with: service)?.takeUnretainedValue() else { return nil }
+        return made as? any OfflineGrantKeychain
+    }
+    #endif
 }
 
 // MARK: - Errors

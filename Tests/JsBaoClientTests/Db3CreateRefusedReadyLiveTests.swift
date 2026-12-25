@@ -27,7 +27,7 @@ final class Db3CreateRefusedReadyLiveTests: XCTestCase {
         live = try RecordLogLiveApp(ctx: ctx, app: app)
         _ = try await ctx.appRequest(
             method: "PUT", appId: live.app.appId, path: "/settings",
-            body: ["untypedDb3Create": "admins"], jwt: live.app.ownerJWT
+            body: ["untypedDb3Create": "admins"], jwt: live.app.consoleJWT
         )
     }
 

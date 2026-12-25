@@ -56,8 +56,8 @@ final class RecordLogCriteriaLiveTests: XCTestCase {
         return (heard, subscription)
     }
 
-    private func pair(_ schema: PrimitiveSchema) async throws -> (String, JsBaoClient, JsBaoClient) {
-        let x = try await live.client("x", models: [schema])
+    private func pair(_ schema: PrimitiveSchema, staleWrites: Db3StaleWrites = .resend) async throws -> (String, JsBaoClient, JsBaoClient) {
+        let x = try await live.client("x", models: [schema], staleWrites: staleWrites)
         let documentId = try await live.createDocument(x)
         let y = try await live.client("y", models: [schema])
         try await live.open(x, documentId)
@@ -123,7 +123,8 @@ final class RecordLogCriteriaLiveTests: XCTestCase {
     private enum Floor { case cursor, epoch }
 
     private func returningBelowAFloor(_ floor: Floor) async throws {
-        let (documentId, x, y) = try await pair(Self.sheet)
+        // The hand-back as clients before re-sending made it (#6918): x refuses stale saves.
+        let (documentId, x, y) = try await pair(Self.sheet, staleWrites: .refuse)
         let sheetsX = try live.member(x, documentId, "Sheet")
         let sheetsY = try live.member(y, documentId, "Sheet")
         _ = try sheetsX.create(id: "kept", values: ["f": .string("confirmed")])
@@ -413,7 +414,8 @@ final class RecordLogCriteriaLiveTests: XCTestCase {
 
         // Behavior 32: a route the room does not serve for a format-3 document answers 410.
         // (`/snapshots` serves format 3 since #4310; the state export still does not.)
-        let token = live.app.ownerJWT
+        // The export is an operator's route, so the console asks (#6968: a member is refused first).
+        let token = live.app.consoleJWT
         let http = HttpClient(config: HttpClientConfig(
             apiUrl: TestConfig.httpUrl, appId: live.app.appId,
             getToken: { token }, getConnectionId: { nil },

@@ -39,7 +39,7 @@ final class Db3CreateRoleLiveTests: XCTestCase {
         let type = "swift-role-\(UUID().uuidString.prefix(8).lowercased())"
         _ = try await ctx.appRequest(
             method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)",
-            body: ["schema": Self.schema, "create": "admins"], jwt: live.app.ownerJWT
+            body: ["schema": Self.schema, "create": "admins"], jwt: live.app.consoleJWT
         )
         let member = try await ctx.createTestUser(appId: live.app.appId, role: "member")
         let client = try await live.client("member", models: [Self.note], token: member.jwt)

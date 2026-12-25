@@ -165,14 +165,14 @@ public final class CollectionsAPI: @unchecked Sendable {
 
     /// Get the current user's access info for a collection (groups + members).
     /// - Stability: production
-    @available(*, deprecated, message: "Use listMembers(collectionId:), which answers users and groups as principals. Removed by #4718.")
+    @available(*, deprecated, message: "Use listMembers(collectionId:), which answers users and groups as principals. Removed by #7034.")
     public func getAccess(collectionId: String) async throws -> CollectionAccessInfo {
         try await transport.request(method: .get, path: "/collections/\(collectionId)/access")
     }
 
     /// Grant a group a permission level on a collection.
     /// - Stability: production
-    @available(*, deprecated, message: "Groups are members: use addGroupMember(collectionId:groupId:role:). Removed by #4718.")
+    @available(*, deprecated, message: "Groups are members: use addGroupMember(collectionId:groupId:role:). Removed by #7034.")
     public func grantGroupPermission(collectionId: String, params: GrantCollectionGroupPermissionParams) async throws -> CollectionGroupPermissionInfo {
         try await transport.request(
             method: .post,
@@ -183,7 +183,7 @@ public final class CollectionsAPI: @unchecked Sendable {
 
     /// Revoke a group's permission from a collection.
     /// - Stability: production
-    @available(*, deprecated, message: "Groups are members: use removeMember(collectionId:principal:) with group:<groupId>. Removed by #4718.")
+    @available(*, deprecated, message: "Groups are members: use removeMember(collectionId:principal:) with group:<groupId>. Removed by #7034.")
     public func revokeGroupPermission(collectionId: String, groupType: String, groupId: String) async throws -> SuccessResult {
         let gType = URLEncoding.encodeComponent(groupType)
         let gId = URLEncoding.encodeComponent(groupId)
@@ -262,7 +262,7 @@ public final class CollectionsAPI: @unchecked Sendable {
 
     /// Remove a member from a collection.
     /// - Stability: production
-    @available(*, deprecated, message: "Use removeMember(collectionId:principal:). Removed by #4718.")
+    @available(*, deprecated, message: "Use removeMember(collectionId:principal:). Removed by #7034.")
     public func removeMember(collectionId: String, userId: String) async throws -> SuccessResult {
         try await transport.request(
             method: .delete,

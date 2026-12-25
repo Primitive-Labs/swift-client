@@ -616,3 +616,155 @@ extension Db3GoneEvent: JsBaoEventPayload {
 extension Db3ErrorEvent: JsBaoEventPayload {
     public static var eventKey: JsBaoEvent { .db3Error }
 }
+
+// MARK: - The change feed's events
+
+/// One db3 in a `Db3ChangedEvent`. `modified` (content or metadata changed)
+/// and `accessGained` carry `changedAt`; a removal (`isRemoval`: `accessLost`
+/// or `deleted`) carries only the id and can name a db3 you never held, so
+/// drop an id you do not hold. A reason this client does not know, sent by a
+/// newer server, is `.unknown(raw)`: call `client.db3.changes(_:)`. Mirrors
+/// JS `Db3LiveChange`.
+public struct Db3LiveChange: Sendable, Equatable {
+    public let id: String
+    public let reason: Db3ChangeReason
+    /// When the change was applied; `nil` on a removal.
+    public let changedAt: String?
+
+    public init(id: String, reason: Db3ChangeReason, changedAt: String?) {
+        self.id = id
+        self.reason = reason
+        self.changedAt = changedAt
+    }
+
+    /// Whether the change says to drop the db3 (`accessLost`, `deleted`, `removed`).
+    public var isRemoval: Bool {
+        switch reason {
+        case .accessLost, .deleted, .removed: return true
+        default: return false
+        }
+    }
+
+    /// The entry of a `db3:changed` frame, or `nil` when a required field is
+    /// missing: a string `id` and `reason`, and a string `changedAt` on
+    /// `modified` and `access-gained`.
+    static func fromFrameEntry(_ entry: JSONValue) -> Db3LiveChange? {
+        guard let fields = entry.objectValue,
+              let id = fields["id"]?.stringValue,
+              let raw = fields["reason"]?.stringValue else { return nil }
+        let reason = Db3ChangeReason(rawValue: raw)
+        let changedAt = fields["changedAt"]?.stringValue
+        switch reason {
+        case .modified, .accessGained:
+            guard let changedAt else { return nil }
+            return Db3LiveChange(id: id, reason: reason, changedAt: changedAt)
+        case .accessLost, .deleted, .removed:
+            return Db3LiveChange(id: id, reason: reason, changedAt: nil)
+        default:
+            return Db3LiveChange(id: id, reason: reason, changedAt: changedAt)
+        }
+    }
+}
+
+/// One container in a `SourceChangedEvent`: the app-wide grant, a group or a
+/// collection, with why. `modified` means db3s in it changed; `accessGained`
+/// and `accessLost` mean you gained or lost the container itself. Pass
+/// `container` as `Db3ChangesOptions(source:)` to list its changed db3s.
+/// Mirrors JS `Db3LiveSourceChange`.
+public struct Db3LiveSourceChange: Sendable, Equatable {
+    public let container: Db3ChangesContainer
+    public let reason: Db3ChangeSourceReason
+
+    public init(container: Db3ChangesContainer, reason: Db3ChangeSourceReason) {
+        self.container = container
+        self.reason = reason
+    }
+
+    /// The entry of a `source:changed` frame, or `nil` when it has no string
+    /// `reason` or none of the three container forms.
+    static func fromFrameEntry(_ entry: JSONValue) -> Db3LiveSourceChange? {
+        guard let fields = entry.objectValue, let raw = fields["reason"]?.stringValue else { return nil }
+        let container: Db3ChangesContainer
+        if fields["appWide"]?.boolValue == true {
+            container = .appWide
+        } else if let groupType = fields["groupType"]?.stringValue, let groupId = fields["groupId"]?.stringValue {
+            container = .group(groupType: groupType, groupId: groupId)
+        } else if let collectionId = fields["collectionId"]?.stringValue {
+            container = .collection(collectionId: collectionId)
+        } else {
+            return nil
+        }
+        return Db3LiveSourceChange(container: container, reason: Db3ChangeSourceReason(rawValue: raw))
+    }
+}
+
+/// Payload for `.db3Changed`: db3s you reach directly changed, or you gained
+/// or lost one. A hint to call `client.db3.changes(_:)`, which is the truth;
+/// `more` means there was more than this event carries.
+///
+/// ```swift
+/// // Keep the subscription: dropping it cancels it.
+/// subscription = client.observeOnMainActor(Db3ChangedEvent.self) { event in
+///     Task { await refresh() }
+/// }
+/// ```
+public struct Db3ChangedEvent: Sendable, Equatable {
+    public let changes: [Db3LiveChange]
+    public let more: Bool
+
+    public init(changes: [Db3LiveChange], more: Bool) {
+        self.changes = changes
+        self.more = more
+    }
+}
+
+/// Payload for `.sourceChanged`: activity inside containers you reach
+/// through (at most one entry per container per batch, never one per db3),
+/// or a container gained or lost. A hint to call `client.db3.changes(_:)`;
+/// `more` means there was more than this event carries.
+public struct SourceChangedEvent: Sendable, Equatable {
+    public let sources: [Db3LiveSourceChange]
+    public let more: Bool
+
+    public init(sources: [Db3LiveSourceChange], more: Bool) {
+        self.sources = sources
+        self.more = more
+    }
+}
+
+extension Db3ChangedEvent: JsBaoEventPayload {
+    public static var eventKey: JsBaoEvent { .db3Changed }
+}
+
+extension SourceChangedEvent: JsBaoEventPayload {
+    public static var eventKey: JsBaoEvent { .sourceChanged }
+}
+
+/// What a change-feed frame raises: its event, or nothing.
+enum Db3FeedFrameRead<Event> {
+    case event(Event)
+    /// The frame's list is missing or not an array.
+    case noList
+    /// An empty list and no `more`.
+    case empty
+
+    /// Read a frame's `list` with `read`; an entry `read` refuses (or that is
+    /// not JSON) is left out and sets `more`. Each entry is lowered to a
+    /// `JSONValue` first, so no untyped dictionary is read here.
+    static func read<Entry>(
+        _ list: Any?, more: Any?, entry read: (JSONValue) -> Entry?, build: ([Entry], Bool) -> Event
+    ) -> Db3FeedFrameRead<Event> {
+        guard let list = list as? [Any] else { return .noList }
+        var incomplete = (more.flatMap { try? JSONValue(jsonAny: $0) })?.boolValue == true
+        var entries: [Entry] = []
+        for item in list {
+            if let value = try? JSONValue(jsonAny: item, subject: "Change feed entries"), let entry = read(value) {
+                entries.append(entry)
+            } else {
+                incomplete = true
+            }
+        }
+        if entries.isEmpty && !incomplete { return .empty }
+        return .event(build(entries, incomplete))
+    }
+}

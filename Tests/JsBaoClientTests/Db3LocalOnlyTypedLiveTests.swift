@@ -70,9 +70,9 @@ final class Db3LocalOnlyTypedLiveTests: XCTestCase {
         let type = "swift-local-only-\(UUID().uuidString.prefix(8).lowercased())"
         _ = try await ctx.appRequest(
             method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)",
-            body: ["schema": Self.schema, "allowLocalOnly": true], jwt: live.app.ownerJWT
+            body: ["schema": Self.schema, "allowLocalOnly": true], jwt: live.app.consoleJWT
         )
-        let read = try await ctx.appRequest(method: "GET", appId: live.app.appId, path: "/db3-types/\(type)", body: nil, jwt: live.app.ownerJWT)
+        let read = try await ctx.appRequest(method: "GET", appId: live.app.appId, path: "/db3-types/\(type)", body: nil, jwt: live.app.consoleJWT)
         XCTAssertEqual(read["allowLocalOnly"] as? Bool, true)
 
         let owner = try await live.client("owner", models: [Self.entry])

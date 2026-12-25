@@ -230,7 +230,8 @@ final class Db3DeviceVectorSyncPathsLiveTests: XCTestCase {
         await x.destroy()
 
         // Plant version 8: the cache without its vector column, every vector table and trigger gone, each entry as #5322 cached it.
-        let planter = SQLiteStorageProvider(path: file)
+        // The owner's own record-log store beside the app file (#7212).
+        let planter = SQLiteStorageProvider(path: recordLogStoreFile(file, live.app.ownerUserId))
         try await planter.initialize(namespace: "plant")
         try planter.withConnection { connection in
             for row in try connection.query("SELECT vector FROM record_log_indexes WHERE vector IS NOT NULL", []) {

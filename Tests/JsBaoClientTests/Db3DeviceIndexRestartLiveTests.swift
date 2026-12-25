@@ -29,9 +29,11 @@ final class Db3DeviceIndexRestartLiveTests: XCTestCase {
         await ctx?.cleanup()
     }
 
-    /// `body` on a provider of its own over `file`, while no client holds it open.
+    /// `body` on a provider of its own over the app owner's record-log store
+    /// beside the app file `file` (every user has a store of their own, #7212),
+    /// while no client holds it open.
     private func onFile<T>(_ file: String, _ body: (any Format2SqlConnection) throws -> T) async throws -> T {
-        let provider = SQLiteStorageProvider(path: file)
+        let provider = SQLiteStorageProvider(path: recordLogStoreFile(file, live.app.ownerUserId))
         try await provider.initialize(namespace: "planter")
         defer { Task { await provider.close() } }
         return try provider.withConnection(body)

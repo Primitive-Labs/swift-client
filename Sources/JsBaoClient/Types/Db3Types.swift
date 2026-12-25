@@ -513,3 +513,411 @@ public struct Db3OwnerRowChange: Decodable, Sendable, Equatable {
         self.changed = changed
     }
 }
+
+// MARK: - client.db3.changes(_:)
+
+/// A container `client.db3.changes(_:)` reports on: the app-wide grant, one
+/// of your groups, or a collection you reach (as a member or through a group).
+/// Pass a page's `Db3ChangeSource.container` back as `source` to list its
+/// changed db3s.
+public enum Db3ChangesContainer: Sendable, Hashable {
+    case appWide
+    case group(groupType: String, groupId: String)
+    case collection(collectionId: String)
+
+    /// The container as the `source` query parameter names it.
+    var queryJSON: String {
+        let fields: SourceQuery
+        switch self {
+        case .appWide: fields = SourceQuery(appWide: true)
+        case let .group(groupType, groupId): fields = SourceQuery(groupType: groupType, groupId: groupId)
+        case let .collection(collectionId): fields = SourceQuery(collectionId: collectionId)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = (try? encoder.encode(fields)) ?? Data("{}".utf8)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// The `source` query parameter's fields; a field left nil is omitted.
+    private struct SourceQuery: Encodable {
+        var appWide: Bool?
+        var groupType: String?
+        var groupId: String?
+        var collectionId: String?
+    }
+}
+
+/// Why a db3 is on a `client.db3.changes(_:)` page. `current` on a call
+/// without `since`; `modified` and `accessGained` for a db3 you reach; the
+/// removals `accessLost`, `deleted` and `removed` (taken out of the expanded
+/// container) carry only the id. A reason this client does not know decodes
+/// as `.unknown`. Mirrors JS `Db3ChangeReason`.
+public enum Db3ChangeReason: RawRepresentable, Codable, Sendable, Hashable {
+    case modified
+    case accessGained
+    case current
+    case accessLost
+    case deleted
+    case removed
+    /// A reason this client does not know, as the server sent it.
+    case unknown(String)
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "modified": self = .modified
+        case "access-gained": self = .accessGained
+        case "current": self = .current
+        case "access-lost": self = .accessLost
+        case "deleted": self = .deleted
+        case "removed": self = .removed
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    /// The wire string.
+    public var rawValue: String {
+        switch self {
+        case .modified: return "modified"
+        case .accessGained: return "access-gained"
+        case .current: return "current"
+        case .accessLost: return "access-lost"
+        case .deleted: return "deleted"
+        case .removed: return "removed"
+        case .unknown(let value): return value
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+/// Why a container is on a `client.db3.changes(_:)` page: `modified` (with a
+/// count), `accessGained`, `accessLost` or `current`. A reason this client
+/// does not know decodes as `.unknown`.
+public enum Db3ChangeSourceReason: RawRepresentable, Codable, Sendable, Hashable {
+    case modified
+    case accessGained
+    case accessLost
+    case current
+    /// A reason this client does not know, as the server sent it.
+    case unknown(String)
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "modified": self = .modified
+        case "access-gained": self = .accessGained
+        case "access-lost": self = .accessLost
+        case "current": self = .current
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    /// The wire string.
+    public var rawValue: String {
+        switch self {
+        case .modified: return "modified"
+        case .accessGained: return "access-gained"
+        case .accessLost: return "access-lost"
+        case .current: return "current"
+        case .unknown(let value): return value
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+/// Why a `client.db3.changes(_:)` page asks you to start over. `building`
+/// and `lag` come with no list: wait `retryAfter` seconds and call again with
+/// the same `since`. `generation` and `expired` page the full current state:
+/// replace what you hold with it.
+public enum Db3ChangesResyncReason: RawRepresentable, Codable, Sendable, Hashable {
+    case building
+    case lag
+    case generation
+    case expired
+    /// A reason this client does not know, as the server sent it.
+    case unknown(String)
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "building": self = .building
+        case "lag": self = .lag
+        case "generation": self = .generation
+        case "expired": self = .expired
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    /// The wire string.
+    public var rawValue: String {
+        switch self {
+        case .building: return "building"
+        case .lag: return "lag"
+        case .generation: return "generation"
+        case .expired: return "expired"
+        case .unknown(let value): return value
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+/// One db3 on a `client.db3.changes(_:)` page. A db3 you reach carries its
+/// title, tags, type, `modifiedAt`, custodian and your `permission`. A
+/// removal (`isRemoval`) carries only the id and reason: it can name a db3
+/// you never held, so drop an id you do not hold.
+public struct Db3ChangeItem: Decodable, Sendable, Equatable {
+    public let id: String
+    public let reason: Db3ChangeReason
+    /// The title, or `nil` on a removal.
+    public let title: String?
+    /// The tags, `[]` on a removal.
+    public let tags: [String]
+    public let type: String?
+    public let modifiedAt: String?
+    public let custodian: String?
+    /// Your level through a direct, group or app-wide grant, or `nil` on a removal.
+    public let permission: DocumentAccessLevel?
+
+    /// Whether the item says to drop the db3 (`accessLost`, `deleted`, `removed`).
+    public var isRemoval: Bool {
+        switch reason {
+        case .accessLost, .deleted, .removed: return true
+        default: return false
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, reason, title, tags, type, modifiedAt, custodian, permission
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        reason = try c.decode(Db3ChangeReason.self, forKey: .reason)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        type = try c.decodeIfPresent(String.self, forKey: .type)
+        modifiedAt = try c.decodeIfPresent(String.self, forKey: .modifiedAt)
+        custodian = try c.decodeIfPresent(String.self, forKey: .custodian)
+        permission = try c.decodeIfPresent(DocumentAccessLevel.self, forKey: .permission)
+    }
+}
+
+/// One container on a `client.db3.changes(_:)` page. `modified` carries how
+/// many of its db3s changed (exact up to 100, then `more`) and the latest
+/// change; pass `container` back as `source` to list them.
+public struct Db3ChangeSource: Decodable, Sendable, Equatable {
+    public let container: Db3ChangesContainer
+    public let reason: Db3ChangeSourceReason
+    public let changed: Int?
+    public let more: Bool?
+    public let latestChangeAt: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case appWide, groupType, groupId, collectionId, reason, changed, more, latestChangeAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if try c.decodeIfPresent(Bool.self, forKey: .appWide) == true {
+            container = .appWide
+        } else if let collectionId = try c.decodeIfPresent(String.self, forKey: .collectionId) {
+            container = .collection(collectionId: collectionId)
+        } else {
+            container = .group(
+                groupType: try c.decode(String.self, forKey: .groupType),
+                groupId: try c.decode(String.self, forKey: .groupId)
+            )
+        }
+        reason = try c.decode(Db3ChangeSourceReason.self, forKey: .reason)
+        changed = try c.decodeIfPresent(Int.self, forKey: .changed)
+        more = try c.decodeIfPresent(Bool.self, forKey: .more)
+        latestChangeAt = try c.decodeIfPresent(String.self, forKey: .latestChangeAt)
+    }
+}
+
+/// A `client.db3.changes(_:)` resync: why, and how long to wait.
+public struct Db3ChangesResync: Decodable, Sendable, Equatable {
+    public let reason: Db3ChangesResyncReason
+    /// Seconds to wait before calling again (`building`, `lag`).
+    public let retryAfter: Int?
+}
+
+/// One page of `client.db3.changes(_:)`.
+public struct Db3ChangesPage: Decodable, Sendable, Equatable {
+    public let items: [Db3ChangeItem]
+    public let sources: [Db3ChangeSource]
+    /// Set when you must wait or take the full current state; `nil` otherwise.
+    public let resyncRequired: Db3ChangesResync?
+    /// How current the answer is, or `nil` when the directory could not say.
+    public let asOf: String?
+    /// On the last page: the `since` to pass next time. `nil` before it.
+    public let since: String?
+    public let nextCursor: String?
+    public let hasMore: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case items, sources, resyncRequired, asOf, since, nextCursor, hasMore
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = try c.decodeIfPresent([Db3ChangeItem].self, forKey: .items) ?? []
+        sources = try c.decodeIfPresent([Db3ChangeSource].self, forKey: .sources) ?? []
+        resyncRequired = try c.decodeIfPresent(Db3ChangesResync.self, forKey: .resyncRequired)
+        asOf = try c.decodeIfPresent(String.self, forKey: .asOf)
+        since = try c.decodeIfPresent(String.self, forKey: .since)
+        nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
+        hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+    }
+}
+
+/// The options of `client.db3.changes(_:)`. All are optional.
+///
+/// ```swift
+/// let page = try await client.db3.changes(Db3ChangesOptions(since: lastSince))
+/// ```
+public struct Db3ChangesOptions: Sendable {
+    /// The last page's `since` from your previous walk; `nil` for the full current state.
+    public var since: String?
+    /// One container to list the changed db3s of (a page's `Db3ChangeSource.container`).
+    public var source: Db3ChangesContainer?
+    /// Every changed db3 as an item, with no sources. Not with `source`.
+    public var expandAll: Bool
+    /// A previous page's `nextCursor`, with the same `since`, `source` and `expandAll`.
+    public var cursor: String?
+    /// Entries per page: 100 by default, at most 100.
+    public var limit: Int?
+
+    public init(since: String? = nil, source: Db3ChangesContainer? = nil, expandAll: Bool = false, cursor: String? = nil, limit: Int? = nil) {
+        self.since = since
+        self.source = source
+        self.expandAll = expandAll
+        self.cursor = cursor
+        self.limit = limit
+    }
+}
+
+/// The order of a `client.db3.search(_:)` page: best `score` first, or newest
+/// `modifiedAt` first (ties by id).
+public enum Db3SearchOrder: String, Sendable, Hashable {
+    case relevance
+    case modifiedAt
+}
+
+/// The options of `client.db3.search(_:)`. All are optional; with none it
+/// lists every db3 you reach, newest first.
+///
+/// ```swift
+/// let page = try await client.db3.search(Db3SearchOptions(text: "quarterly report", tags: ["finance"]))
+/// ```
+public struct Db3SearchOptions: Sendable {
+    /// Title text, matched as a db3 `$search` matches it: 1 to 256 characters with at least one word.
+    public var text: String?
+    /// With `text`: match any word instead of every word.
+    public var matchAnyWord: Bool
+    /// With `text`: match every word as a word prefix.
+    public var prefix: Bool
+    /// 1 to 10 tags; a db3 must carry every one.
+    public var tags: [String]?
+    /// A db3 type name: only db3s of that type.
+    public var type: String?
+    /// An ISO-8601 instant: only db3s whose `modifiedAt` is at or after the start of its minute. Access changes do not count.
+    public var changedSince: String?
+    /// `.relevance` (the default with `text`; needs `text`) or `.modifiedAt` (the default without it).
+    public var orderBy: Db3SearchOrder?
+    /// Items per page: 100 by default, at most 100.
+    public var limit: Int?
+    /// A previous page's `nextCursor`, with the same filters and order.
+    public var cursor: String?
+
+    public init(
+        text: String? = nil, matchAnyWord: Bool = false, prefix: Bool = false, tags: [String]? = nil, type: String? = nil,
+        changedSince: String? = nil, orderBy: Db3SearchOrder? = nil, limit: Int? = nil, cursor: String? = nil
+    ) {
+        self.text = text
+        self.matchAnyWord = matchAnyWord
+        self.prefix = prefix
+        self.tags = tags
+        self.type = type
+        self.changedSince = changedSince
+        self.orderBy = orderBy
+        self.limit = limit
+        self.cursor = cursor
+    }
+}
+
+/// A db3 you reach, on a `client.db3.search(_:)` page.
+public struct Db3SearchItem: Decodable, Sendable, Equatable {
+    public let id: String
+    public let title: String
+    public let tags: [String]
+    /// The db3's type, or `nil`.
+    public let type: String?
+    public let modifiedAt: String?
+    public let custodian: String?
+    /// Your level, from the permission check.
+    public let permission: DocumentAccessLevel
+    /// With `text`: the title's relevance, higher is better. Approximate across the app's directory shards.
+    public let score: Double?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, tags, type, modifiedAt, custodian, permission, score
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        type = try c.decodeIfPresent(String.self, forKey: .type)
+        modifiedAt = try c.decodeIfPresent(String.self, forKey: .modifiedAt)
+        custodian = try c.decodeIfPresent(String.self, forKey: .custodian)
+        permission = try c.decode(DocumentAccessLevel.self, forKey: .permission)
+        score = try c.decodeIfPresent(Double.self, forKey: .score)
+    }
+}
+
+/// One page of `client.db3.search(_:)`.
+public struct Db3SearchPage: Decodable, Sendable, Equatable {
+    /// May hold fewer than `limit` items, or none, while `hasMore` is true.
+    public let items: [Db3SearchItem]
+    /// How current the answer is: the send time of the newest heartbeat the app's directory applied. A liveness signal (the directory is moving), not a promise that every earlier change has been applied, since notices are not ordered.
+    public let asOf: String
+    public let nextCursor: String?
+    public let hasMore: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case items, asOf, nextCursor, hasMore
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = try c.decodeIfPresent([Db3SearchItem].self, forKey: .items) ?? []
+        asOf = try c.decodeIfPresent(String.self, forKey: .asOf) ?? ""
+        nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
+        hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+    }
+}

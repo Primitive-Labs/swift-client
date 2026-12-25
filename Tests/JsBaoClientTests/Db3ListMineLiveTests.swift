@@ -55,7 +55,9 @@ final class Db3ListMineLiveTests: XCTestCase {
         let shared = try await owner.db3.create(title: "Shared")
         _ = try await owner.db3.permissions(shared.id).set(.user(member.userId, permission: "reader"))
         let appWide = try await owner.db3.create(title: "Everyone")
-        _ = try await owner.db3.setAppAccess(appWide.id, level: .readWrite)
+        // The console client cannot wait for the owner's create: read it once it has committed.
+        _ = try await owner.db3.get(appWide.id)
+        _ = try await live.console().db3.setAppAccess(appWide.id, level: .readWrite)
 
         var rows: [Db3Info] = []
         var page = try await memberClient.db3.listMine(Db3ListMineOptions(limit: 100))

@@ -85,14 +85,14 @@ final class Db3IndexPolicyLiveTests: XCTestCase {
     func testATypeReplacementThatStopsIndexingAFieldRemovesTheDevicesViewIndex() async throws {
         let type = "policy-5322-\(RecordLogLiveApp.ulid().suffix(6).lowercased())"
         let schema = { (indexed: Bool) in "[models.Typed]\n\n[models.Typed.fields.code]\ntype = \"string\"\n\(indexed ? "indexed = true\n" : "")" }
-        _ = try await ctx.appRequest(method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)", body: ["schema": schema(true)], jwt: live.app.ownerJWT)
+        _ = try await ctx.appRequest(method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)", body: ["schema": schema(true)], jwt: live.app.consoleJWT)
         let id = try await live.db3Written(0, model: "Typed")
-        _ = try await ctx.appRequest(method: "PUT", appId: live.app.appId, path: "/db3/\(id)/type", body: ["type": type], jwt: live.app.ownerJWT)
+        _ = try await ctx.appRequest(method: "PUT", appId: live.app.appId, path: "/db3/\(id)/type", body: ["type": type], jwt: live.app.consoleJWT)
         let typed = PrimitiveSchema(name: "Typed", fields: ["id": FieldDescriptor(type: .id), "code": FieldDescriptor(type: .string)])
         let client = try await live.client("typed", models: [typed])
         try await client.db3.subscribe(id).ready()
         try await eventually(timeout: 20, description: "the declared index on the device") { try !self.views(client, id, "Typed").isEmpty }
-        _ = try await ctx.appRequest(method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)", body: ["schema": schema(false)], jwt: live.app.ownerJWT)
+        _ = try await ctx.appRequest(method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)", body: ["schema": schema(false)], jwt: live.app.consoleJWT)
         try await eventually(timeout: 20, description: "the declared index to leave the device") { try self.views(client, id, "Typed").isEmpty }
         let listed = try await client.db3.indexes.local(id)
         XCTAssertFalse(listed.contains { $0.model == "Typed" })

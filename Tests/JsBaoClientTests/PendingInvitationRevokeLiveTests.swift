@@ -4,7 +4,8 @@ import XCTest
 /// #5363 behavior 18 — `revokePendingInvitation` against the dev server, the
 /// Swift twin of the JS client's suite.
 ///
-/// The app's owner shares a db3 and a group by email; the db3's and the
+/// The app's first user shares a db3 and a group by email, which the app's
+/// `memberInvitationsEnabled` admits a member to do (#6968); the db3's and the
 /// group's revokes answer the typed result and empty their lists, and a
 /// member who neither made the grant nor manages the group is refused 403.
 final class PendingInvitationRevokeLiveTests: XCTestCase {
@@ -21,6 +22,7 @@ final class PendingInvitationRevokeLiveTests: XCTestCase {
         try await ctx.initialize()
         let app = try await ctx.createTestApp(name: "swift-pending-invitation-revoke-5363")
         live = try RecordLogLiveApp(ctx: ctx, app: app)
+        try await ctx.updateAppSettings(appId: app.appId, body: ["memberInvitationsEnabled": true])
     }
 
     override func tearDown() async throws {

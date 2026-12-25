@@ -40,9 +40,9 @@ import Foundation
 ///   refresh guesses over until the replacement commits.
 ///
 /// `record_log_owner` is this client's alone: the authenticated user the tables
-/// belong to (the browser's store is scoped by user through its file's
-/// namespace; this provider's file is one per app, so the owner is written down
-/// and a sign-in as someone else resets the store). `record_log_meta` is
+/// belong to. The browser's store is scoped by user through its namespace;
+/// this client keeps each user's tables in a file of the user's own
+/// (`RecordLogStores`), whose owner row names them. `record_log_meta` is
 /// store-wide, as js-bao's: the storage version (``storageVersion``), a store
 /// without it being version 1; and, in a store holding a member index, the
 /// view's highest rowid when statistics were last gathered
@@ -63,6 +63,10 @@ enum RecordLogSchema {
         "record_log_indexes",
         "record_log_staged_base",
         "record_log_index_skips",
+        "record_log_sent",
+        "record_log_stale_bases",
+        "record_log_stale_saves",
+        "record_log_stale_save_keys",
     ]
 
     /// The columns a store created by an earlier version lacks, with the
@@ -131,7 +135,9 @@ enum RecordLogSchema {
     /// The table naming the user the record-log tables belong to.
     static let ownerTable = "record_log_owner"
 
-    /// The storage version a store is brought to at open: 13 adds the copy's
+    /// The storage version a store is brought to at open: 14 adds the stale
+    /// offline writes' tables (js-bao's version 15, ``staleDDL``): the send
+    /// marks, the bases, the refused saves and their records; 13 adds the copy's
     /// write deadline, `record_log_state.write_until`; 12 adds the R*Tree
     /// a geo entry is kept in, `record_log_indexes.geo`; 11 adds the
     /// highest model clear applied, `record_log_state.cleared_lsn`, and each
@@ -151,7 +157,7 @@ enum RecordLogSchema {
     /// projection (model tables with `_meta_doc_id`, their marks and rule, and
     /// indexes built from declarations). A build that changes the tables
     /// raises it: a store at or above the version runs no DDL at open.
-    static let storageVersion = 13
+    static let storageVersion = 14
 
     /// The version from which every row is JSONB without `id`: a store at it
     /// or above has nothing to convert.
@@ -303,8 +309,75 @@ enum RecordLogSchema {
         """,
         indexPolicyDDL,
         indexSkipsDDL,
+    ] + staleDDL + [
         "CREATE TABLE IF NOT EXISTS record_log_owner (user_id TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS record_log_meta (key TEXT PRIMARY KEY, value TEXT)",
+    ]
+
+    /// The stale offline writes' tables (storage version 14, js-bao's
+    /// `recordLogStaleDDL()` at its version 15), statement for statement, so
+    /// one store reads the same on either client:
+    ///
+    /// - `record_log_sent`: per document and writer, the highest `seq` a
+    ///   `record.entries` frame was handed to the socket with
+    ///   (`sent_through`, stored before the frame leaves), and the mark as it
+    ///   stood before the current socket's first frame (`prior_through`, the
+    ///   earlier-connection boundary).
+    /// - `record_log_stale_bases`: per document and record an unacknowledged
+    ///   entry touched when a catch-up began, its confirmed row then (`base`,
+    ///   JSON; NULL: none) and the row this client's earlier saves are
+    ///   expected to have left (`expected`, JSON; NULL: none).
+    /// - `record_log_stale_saves`: the saves the room refused as stale, in
+    ///   their original order (`ord`), with the original entry, whether it may
+    ///   have reached the room already (`uncertain`), its recovery state, the
+    ///   entry it was re-sent as (`writer`, `seq`) and what its conflict lists
+    ///   (`detail`, JSON). The conflict list is the rows in state `conflict`.
+    /// - `record_log_stale_save_keys`: the records each stale save touches,
+    ///   indexed by record.
+    static let staleDDL: [String] = [
+        """
+        CREATE TABLE IF NOT EXISTS record_log_sent (
+          doc_id TEXT NOT NULL,
+          writer TEXT NOT NULL,
+          sent_through INTEGER NOT NULL DEFAULT 0,
+          prior_through INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (doc_id, writer)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS record_log_stale_bases (
+          doc_id TEXT NOT NULL,
+          _type TEXT NOT NULL,
+          _id TEXT NOT NULL,
+          base TEXT,
+          expected TEXT,
+          PRIMARY KEY (doc_id, _type, _id)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS record_log_stale_saves (
+          doc_id TEXT NOT NULL,
+          save_id TEXT NOT NULL,
+          ord INTEGER NOT NULL,
+          writer TEXT NOT NULL,
+          entry TEXT NOT NULL,
+          uncertain INTEGER NOT NULL DEFAULT 0,
+          state TEXT NOT NULL,
+          seq INTEGER,
+          detail TEXT,
+          PRIMARY KEY (doc_id, save_id)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS record_log_stale_save_keys (
+          doc_id TEXT NOT NULL,
+          save_id TEXT NOT NULL,
+          _type TEXT NOT NULL,
+          _id TEXT NOT NULL,
+          PRIMARY KEY (doc_id, save_id, _type, _id)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS record_log_stale_save_keys_by_record ON record_log_stale_save_keys(doc_id, _type, _id)",
     ]
 
     /// The index cache as storage version 12 keeps it, js-bao's

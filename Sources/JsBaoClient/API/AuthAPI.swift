@@ -57,6 +57,11 @@ public final class AuthAPI: @unchecked Sendable {
     private let _renewOfflineGrant: (_ options: EnableOfflineAccessOptions) async throws -> Bool
     private let _revokeOfflineGrant: (_ options: RevokeOfflineGrantOptions) async throws -> Void
     private let _hasOfflineGrantStored: () -> Bool
+    // The PIN-aware unlock. Separate from `_unlockOffline` because that
+    // closure's type is part of this public initializer's signature; an
+    // instance that did not wire this one throws rather than unlocking
+    // without the PIN.
+    private let _unlockOfflineWithPin: ((_ pinProvider: @escaping @Sendable () async -> String) async throws -> Bool)?
 
     // Passkeys (#929). Wire-level closures returning the typed DTOs;
     // `internal` (not `private`) so the AuthenticationServices-gated native
@@ -119,7 +124,8 @@ public final class AuthAPI: @unchecked Sendable {
         passkeyUpdate: ((_ passkeyId: String, _ deviceName: String) async throws -> PasskeyUpdateResult)? = nil,
         emailSignInRequestWithTarget: ((_ email: String, _ target: EmailSignInTarget) async throws -> Bool)? = nil,
         emailSignInLinkTarget: ((_ target: EmailSignInTarget) -> String?)? = nil,
-        handleSignInCallback: ((_ url: URL, _ inviteToken: String?) async throws -> SignInCallbackResult)? = nil
+        handleSignInCallback: ((_ url: URL, _ inviteToken: String?) async throws -> SignInCallbackResult)? = nil,
+        unlockOfflineWithPin: ((_ pinProvider: @escaping @Sendable () async -> String) async throws -> Bool)? = nil
     ) {
         self._getUserId = getUserId
         self._getToken = getToken
@@ -151,6 +157,7 @@ public final class AuthAPI: @unchecked Sendable {
         self._emailSignInRequestWithTarget = emailSignInRequestWithTarget
         self._emailSignInLinkTarget = emailSignInLinkTarget
         self._handleSignInCallback = handleSignInCallback
+        self._unlockOfflineWithPin = unlockOfflineWithPin
     }
 
     // MARK: - Identity / token accessors
@@ -412,6 +419,23 @@ public final class AuthAPI: @unchecked Sendable {
     @discardableResult
     public func unlockOffline() async throws -> Bool {
         try await _unlockOffline()
+    }
+
+    /// Unlock a stored offline grant, asking `pinProvider` for the user's PIN
+    /// when the grant is PIN-protected (enabled with `allowPinFallback`).
+    /// Mirrors JS `auth.unlockOffline(pinProvider)`. A wrong or empty PIN
+    /// returns `false` with an `OfflineAuthFailedEvent` of reason
+    /// `"pin_incorrect"` and leaves the grant stored.
+    /// - Stability: production
+    @discardableResult
+    public func unlockOffline(pinProvider: @escaping @Sendable () async -> String) async throws -> Bool {
+        guard let unlock = _unlockOfflineWithPin else {
+            throw JsBaoError(
+                code: .unavailable,
+                message: "unlockOffline(pinProvider:) is not wired on this AuthAPI instance"
+            )
+        }
+        return try await unlock(pinProvider)
     }
 
     /// Status of the stored offline grant (availability, expiry, method).

@@ -364,6 +364,39 @@ final class AgentSessionsAPIHermeticTests: XCTestCase {
         XCTAssertEqual(eventTransport.lastCall?.jsonBody, ["kind": "viewed", "data": .null, "eventId": "e1", "refersTo": "c1"])
     }
 
+    // MARK: - #7305: an event that starts a turn
+
+    func testRecordEventSendsStartTurnAndItsTurnContextOnlyWhenSetAndDecodesThePlacement() async throws {
+        let (starting, transport) = api(#"{"messageId":"m6","seq":14,"turnId":"t9","queued":false}"#)
+        let started = try await starting.recordEvent(sessionId: "s1", event: AgentSessionEvent(
+            kind: "applied", data: ["accountId": "acct_1"], startTurn: true,
+            context: ["today": "2026-12-20"], timezone: "America/New_York", locale: "en-US"
+        ))
+        XCTAssertEqual(transport.lastCall?.path, "/agent-sessions/s1/events")
+        XCTAssertEqual(transport.lastCall?.jsonBody, [
+            "kind": "applied", "data": ["accountId": "acct_1"], "startTurn": true,
+            "context": ["today": "2026-12-20"], "timezone": "America/New_York", "locale": "en-US",
+        ])
+        XCTAssertEqual(started.turnId, "t9")
+        XCTAssertEqual(started.queued, false)
+
+        // Unset keys are not sent; `startTurn: false` is sent as given.
+        _ = try await starting.recordEvent(sessionId: "s1", event: AgentSessionEvent(kind: "applied", data: .null))
+        XCTAssertEqual(transport.lastCall?.jsonBody, ["kind": "applied", "data": .null])
+        _ = try await starting.recordEvent(sessionId: "s1", event: AgentSessionEvent(kind: "applied", data: .null, startTurn: false))
+        XCTAssertEqual(transport.lastCall?.jsonBody, ["kind": "applied", "data": .null, "startTurn": false])
+
+        let (waiting, _) = api(#"{"messageId":"m7","seq":16,"turnId":null,"queued":true}"#)
+        let queued = try await waiting.recordEvent(sessionId: "s1", event: AgentSessionEvent(kind: "applied", data: .null, startTurn: true))
+        XCTAssertNil(queued.turnId)
+        XCTAssertEqual(queued.queued, true)
+
+        let (plain, _) = api(#"{"messageId":"m8","seq":18}"#)
+        let recorded = try await plain.recordEvent(sessionId: "s1", event: AgentSessionEvent(kind: "applied", data: .null))
+        XCTAssertNil(recorded.turnId)
+        XCTAssertNil(recorded.queued)
+    }
+
     // MARK: - #4256: the unread dot and markRead
 
     func testListItemsDecodeTheUnreadDotWithAndWithoutTheFieldsAndRoundTrip() async throws {

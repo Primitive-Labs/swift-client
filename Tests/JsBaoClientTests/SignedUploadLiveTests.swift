@@ -75,17 +75,17 @@ final class SignedUploadLiveTests: XCTestCase {
     }
 
     private func bucket() async throws -> String {
-        try await owner.blobBuckets.createBucket(params: CreateBlobBucketParams(
+        try await live.console().blobBuckets.createBucket(params: CreateBlobBucketParams(
             bucketKey: "swift6252-\(ULID.generate().lowercased())", name: "Swift 6252", ttlTier: .permanent, preset: .authenticated
         )).bucketId
     }
 
-    /// A db3 the app holds, created by the owner.
+    /// A db3 the app holds, which only the console creates (#6968).
     private func appHeldDb3() async throws -> String {
         var request = URLRequest(url: try XCTUnwrap(URL(string: "\(TestConfig.httpUrl)/app/\(live.app.appId)/api/db3")))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(live.app.ownerJWT)", forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer \(live.app.consoleJWT)", forHTTPHeaderField: "Authorization")
         request.setValue(TestConfig.globalAdminAppId, forHTTPHeaderField: "X-Global-Admin-App-Id")
         request.httpBody = try JSONSerialization.data(withJSONObject: ["title": "Swift 6252", "custodian": "app"])
         let (data, response) = try await URLSession(configuration: .ephemeral).data(for: request)

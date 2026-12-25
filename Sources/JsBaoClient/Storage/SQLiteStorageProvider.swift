@@ -34,6 +34,13 @@ public final class SQLiteStorageProvider: StorageProvider, @unchecked Sendable {
         return queue.sync(execute: read)
     }
 
+    /// The database file this provider was configured with, or `nil` when it
+    /// was given none or an in-memory one: a side store sits beside this file.
+    var databaseFilePath: String? {
+        guard let databasePath, databasePath != ":memory:", !databasePath.hasPrefix("file::memory:") else { return nil }
+        return databasePath
+    }
+
     // MARK: - Init
 
     /// Create a provider that stores its database at `path`.

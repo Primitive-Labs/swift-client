@@ -10,9 +10,8 @@ import XCTest
 ///
 /// - 8 (intent repro B): A's subscription ends by its dispose.
 /// - E3: it ends by a logout, and by another user's sign-in; the stamp is in
-///   the outgoing user's store when they sign in again. (Another user's
-///   sign-in resets the record-log store, so that case checks the stamp
-///   alone: no copy is left to rank.)
+///   the outgoing user's store when they sign in again, and that store still
+///   holds both copies to rank (another user's sign-in keeps it, #7212).
 /// - E4: it ends by the client's destruction; a relaunch over the same file
 ///   ranks by it.
 /// - E9: a dispose followed in the same turn by a logout still stamps it.
@@ -114,11 +113,9 @@ final class Db3LastUseLiveTests: XCTestCase {
         x.updateToken(member.jwt)
         await x.rebindUserScopedStorage()
         await signBackIn(x)
-        // The owner's rows kept the stamp; the record-log store was reset for
-        // the member, so no copy is left here to rank.
-        try usedAAfterB(x, a, b)
-        let stored = try await x.db3.stored()
-        XCTAssertEqual(stored, [])
+        // The owner's rows kept the stamp, and the owner's record-log store
+        // was kept through the member's visit, so both copies are here to rank.
+        try await keepsAOverB(x, a, b)
     }
 
     // MARK: - E4

@@ -57,6 +57,25 @@ public struct JsBaoClientOptions: Sendable {
     /// How long before a copy's write deadline `Db3WriteDeadlineEvent`
     /// announces it `approaching`, in seconds: 24 hours by default.
     public let offlineWriteDeadlineLead: TimeInterval
+    /// What a db3 does with saves the room refuses for coming back after the
+    /// offline window: `.resend` (the default) re-sends each, guarded on the
+    /// rows it was written over, and lists one another client's change
+    /// reaches in `staleWriteConflicts(documentId:)`; `.refuse` hands them
+    /// back through `db3:write-refused`, as clients before re-sending did.
+    public let staleWrites: Db3StaleWrites
+    /// Whether a launch that cannot reach the server unlocks the last
+    /// signed-in user's stored offline grant by itself. `true` (the default)
+    /// unlocks a `signed` grant, and asks for Face ID / Touch ID for a
+    /// biometric one. With `false` a launch resumes from the last-user record
+    /// alone, within 7 days of the user's last time online.
+    public let autoUnlockOfflineOnInit: Bool
+    /// Whether the client reports its request timings to the app's
+    /// performance records: `.off` (the default) sends nothing; `.on` or
+    /// `true` sends calls over 500 ms and a 1% sample of the rest to
+    /// `POST analytics/client-timings`; `.on(slowThresholdMs:sampleRate:)`
+    /// sets either. The `requestTiming` event is emitted either way. An
+    /// illegal value stops construction.
+    public let performanceReporting: PerformanceReporting
 
     public init(
         apiUrl: String,
@@ -79,7 +98,10 @@ public struct JsBaoClientOptions: Sendable {
         appVersion: String? = nil,
         platform: String? = nil,
         offlineWriteDeadline: Db3OfflineWriteDeadline = .enforce,
-        offlineWriteDeadlineLead: TimeInterval = 24 * 60 * 60
+        offlineWriteDeadlineLead: TimeInterval = 24 * 60 * 60,
+        staleWrites: Db3StaleWrites = .resend,
+        autoUnlockOfflineOnInit: Bool = true,
+        performanceReporting: PerformanceReporting = .off
     ) {
         self.apiUrl = apiUrl
         self.wsUrl = wsUrl
@@ -102,6 +124,9 @@ public struct JsBaoClientOptions: Sendable {
         self.platform = platform
         self.offlineWriteDeadline = offlineWriteDeadline
         self.offlineWriteDeadlineLead = offlineWriteDeadlineLead
+        self.staleWrites = staleWrites
+        self.autoUnlockOfflineOnInit = autoUnlockOfflineOnInit
+        self.performanceReporting = performanceReporting
     }
 }
 
@@ -163,7 +188,7 @@ public struct AnalyticsAutoEventsConfig: Sendable {
     /// option-surface parity.
     public var serviceWorkerControl: Bool
     public var serviceWorkerTokenUpdate: Bool
-    /// `session_end` (feature `_session`) on background / terminate / destroy.
+    /// `session_end` (feature `session`) on background / terminate / destroy.
     /// Already wired via the session-lifecycle observers.
     public var sessionEnd: Bool
 
@@ -678,20 +703,24 @@ public struct OfflineRetentionOptions: Sendable {
 ///
 /// Grant-method selection matches the JS controller: the default grant is the
 /// non-biometric `"signed"` method (biometric is strictly opt-in via
-/// `preferBiometric`). `allowPinFallback` + `pinProvider` describe the PIN
-/// path used to wrap/unwrap the grant key when biometric is unavailable.
+/// `preferBiometric`). `allowPinFallback` + `pinProvider` store a grant
+/// protected by the user's PIN, which `unlockOffline(pinProvider:)` unlocks.
 public struct EnableOfflineAccessOptions: Sendable {
     /// Opt in to a biometric-protected (Face ID / Touch ID) grant. Defaults to
     /// `false` — matching JS, where the default grant is `"signed"`.
     public var preferBiometric: Bool
-    /// Allow falling back to a PIN-derived key when biometric is unavailable.
+    /// Protect the grant with the user's PIN (when `preferBiometric` is
+    /// `false`): `pinProvider` is asked once, before the grant is requested,
+    /// and the grant is stored sealed under a key derived from the PIN. With
+    /// no `pinProvider`, or one that answers an empty PIN, nothing is stored
+    /// and the result is `enabled: false` with reason `"pin_required"`.
     public var allowPinFallback: Bool
     /// Grant time-to-live in days (server-enforced). Defaults to 14.
     public var ttlDays: Int
     /// Retention policy for the stored grant (e.g. preserve on sign-out).
     public var retention: OfflineRetentionOptions?
-    /// Async provider that supplies the user's PIN when the PIN path is used.
-    /// Mirrors JS `pinProvider: () => Promise<string>`.
+    /// Async provider that supplies the user's PIN when `allowPinFallback` is
+    /// set, asked once per call. Mirrors JS `pinProvider: () => Promise<string>`.
     public var pinProvider: (@Sendable () async -> String)?
 
     public init(
@@ -753,6 +782,9 @@ public struct RevokeOfflineGrantOptions: Sendable {
     }
 }
 
+/// The user a client knows without holding a token: the one an offline grant
+/// unlocked, or the last signed-in user resumed at a launch that could not
+/// reach the server.
 public struct OfflineIdentity: Sendable {
     public let userId: String
     public let appId: String
@@ -760,6 +792,8 @@ public struct OfflineIdentity: Sendable {
     public let email: String?
     public let name: String?
     public let expiresAt: String?
+    /// `"signed"`, `"largeBlob"` or `"pin"` for an unlocked grant, or
+    /// `"lastUser"` for a launch resumed from the last-user record.
     public let method: String
 }
 

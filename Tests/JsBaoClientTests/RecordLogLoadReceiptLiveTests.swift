@@ -551,9 +551,9 @@ final class RecordLogLoadReceiptLiveTests: XCTestCase {
         XCTAssertTrue(watch.fetched.dropFirst().allSatisfy { $0.status == 200 }, "\(watch.fetched)")
     }
 
-    // MARK: - Edge 012: the owner reset mid-receipt
+    // MARK: - Edge 012: another user's sign-in mid-receipt
 
-    func testAnotherUserSigningInMidReceiptClosesTheSessionAndNothingOfTheReceiptLandsAfterTheReset() async throws {
+    func testAnotherUserSigningInMidReceiptClosesTheSessionAndNothingOfTheReceiptLandsAfterTheSwitch() async throws {
         let (documentId, x, _, load) = try await pair()
         let userB = try await ctx.createTestUser(appId: live.app.appId)
         await x.goOffline()
@@ -567,23 +567,22 @@ final class RecordLogLoadReceiptLiveTests: XCTestCase {
         await x.goOnline()
         await held.reached.wait()
         XCTAssertNotNil(try live.member(x, documentId, "Note").find(id: "o00001"), "the first chunk landed")
-        let storage = await x.offlineStore.getStorageProvider()
-        let provider = try XCTUnwrap(storage as? any Format2SqlHost)
+        // The first user's own record-log store file (#7212).
+        let storeA = try await recordLogStoreFile(of: x, try XCTUnwrap(x.authController.getUserId()))
         func storedRows() throws -> Int {
-            try provider.withConnection { connection in
-                try connection.query("SELECT COUNT(*) AS n FROM record_log_rows WHERE doc_id = ?", [.text(documentId)]).first?["n"].intValue ?? -1
-            }
+            try recordLogStoreCount(storeA, "SELECT COUNT(*) AS n FROM record_log_rows WHERE doc_id = ?", [documentId])
         }
-        XCTAssertGreaterThan(try storedRows(), 0)
-        // Another user signs in: the store is reset, the session closed before it.
+        let landed = try storedRows()
+        XCTAssertGreaterThan(landed, 0)
+        // Another user signs in: the session closes; the first user's store is kept as it was.
         x.updateToken(userB.jwt)
         await x.rebindUserScopedStorage()
         XCTAssertNil(x.recordLogBinding(documentId), "the document's session closed")
-        XCTAssertEqual(try storedRows(), 0, "the store was reset")
-        // The held chunk answers now: nothing of the receipt touches the store after the reset.
+        XCTAssertEqual(try storedRows(), landed, "the first user's store is kept, not reset")
+        // The held chunk answers now: nothing of the receipt touches the store after the switch.
         held.release.open()
         try await Task.sleep(nanoseconds: 500_000_000)
-        XCTAssertEqual(try storedRows(), 0)
+        XCTAssertEqual(try storedRows(), landed)
         XCTAssertTrue(watch.sent("record.catchUp").isEmpty, "the receipt stopped before its remainder")
     }
 

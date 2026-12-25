@@ -66,7 +66,7 @@ final class AgentSessionsLiveTests: XCTestCase {
         let partC = try await h.client(h.part)
         let viewerC = try await h.client(h.viewer)
         let strangerC = try await h.client(h.stranger)
-        let adminC = try await h.client(h.admin)
+        let adminC = try await h.console()
         let outsiderC = try await h.client(h.outsider, app: h.otherAppId)
 
         // list: your own, with roles, filters and pages.
@@ -90,7 +90,7 @@ final class AgentSessionsLiveTests: XCTestCase {
         XCTAssertEqual(page2.items.count, 1)
         XCTAssertNotEqual(page2.items.first?.sessionId, page1.items.first?.sessionId)
 
-        // get as a participant, the owner and a tenant admin.
+        // get as a participant, the owner and the console admin.
         let asPart = try await partC.agents.sessions.get(sessionId: s.sessionId)
         XCTAssertEqual(asPart.role, .participant)
         XCTAssertEqual(asPart.status, .idle)
@@ -520,7 +520,7 @@ final class AgentSessionsLiveTests: XCTestCase {
         let s = try await h.createSession(h.context, participants: [h.part])
         let partC = try await h.client(h.part)
         let ownerC = try await h.client(h.owner)
-        let adminC = try await h.client(h.admin)
+        let adminC = try await h.console()
         let view = try await h.open(partC, s)
 
         do {
@@ -685,7 +685,7 @@ final class AgentSessionsLiveTests: XCTestCase {
         let s = try await h.createSession(h.plain, participants: [h.part], viewers: [h.viewer])
         let partC = try await h.client(h.part)
         let viewerC = try await h.client(h.viewer)
-        let adminC = try await h.client(h.admin)
+        let adminC = try await h.console()
         let options = ListAgentSessionsOptions(limit: 100)
 
         let before = try await partC.agents.sessions.list(options: options)

@@ -650,7 +650,8 @@ public struct AgentSessionCancelResult: Codable, Sendable, Equatable {
     public let nextTurnId: String?
 }
 
-/// An event to record with `client.agents.sessions.recordEvent`.
+/// An event to record with `client.agents.sessions.recordEvent`. Every
+/// optional key is sent only when given.
 public struct AgentSessionEvent: Encodable, Sendable, Equatable {
     /// An event kind the session's agent declares.
     public var kind: String
@@ -662,15 +663,39 @@ public struct AgentSessionEvent: Encodable, Sendable, Equatable {
     public var eventId: String?
     /// A tool call this event refers to.
     public var refersTo: String?
+    /// Take the agent's next turn with this event as its input, run as you:
+    /// at once when no turn is active, otherwise after the active one. Counts
+    /// against the send's rate limits.
+    public var startTurn: Bool?
+    /// The turn's context, as on a send. Only with `startTurn: true`.
+    public var context: JSONValue?
+    /// The turn's IANA time zone, as on a send. Only with `startTurn: true`.
+    public var timezone: String?
+    /// The turn's BCP 47 language tag, as on a send. Only with
+    /// `startTurn: true`.
+    public var locale: String?
 
-    public init(kind: String, data: JSONValue, eventId: String? = nil, refersTo: String? = nil) {
+    public init(
+        kind: String,
+        data: JSONValue,
+        eventId: String? = nil,
+        refersTo: String? = nil,
+        startTurn: Bool? = nil,
+        context: JSONValue? = nil,
+        timezone: String? = nil,
+        locale: String? = nil
+    ) {
         self.kind = kind
         self.data = data
         self.eventId = eventId
         self.refersTo = refersTo
+        self.startTurn = startTurn
+        self.context = context
+        self.timezone = timezone
+        self.locale = locale
     }
 
-    private enum CodingKeys: String, CodingKey { case kind, data, eventId, refersTo }
+    private enum CodingKeys: String, CodingKey { case kind, data, eventId, refersTo, startTurn, context, timezone, locale }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -678,6 +703,10 @@ public struct AgentSessionEvent: Encodable, Sendable, Equatable {
         try c.encode(data, forKey: .data)
         try c.encodeIfPresent(eventId, forKey: .eventId)
         try c.encodeIfPresent(refersTo, forKey: .refersTo)
+        try c.encodeIfPresent(startTurn, forKey: .startTurn)
+        try c.encodeIfPresent(context, forKey: .context)
+        try c.encodeIfPresent(timezone, forKey: .timezone)
+        try c.encodeIfPresent(locale, forKey: .locale)
     }
 }
 
@@ -686,6 +715,12 @@ public struct AgentSessionEventResult: Codable, Sendable, Equatable {
     public let messageId: String
     public let seq: Double
     public let duplicate: Bool?
+    /// With `startTurn: true`: the turn the event started; `nil` while it
+    /// waits, and on an event that starts no turn.
+    public let turnId: String?
+    /// With `startTurn: true`: whether the event waits behind the active
+    /// turn; `nil` on an event that starts no turn.
+    public let queued: Bool?
 }
 
 // MARK: - Client-tool handlers

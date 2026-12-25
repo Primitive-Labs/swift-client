@@ -277,6 +277,28 @@ struct RecordLogAlias: Equatable, Sendable {
     }
 }
 
+/// What marks a pending entry as the re-send of a save the room refused as
+/// stale: the save's id (`<writer>:<seq>` of the entry the app wrote), and
+/// whether its guess shows while the room judges it.
+struct RecordLogStaleMark: Equatable, Sendable {
+    var save: String
+    var shown: Bool = false
+
+    var json: JSONValue {
+        shown ? ["save": .string(save), "shown": true] : ["save": .string(save)]
+    }
+
+    init(save: String, shown: Bool = false) {
+        self.save = save
+        self.shown = shown
+    }
+
+    init?(json: JSONValue?) {
+        guard let save = json?["save"]?.stringValue else { return nil }
+        self.init(save: save, shown: json?["shown"]?.boolValue == true)
+    }
+}
+
 /// One entry as its writer keeps it until the room has judged it.
 ///
 /// `seq`, `e` and `k` are fixed when it is written. A void entry is a withdrawn
@@ -302,6 +324,10 @@ struct RecordLogPendingEntry: Equatable, Sendable {
     var acked: Int?
     /// The upsert's resolution its acknowledgement named, applied when it settles.
     var alias: RecordLogAlias?
+    /// A re-send of a save the room refused as stale: the save's id, and
+    /// whether its guess shows while the room judges it. Kept in the store,
+    /// never on the wire (js-bao's `stale: { save, shown? }`).
+    var stale: RecordLogStaleMark?
 
     /// `m`, then `also`.
     var mutations: [RecordLogMutation] { [m] + (also ?? []) }
@@ -326,13 +352,14 @@ struct RecordLogPendingEntry: Equatable, Sendable {
         if isVoid { object["void"] = .bool(true) }
         if let ts { object["ts"] = .number(Double(ts)) }
         if let alias { object["alias"] = alias.json }
+        if let stale { object["stale"] = stale.json }
         return .object(object)
     }
 
     init(
         seq: Int, e: Int, k: Int, m: RecordLogMutation, also: [RecordLogMutation]? = nil,
         upsertOn: String? = nil, isVoid: Bool = false, ts: Int64? = nil,
-        acked: Int? = nil, alias: RecordLogAlias? = nil
+        acked: Int? = nil, alias: RecordLogAlias? = nil, stale: RecordLogStaleMark? = nil
     ) {
         self.seq = seq
         self.e = e
@@ -344,6 +371,7 @@ struct RecordLogPendingEntry: Equatable, Sendable {
         self.ts = ts
         self.acked = acked
         self.alias = alias
+        self.stale = stale
     }
 
     init?(stored json: JSONValue?) {
@@ -358,7 +386,8 @@ struct RecordLogPendingEntry: Equatable, Sendable {
             isVoid: object["void"]?.boolValue == true,
             ts: object["ts"]?.numberValue.map { Int64($0) },
             acked: object["acked"]?.wholeNumber,
-            alias: RecordLogAlias(json: object["alias"])
+            alias: RecordLogAlias(json: object["alias"]),
+            stale: RecordLogStaleMark(json: object["stale"])
         )
     }
 

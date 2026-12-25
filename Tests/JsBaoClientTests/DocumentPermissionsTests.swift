@@ -161,7 +161,17 @@ final class DocumentPermissionsTests: XCTestCase {
             jwt: testApp.ownerJWT
         )
 
-        let answer = try await ownerClient.documents.validateAccess(
+        // Another user's access is the console's to resolve (#6968): the
+        // document's owner, a member, is refused.
+        do {
+            _ = try await ownerClient.documents.validateAccess(documentId: docId, userId: subject.userId)
+            XCTFail("a member must not resolve another user's access")
+        } catch let error as HttpError {
+            XCTAssertEqual(error.status, 403)
+        }
+        let console = createTestClient(appId: testApp.appId, token: testApp.consoleJWT)
+        defer { Task { await console.destroy() } }
+        let answer = try await console.documents.validateAccess(
             documentId: docId,
             userId: subject.userId
         )

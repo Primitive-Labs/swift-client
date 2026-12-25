@@ -2,13 +2,13 @@ import XCTest
 @testable import JsBaoClient
 import YSwift
 
-/// A record-log store belongs to the user it was written for (intent decision
-/// 18). User A writes offline and logs out without wiping; user B signs in on
-/// the same client — in this process, and on a relaunch over the same
-/// directory — and opens the same document as a new writer: A's unsent writes
-/// are not sent, are gone from the store, and raise nothing for B, and B's
-/// writes land. A returning to their own store keeps it, and its unsent writes
-/// are resubmitted.
+/// A record-log store belongs to the user it was written for (#7212). User A
+/// writes offline and logs out without wiping; user B signs in on the same
+/// client — in this process, and on a relaunch over the same directory — and
+/// opens the same document as a new writer in a store of B's own: A's unsent
+/// writes are not sent, stay in A's store (a file of A's own) for A's next sign-in,
+/// and raise nothing for B, and B's writes land. A returning to their own
+/// store keeps it, and its unsent writes are resubmitted.
 @available(*, deprecated)
 final class RecordLogPrincipalLiveTests: XCTestCase {
 
@@ -35,7 +35,12 @@ final class RecordLogPrincipalLiveTests: XCTestCase {
     override func tearDown() async throws {
         for client in clients { await client.destroy() }
         clients = []
-        try? FileManager.default.removeItem(atPath: directory)
+        // setUp may throw before `directory` is assigned (the dev server is
+        // not reachable). A nil read here would trap and take the whole
+        // xctest process, and every class after this one, down with it.
+        if let directory: String = directory {
+            try? FileManager.default.removeItem(atPath: directory)
+        }
         await ctx?.cleanup()
     }
 
@@ -62,12 +67,10 @@ final class RecordLogPrincipalLiveTests: XCTestCase {
         return try binding.store.pendingOf(binding.writer).filter { $0.acked == nil }.count
     }
 
-    private func pendingRows(_ client: JsBaoClient) async throws -> Int {
-        let provider = await client.offlineStore.getStorageProvider()
-        let host = try XCTUnwrap(provider as? any Format2SqlHost)
-        return try host.withConnection { connection in
-            try connection.query("SELECT COUNT(*) AS n FROM record_log_pending").first?["n"].intValue ?? -1
-        }
+    /// The entries user A's record-log store on the shared file holds (each
+    /// user has a store file of their own, #7212).
+    private func pendingRowsOfA() throws -> Int {
+        try recordLogStoreCount(recordLogStoreFile(sharedPath, testApp.ownerUserId), "SELECT COUNT(*) AS n FROM record_log_pending")
     }
 
     /// A's document with one acknowledged write and one unsent one; A logged
@@ -107,8 +110,8 @@ final class RecordLogPrincipalLiveTests: XCTestCase {
 
         client.updateToken(userB.jwt)
         await client.rebindUserScopedStorage()
-        let rowsClient0 = try await pendingRows(client)
-        XCTAssertEqual(rowsClient0, 0, "the store was reset for user B")
+        let rowsClient0 = try pendingRowsOfA()
+        XCTAssertEqual(rowsClient0, 1, "A's store, and A's unsent write, are kept for A")
         client.setNetworkMode(.online)
         try await client.connect()
         try await waitForConnection(client: client, timeout: 10)
@@ -117,7 +120,8 @@ final class RecordLogPrincipalLiveTests: XCTestCase {
         let writerB = try XCTUnwrap(client.recordLogBinding(documentId)?.writer)
         XCTAssertNotEqual(writerB, writerA, "B opens as a new writer, never A's")
         XCTAssertEqual(try notes(client, documentId).find(id: "a1")?["title"], .string("sent by a"), "the room's rows, caught up")
-        XCTAssertNil(try notes(client, documentId).find(id: "a2"), "A's unsent write is gone")
+        XCTAssertNil(try notes(client, documentId).find(id: "a2"), "A's unsent write is not in B's store")
+        XCTAssertEqual(try client.recordLogBinding(documentId)?.store.pendingOf(writerA).count, 0, "B's store holds no entry of A's")
         _ = try notes(client, documentId).create(id: "b1", values: ["title": .string("by b")])
         try await eventually(timeout: 20, description: "b1 acknowledged") { try unacknowledged(client, documentId) == 0 }
         XCTAssertEqual(refusals.value, 0, "nothing of A's was handed to B")
@@ -127,14 +131,14 @@ final class RecordLogPrincipalLiveTests: XCTestCase {
         XCTAssertFalse(leaked, "A's unsent write never reached the room")
     }
 
-    func testARelaunchAsAnotherUserResetsAndTheSameUserKeepsAndResubmits() async throws {
+    func testARelaunchAsAnotherUserKeepsTheFirstUsersStoreAndTheSameUserResubmits() async throws {
         let first = try await makeClient(path: sharedPath, token: testApp.ownerJWT)
         let (documentId, _) = try await documentWithAnUnsentWriteOfA(first)
         await first.destroy()
 
         // A relaunches and signs in again: the store and its unsent write survive and are resubmitted.
         let again = try await makeClient(path: sharedPath, token: testApp.ownerJWT)
-        let rowsAgain1 = try await pendingRows(again)
+        let rowsAgain1 = try pendingRowsOfA()
         XCTAssertEqual(rowsAgain1, 1)
         _ = try await again.openDocument(documentId, options: OpenDocumentOptions(waitForLoad: .network))
         try await waitForSync(client: again, documentId: documentId, timeout: 20)
@@ -146,10 +150,10 @@ final class RecordLogPrincipalLiveTests: XCTestCase {
         try await again.logout()
         await again.destroy()
 
-        // B relaunches over the same directory: reset before anything opens.
+        // B relaunches over the same directory: A's store, with a3 unsent, is kept.
         let other = try await makeClient(path: sharedPath, token: userB.jwt)
-        let rowsOther0 = try await pendingRows(other)
-        XCTAssertEqual(rowsOther0, 0)
+        let rowsOther0 = try pendingRowsOfA()
+        XCTAssertEqual(rowsOther0, 1, "A's unsent write waits in A's store")
         _ = try await other.openDocument(documentId, options: OpenDocumentOptions(waitForLoad: .network))
         try await waitForSync(client: other, documentId: documentId, timeout: 20)
         XCTAssertNil(try notes(other, documentId).find(id: "a3"))

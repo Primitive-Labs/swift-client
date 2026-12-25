@@ -66,7 +66,30 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
     private var unacked: [Int: [RecordLogRecordKey]] = [:]
     /// This writer's entries handed back, by `seq`. A later save that takes
     /// the same number (a failed group's numbers are minted again) clears it.
-    private var handedBack: [Int: JsBaoError] = [:]
+    private var handedBack: [Int: any Error] = [:]
+    /// The waiters of saves refused as stale that wait for an answer (behind a
+    /// listed save, or with the resolver), by save id, with their records.
+    private var staleWaiting: [String: StaleKept] = [:]
+    /// Saves queued at commit behind a save with the resolver, by the number of
+    /// the void marker left in their place: a wait asked on that number
+    /// waits on the save (``staleWaiting``).
+    private var staleQueued: [Int: String] = [:]
+    /// A number a stale refusal withdrew, by the number of the re-send that
+    /// carries its save now: a wait asked on it later (a save's call registers
+    /// its wait after its commit returned, while the session may recover the
+    /// save meanwhile) follows the save to its re-send (6918-C10).
+    private var staleFollow: [Int: Int] = [:]
+    /// The withdrawn numbers ``staleFollow`` sends to each re-send number,
+    /// retired when the re-send is acknowledged and handed the re-send's
+    /// error when it is handed back.
+    private var staleFollowedBy: [Int: [Int]] = [:]
+
+    /// What a save refused as stale keeps while it waits with no entry of its own.
+    struct StaleKept {
+        var keys: [RecordLogRecordKey] = []
+        var ack: [CheckedContinuation<Void, Error>] = []
+        var settle: [CheckedContinuation<RecordLogSettlement, Error>] = []
+    }
     /// The save each of this writer's numbers belongs to now: a ticket per
     /// committed entry, so a handle keeps naming its own save after its number
     /// was minted again.
@@ -777,11 +800,26 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
         }
         state.withLock {
             for entry in reply.entries {
+                if let save = reply.queued[entry.seq] {
+                    // Queued behind a save with the resolver: what waits on the
+                    // save follows it, not the void marker left in its place.
+                    var kept = staleWaiting[save] ?? StaleKept()
+                    kept.keys += entry.keys
+                    staleWaiting[save] = kept
+                    staleQueued[entry.seq] = save
+                    forgetFollow(entry.seq)
+                    handedBack[entry.seq] = nil
+                    lastTicket += 1
+                    ticketOfSeq[entry.seq] = lastTicket
+                    continue
+                }
                 unacked[entry.seq] = entry.keys
                 unsettled.insert(entry.seq)
                 // The number may have been an earlier save's whose group failed
                 // to commit: this save starts with none of that one's history.
                 handedBack[entry.seq] = nil
+                staleQueued[entry.seq] = nil
+                forgetFollow(entry.seq)
                 lastTicket += 1
                 ticketOfSeq[entry.seq] = lastTicket
             }
@@ -867,7 +905,24 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
                 details: ["documentId": .string(documentId), "reason": "commit-failed"]
             )
             logger?.warn("[record-log]", documentId, "— a group of saves did not commit:", failure.message)
-            let touched = handBack(entries.map(\.seq), error: failure)
+            // A save queued behind a save with the resolver waits under its save
+            // id, not its number: the rollback took its recovery row, so what
+            // waits on it throws now, and a later save that takes the number
+            // (and with it the same save id) starts with none of it (6918-C13).
+            let queuedKept = state.withLock { () -> [StaleKept] in
+                var kept: [StaleKept] = []
+                for (seq, save) in reply.queued {
+                    if staleQueued[seq] == save { staleQueued[seq] = nil }
+                    if let waiting = staleWaiting.removeValue(forKey: save) { kept.append(waiting) }
+                }
+                return kept
+            }
+            var touched = handBack(entries.map(\.seq), error: failure)
+            for kept in queuedKept {
+                touched += kept.keys
+                for waiter in kept.ack { waiter.resume(throwing: failure) }
+                for waiter in kept.settle { waiter.resume(throwing: failure) }
+            }
             let listeners = state.withLock { Array(errorListeners.values) }
             for listener in listeners { listener(failure) }
             notify(touched, origin: .local)
@@ -904,16 +959,25 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
                 return .refused
             }
             let key = RecordLogRecordKey(model: model, id: id)
-            return unacked.values.contains { $0.contains(key) } ? .pending : .confirmed
+            let waits = unacked.values.contains { $0.contains(key) } || staleWaiting.values.contains { $0.keys.contains(key) }
+            return waits ? .pending : .confirmed
         }
     }
 
     /// Returns when the room has acknowledged this writer's entry `seq`; throws
     /// the hand-back's error when it is refused, or when the document closes first.
-    func whenAcknowledged(_ seq: Int) async throws {
+    func whenAcknowledged(_ asked: Int) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let outcome: Result<Void, Error>? = state.withLock {
-                if let refused = handedBack[seq] { return .failure(refused) }
+                let seq: Int
+                switch waitTarget(asked) {
+                case .refused(let refused): return .failure(refused)
+                case .save(let save):
+                    if closed { return .failure(Self.closedError(documentId)) }
+                    staleWaiting[save]?.ack.append(continuation)
+                    return nil
+                case .seq(let target): seq = target
+                }
                 if unacked[seq] == nil { return .success(()) }
                 if closed { return .failure(Self.closedError(documentId)) }
                 ackWaiters[seq, default: []].append(continuation)
@@ -930,10 +994,18 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
     /// other pending entries. Throws the hand-back's error when the entry was
     /// refused, or when the document closes first. An entry this binding did
     /// not commit, or one settled long before, answers at once with no rows.
-    func whenSettled(_ seq: Int) async throws -> RecordLogSettlement {
+    func whenSettled(_ asked: Int) async throws -> RecordLogSettlement {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<RecordLogSettlement, Error>) in
             let outcome: Result<RecordLogSettlement, Error>? = state.withLock {
-                if let refused = handedBack[seq] { return .failure(refused) }
+                let seq: Int
+                switch waitTarget(asked) {
+                case .refused(let refused): return .failure(refused)
+                case .save(let save):
+                    if closed { return .failure(Self.closedError(documentId)) }
+                    staleWaiting[save]?.settle.append(continuation)
+                    return nil
+                case .seq(let target): seq = target
+                }
                 if let settled = settlements[seq] { return .success(settled) }
                 if !unsettled.contains(seq) { return .success(RecordLogSettlement(rows: [])) }
                 if closed { return .failure(Self.closedError(documentId)) }
@@ -941,6 +1013,75 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
                 return nil
             }
             if let outcome { continuation.resume(with: outcome) }
+        }
+    }
+
+    /// What a wait asked on `seq` waits on.
+    private enum WaitTarget {
+        /// The save was handed back with this error.
+        case refused(any Error)
+        /// The save waits with no entry of its own (behind a listed save, or
+        /// with the resolver): the wait joins it under its save id.
+        case save(String)
+        /// The entry that carries the save now.
+        case seq(Int)
+    }
+
+    /// Where a wait asked on `seq` goes: a number a stale refusal withdrew
+    /// follows its save, to the save while it waits with no entry and to
+    /// its re-send once it has one, however often it was re-sent. Call under `state`.
+    private func waitTarget(_ asked: Int) -> WaitTarget {
+        var seq = asked
+        var visited: Set<Int> = []
+        while visited.insert(seq).inserted {
+            if let refused = handedBack[seq] { return .refused(refused) }
+            if let save = staleQueued[seq] {
+                if staleWaiting[save] != nil { return .save(save) }
+                // The save left the wait with nothing to send (it applied).
+                staleQueued[seq] = nil
+                return .seq(seq)
+            }
+            guard let next = staleFollow[seq] else { return .seq(seq) }
+            seq = next
+        }
+        return .seq(seq)
+    }
+
+    /// A wait asked later on the withdrawn number `from` follows to the re-send `to`. Call under `state`.
+    private func follow(_ from: Int, to: Int) {
+        guard from >= 0, from != to else { return }
+        forgetFollow(from)
+        staleFollow[from] = to
+        staleFollowedBy[to, default: []].append(from)
+    }
+
+    /// `seq` names an entry of its own again: a wait on it no longer follows another. Call under `state`.
+    private func forgetFollow(_ seq: Int) {
+        guard let to = staleFollow.removeValue(forKey: seq) else { return }
+        staleFollowedBy[to]?.removeAll { $0 == seq }
+        if staleFollowedBy[to]?.isEmpty == true { staleFollowedBy[to] = nil }
+    }
+
+    /// The re-send `seq` came to its end: the numbers following it are
+    /// retired, each keeping that end for a wait asked on it later (the
+    /// error it was handed back with, or the rows it settled with). Call under `state`.
+    private func retireFollowers(of seq: Int, _ end: Result<RecordLogSettlement, any Error>) {
+        for from in staleFollowedBy.removeValue(forKey: seq) ?? [] {
+            staleFollow[from] = nil
+            switch end {
+            case .failure(let error): handedBack[from] = error
+            case .success(let settlement): keepSettlement(from, settlement)
+            }
+            retireFollowers(of: from, end)
+        }
+    }
+
+    /// Keep the rows entry `seq` settled with, for a wait asked after it settled. Call under `state`.
+    private func keepSettlement(_ seq: Int, _ settlement: RecordLogSettlement) {
+        if settlements.updateValue(settlement, forKey: seq) == nil { settlementOrder.append(seq) }
+        // Kept for a write that asks after its entry settled; the oldest go first.
+        while settlementOrder.count > Self.settlementsKept {
+            settlements[settlementOrder.removeFirst()] = nil
         }
     }
 
@@ -952,11 +1093,8 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
             for ref in reply.settled where ref.writer == own {
                 unsettled.remove(ref.seq)
                 let settlement = reply.settlements[ref] ?? RecordLogSettlement(rows: [])
-                if settlements.updateValue(settlement, forKey: ref.seq) == nil { settlementOrder.append(ref.seq) }
-                // Kept for a write that asks after its entry settled; the oldest go first.
-                while settlementOrder.count > Self.settlementsKept {
-                    settlements[settlementOrder.removeFirst()] = nil
-                }
+                keepSettlement(ref.seq, settlement)
+                retireFollowers(of: ref.seq, .success(settlement))
                 for waiter in settleWaiters.removeValue(forKey: ref.seq) ?? [] { out.append((waiter, settlement)) }
             }
             return out
@@ -984,7 +1122,7 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
 
     /// These entries of this writer were handed back with `error`: what waits on them throws it.
     @discardableResult
-    func handBack(_ seqs: [Int], error: JsBaoError) -> [RecordLogRecordKey] {
+    func handBack(_ seqs: [Int], error: any Error) -> [RecordLogRecordKey] {
         let (touched, waiters, settling) = state.withLock {
             () -> ([RecordLogRecordKey], [CheckedContinuation<Void, Error>], [CheckedContinuation<RecordLogSettlement, Error>]) in
             var touched: [RecordLogRecordKey] = []
@@ -994,6 +1132,7 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
                 if let keys = unacked.removeValue(forKey: seq) { touched.append(contentsOf: keys) }
                 unsettled.remove(seq)
                 handedBack[seq] = error
+                retireFollowers(of: seq, .failure(error))
                 if let ticket = ticketOfSeq[seq] { refusedTickets.insert(ticket) }
                 waiters.append(contentsOf: ackWaiters.removeValue(forKey: seq) ?? [])
                 settling.append(contentsOf: settleWaiters.removeValue(forKey: seq) ?? [])
@@ -1003,6 +1142,123 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
         for waiter in waiters { waiter.resume(throwing: error) }
         for waiter in settling { waiter.resume(throwing: error) }
         if !seqs.isEmpty { noticePending() }
+        return touched
+    }
+
+    /// Saves of this writer a stale refusal withdrew were recovered: a
+    /// re-sent save's waiters follow it to its new entry, one applied with
+    /// nothing to send returns with its records' rows, and one that entered
+    /// the conflict list throws ``StaleWriteUnresolved``. A save waiting
+    /// behind a listed one, or with the resolver, keeps its waiters under its
+    /// save id. Answers the records whose pending state changed.
+    @discardableResult
+    func staleRecovered(_ recovery: StaleRecovery) -> [RecordLogRecordKey] {
+        let own = writer
+        var touched: [RecordLogRecordKey] = []
+        state.withLock {
+            for resent in recovery.resent {
+                let keys = unacked.removeValue(forKey: resent.from)
+                if let keys { unacked[resent.to] = keys }
+                if unsettled.remove(resent.from) != nil { unsettled.insert(resent.to) }
+                if let waiting = ackWaiters.removeValue(forKey: resent.from) { ackWaiters[resent.to, default: []] += waiting }
+                if let settling = settleWaiters.removeValue(forKey: resent.from) { settleWaiters[resent.to, default: []] += settling }
+                if let ticket = ticketOfSeq.removeValue(forKey: resent.from) { ticketOfSeq[resent.to] = ticket }
+                // A wait asked later on a number the save had follows it to its re-send.
+                follow(resent.from, to: resent.to)
+                for (seq, queued) in staleQueued where queued == resent.save {
+                    staleQueued[seq] = nil
+                    follow(seq, to: resent.to)
+                }
+                // A save that waited (behind a listed one, or for the resolver) follows to its re-send.
+                if let kept = staleWaiting.removeValue(forKey: resent.save) {
+                    unacked[resent.to, default: []] += kept.keys
+                    unsettled.insert(resent.to)
+                    ackWaiters[resent.to, default: []] += kept.ack
+                    settleWaiters[resent.to, default: []] += kept.settle
+                }
+            }
+            // Waiting behind a listed save, or with the resolver: kept, under its save id.
+            for item in recovery.waiting.map({ ($0.seq, $0.save) }) + recovery.resolving.map({ ($0.seq, $0.save) }) where item.0 >= 0 {
+                var kept = staleWaiting[item.1] ?? StaleKept()
+                kept.keys += unacked.removeValue(forKey: item.0) ?? []
+                kept.ack += ackWaiters.removeValue(forKey: item.0) ?? []
+                kept.settle += settleWaiters.removeValue(forKey: item.0) ?? []
+                unsettled.remove(item.0)
+                staleWaiting[item.1] = kept
+                // A wait asked later on its number waits on the save.
+                forgetFollow(item.0)
+                staleQueued[item.0] = item.1
+            }
+        }
+        for applied in recovery.applied {
+            let settlement = RecordLogSettlement(rows: applied.rows)
+            if applied.seq >= 0 {
+                touched += acknowledged([applied.seq])
+                var reply = RecordLogChangeReply()
+                let ref = RecordLogEntryRef(writer: own, seq: applied.seq)
+                reply.settled = [ref]
+                reply.settlements = [ref: settlement]
+                noteSettled(reply)
+            }
+            let kept = state.withLock { () -> StaleKept? in
+                // A wait asked later on a number the save had answers with its rows.
+                for (seq, queued) in staleQueued where queued == applied.save {
+                    staleQueued[seq] = nil
+                    keepSettlement(seq, settlement)
+                }
+                return staleWaiting.removeValue(forKey: applied.save)
+            }
+            if let kept {
+                touched += kept.keys
+                for waiter in kept.ack { waiter.resume() }
+                for waiter in kept.settle { waiter.resume(returning: settlement) }
+            }
+        }
+        func rejectKept(_ save: String, _ error: any Error) {
+            guard let kept = state.withLock({ () -> StaleKept? in
+                // A wait asked later on the void marker left in its place throws too.
+                for (seq, queued) in staleQueued where queued == save {
+                    staleQueued[seq] = nil
+                    handedBack[seq] = error
+                }
+                return staleWaiting.removeValue(forKey: save)
+            }) else { return }
+            touched += kept.keys
+            for waiter in kept.ack { waiter.resume(throwing: error) }
+            for waiter in kept.settle { waiter.resume(throwing: error) }
+        }
+        for listed in recovery.unresolved {
+            let error = StaleWriteUnresolved(documentId: documentId, saveId: listed.save)
+            if listed.seq >= 0 { touched += handBack([listed.seq], error: error) }
+            // A save that waited behind another, or for the resolver, and is now listed itself.
+            rejectKept(listed.save, error)
+        }
+        for save in recovery.discarded { rejectKept(save, StaleWriteDiscarded(documentId: documentId, saveId: save)) }
+        if !recovery.resent.isEmpty || !recovery.waiting.isEmpty || !recovery.resolving.isEmpty || !recovery.discarded.isEmpty {
+            noticePending()
+        }
+        return touched
+    }
+
+    /// Saves refused as stale that had no re-send pending (with the resolver,
+    /// or waiting) were handed back with `error` (`staleWrites: .refuse`):
+    /// what waits on them, under their save ids, throws it. Answers their records.
+    @discardableResult
+    func staleHandedBack(_ saves: [String], error: any Error) -> [RecordLogRecordKey] {
+        var touched: [RecordLogRecordKey] = []
+        for save in saves {
+            guard let kept = state.withLock({ () -> StaleKept? in
+                for (seq, queued) in staleQueued where queued == save {
+                    staleQueued[seq] = nil
+                    handedBack[seq] = error
+                }
+                return staleWaiting.removeValue(forKey: save)
+            }) else { continue }
+            touched += kept.keys
+            for waiter in kept.ack { waiter.resume(throwing: error) }
+            for waiter in kept.settle { waiter.resume(throwing: error) }
+        }
+        if !touched.isEmpty { noticePending() }
         return touched
     }
 
@@ -1025,6 +1281,14 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
             settleWaiters = [:]
             settlements = [:]
             settlementOrder = []
+            // The numbers that led to a save refused as stale (the void markers
+            // of saves queued behind one, the numbers a refusal withdrew) are
+            // the old writer's and dropped with it: the new writer numbers its
+            // saves from 1 again, and none of them may wait on an old save
+            // (6918-C11). What waits on such a save stays, under its save id.
+            staleQueued = [:]
+            staleFollow = [:]
+            staleFollowedBy = [:]
             for (from, to) in renumbered {
                 if let keys = oldUnacked[from] { unacked[to] = keys }
                 if oldUnsettled.contains(from) { unsettled.insert(to) }
@@ -1284,10 +1548,11 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
     func releaseAcknowledgementWaiters() {
         let (waiters, settling) = state.withLock {
             () -> ([CheckedContinuation<Void, Error>], [CheckedContinuation<RecordLogSettlement, Error>]) in
-            let all = ackWaiters.values.flatMap { $0 }
-            let settling = settleWaiters.values.flatMap { $0 }
+            let all = ackWaiters.values.flatMap { $0 } + staleWaiting.values.flatMap(\.ack)
+            let settling = settleWaiters.values.flatMap { $0 } + staleWaiting.values.flatMap(\.settle)
             ackWaiters = [:]
             settleWaiters = [:]
+            for save in staleWaiting.keys { staleWaiting[save]?.ack = []; staleWaiting[save]?.settle = [] }
             return (all, settling)
         }
         guard !waiters.isEmpty || !settling.isEmpty else { return }
@@ -1314,10 +1579,11 @@ final class RecordLogDocumentBinding: @unchecked Sendable {
             modelListeners = [:]
             changeListeners = [:]
             pendingListeners = [:]
-            let all = ackWaiters.values.flatMap { $0 }
-            let settling = settleWaiters.values.flatMap { $0 }
+            let all = ackWaiters.values.flatMap { $0 } + staleWaiting.values.flatMap(\.ack)
+            let settling = settleWaiters.values.flatMap { $0 } + staleWaiting.values.flatMap(\.settle)
             ackWaiters = [:]
             settleWaiters = [:]
+            for save in staleWaiting.keys { staleWaiting[save]?.ack = []; staleWaiting[save]?.settle = [] }
             return (all, settling)
         }
         vectorJobs?.stop()

@@ -21,8 +21,10 @@ final class BucketBlobImageLiveTests: XCTestCase {
         let live = try RecordLogLiveApp(ctx: ctx, app: try await ctx.createTestApp(name: "swift-bucket-image-6247"))
         do {
             let owner = try await live.client("owner", models: [])
+            // The console manages the buckets, and alone writes to the admin-only one (#6968).
+            let console = try await live.console()
             func bucket(_ preset: BlobBucketPreset) async throws -> BlobBucketInfo {
-                try await owner.blobBuckets.createBucket(params: CreateBlobBucketParams(
+                try await console.blobBuckets.createBucket(params: CreateBlobBucketParams(
                     bucketKey: "swift6247i-\(ULID.generate().lowercased())", name: "Pictures", ttlTier: .permanent, preset: preset
                 ))
             }
@@ -30,7 +32,7 @@ final class BucketBlobImageLiveTests: XCTestCase {
             let closed = try await bucket(.adminOnly)
             let options = BucketBlobUploadOptions(filename: "dot.png", contentType: "image/png")
             let shownId = try await owner.blobBuckets.blobs(open.bucketId).upload(data: Self.png, options: options).blobId
-            let refusedId = try await owner.blobBuckets.blobs(closed.bucketId).upload(data: Self.png, options: options).blobId
+            let refusedId = try await console.blobBuckets.blobs(closed.bucketId).upload(data: Self.png, options: options).blobId
 
             let member = try await ctx.createTestUser(appId: live.app.appId)
             let memberClient = try await live.client("member", models: [], token: member.jwt)

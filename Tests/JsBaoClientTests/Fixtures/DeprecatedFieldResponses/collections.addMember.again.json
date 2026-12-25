@@ -1,0 +1,24 @@
+{
+  "name": "collections.addMember.again",
+  "removal": "#7034",
+  "recordedFrom": "local dev",
+  "method": "POST",
+  "path": "/app/<appId>/api/collections/<ulid>/members",
+  "caller": "owner",
+  "request": {
+    "userId": "<ulid>",
+    "role": "viewer"
+  },
+  "status": 200,
+  "body": {
+    "status": "already_member",
+    "userId": "<ulid>",
+    "principal": "<ulid>",
+    "role": "viewer",
+    "permission": "reader",
+    "addedAt": "<iso>",
+    "addedBy": "<ulid>",
+    "userName": "<name>",
+    "userEmail": "<email>"
+  }
+}

@@ -10,7 +10,8 @@ import XCTest
 /// (whatever cause the caller names) releases A's db3s too, and A signing back
 /// in binds them again. A subscribe right after a signed-out client's
 /// `updateToken` is the new user's, and an older rebind never binds its user
-/// over a newer one's.
+/// over a newer one's. A write made offline survives another user's sign-in
+/// and is sent when its user signs in again (#7212).
 @available(*, deprecated)
 final class Db3SignInAnotherUserLiveTests: XCTestCase {
 
@@ -224,6 +225,50 @@ final class Db3SignInAnotherUserLiveTests: XCTestCase {
         try await settles(within: 30, "C's ready()") { try await subscription.ready() }
         XCTAssertEqual(try titles(x, theirs), ["row 1", "row 2"], "C reads the room's rows")
         subscription.dispose()
+    }
+
+    /// #7212 — A's write made with networking off survives B's sign-in on the
+    /// same client: B's store is B's own, A's is kept, and when A signs in
+    /// again online the write is sent; a second client reads it from the server.
+    func testAnOfflineWriteSurvivesAnotherUsersSignInAndIsSentWhenItsUserReturns() async throws {
+        let own = try await live.db3Written(1, model: "Note")
+        let theirs = try await live.db3Written(2, model: "Note")
+        let userB = try await ctx.createTestUser(appId: live.app.appId)
+        let x = try await live.client("offline-switch", models: [Self.note], file: live.file("offline-switch"))
+        _ = try await x.db3.permissions(theirs).set(.user(userB.userId, permission: "read-write"))
+        let held = try x.db3.subscribe(own)
+        try await settles(within: 30, "A's ready()") { try await held.ready() }
+
+        await x.goOffline()
+        _ = try live.member(x, own, "Note").create(id: "a-offline", values: ["title": .string("by A offline")])
+        try live.binding(x, own).store.flush()
+        XCTAssertEqual(try live.pending(x, own).count, 1, "precondition: A's write is unsent")
+
+        x.updateToken(userB.jwt)
+        try await settles(within: 15, "B's rebind") { await x.rebindUserScopedStorage() }
+        await x.goOnline()
+        let bSubscription = try x.db3.subscribe(theirs)
+        try await settles(within: 15, "B's available()") { try await bSubscription.available() }
+        try await settles(within: 30, "B's ready()") { try await bSubscription.ready() }
+        XCTAssertEqual(try titles(x, theirs), ["row 1", "row 2"], "B syncs B's db3")
+        bSubscription.dispose()
+        held.dispose()
+
+        x.updateToken(live.app.ownerJWT)
+        try await settles(within: 15, "A's rebind") { await x.rebindUserScopedStorage() }
+        let again = try x.db3.subscribe(own)
+        try await settles(within: 30, "A's ready() again") { try await again.ready() }
+        try await eventually(timeout: 30, description: "A's offline write to reach the room") {
+            try await self.live.roomRows(own, "Note")["a-offline"] != nil
+        }
+        again.dispose()
+
+        let reader = try await live.client("offline-switch-reader", models: [Self.note])
+        let readHandle = try reader.db3.subscribe(own)
+        try await settles(within: 30, "the reader's ready()") { try await readHandle.ready() }
+        let read = try titles(reader, own)
+        XCTAssertTrue(read.contains("by A offline"), "\(read)")
+        readHandle.dispose()
     }
 
     private func clearTokenThenSignBackIn(cause: String?, name: String) async throws {

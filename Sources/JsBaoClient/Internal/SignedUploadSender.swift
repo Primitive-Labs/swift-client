@@ -73,7 +73,7 @@ final class SignedUploadSender: @unchecked Sendable {
         }
         let token = Self.token(of: target)
         let payload = Self.payload(of: token)
-        if requireBucket, Self.namesDb3(token: token, payload: payload) {
+        if requireBucket, Self.namesDb3(payload: payload) {
             throw JsBaoError(
                 code: .invalidArgument,
                 message: "This signed upload URL is for a db3, not a bucket: send it with client.db3.uploadSigned"
@@ -141,10 +141,8 @@ final class SignedUploadSender: @unchecked Sendable {
         return try? JSONDecoder().decode(TokenPayload.self, from: data)
     }
 
-    /// Whether a readable token names a db3: a `v2` token of kind `db3`, or a shipped `v1` token.
-    static func namesDb3(token: String, payload: TokenPayload?) -> Bool {
-        guard let payload else { return false }
-        if token.hasPrefix("v1.") { return true }
-        return payload.kind == "db3"
+    /// Whether a readable token names a db3: a token whose `kind` is `db3`.
+    static func namesDb3(payload: TokenPayload?) -> Bool {
+        payload?.kind == "db3"
     }
 }

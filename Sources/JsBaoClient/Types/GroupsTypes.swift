@@ -40,10 +40,10 @@ public struct ResourceSettings: Codable, Sendable, Equatable {
 /// Metadata for a single group. Mirrors JS `GroupInfo`.
 public struct GroupInfo: Decodable, Sendable, Equatable {
     public let appId: String
-    // DEPRECATED(#4718): the fallback goes when the server stops sending groupType.
+    // DEPRECATED(#7034): the fallback goes when the server stops sending groupType.
     let groupTypeSent: String?
     /// The group's stored type; `""` when the server does not send it.
-    @available(*, deprecated, message: "Groups are addressed by groupId alone. Removed by #4718.")
+    @available(*, deprecated, message: "Groups are addressed by groupId alone. Removed by #7034.")
     public var groupType: String {
         groupTypeSent ?? ""
     }
@@ -76,7 +76,7 @@ public struct GroupMemberInfo: Decodable, Sendable, Equatable {
     /// that predates roles.
     public let role: String?
     public let addedAt: String?
-    // DEPRECATED(#4718): the fallback goes when the server stops sending addedBy.
+    // DEPRECATED(#7034): the fallback goes when the server stops sending addedBy.
     let addedBySent: String?
     /// Who added the member; `""` when the server does not send it.
     public var addedBy: String {
@@ -110,7 +110,7 @@ public enum GroupMemberInclude: String, Sendable {
 /// Mirrors JS `GroupMembershipInfo`. `name`/`description` are joined from
 /// the group record at call time.
 public struct GroupMembershipInfo: Decodable, Sendable, Equatable {
-    // DEPRECATED(#4718): the fallback goes when the server stops sending groupType.
+    // DEPRECATED(#7034): the fallback goes when the server stops sending groupType.
     let groupTypeSent: String?
     /// The group's stored type; `""` when the server does not send it.
     public var groupType: String {
@@ -125,7 +125,7 @@ public struct GroupMembershipInfo: Decodable, Sendable, Equatable {
     /// group's stored collection role, or `nil`.
     public let role: String?
     public let addedAt: String?
-    // DEPRECATED(#4718): the fallback goes when the server stops sending addedBy.
+    // DEPRECATED(#7034): the fallback goes when the server stops sending addedBy.
     let addedBySent: String?
     /// Who added the user; `""` when the server does not send it.
     public var addedBy: String {
@@ -193,7 +193,7 @@ public struct PendingGroupInvitationEntry: Decodable, Sendable, Equatable {
 ///
 /// Deprecated with `GroupsAPI.create(params:)`: the server refuses every
 /// session's group create.
-@available(*, deprecated, message: "A session cannot create a group: create it from a server function or the admin API. Removed by #4718.")
+@available(*, deprecated, message: "A session cannot create a group: create it from a server function or the admin API. Removed by #7034.")
 public struct CreateGroupParams: Encodable, Sendable {
     /// The type category for the group (e.g., `"team"`, `"organization"`).
     public var groupType: String
@@ -248,7 +248,8 @@ public struct ListGroupsOptions: Sendable {
     /// The type filter `list` sends, set only by the deprecated init.
     var typeFilter: String?
     /// If provided, only groups of this type are returned.
-    @available(*, deprecated, message: "Groups are addressed by groupId alone; list without a type. Removed by #4718.")
+    /// - Serves: GET /app/{appId}/api/groups#type
+    @available(*, deprecated, message: "Groups are addressed by groupId alone; list without a type. Removed by #7034.")
     public var type: String? {
         get { typeFilter }
         set { typeFilter = newValue }
@@ -274,7 +275,8 @@ public struct ListGroupsOptions: Sendable {
     }
 
     /// Filters by group type.
-    @available(*, deprecated, message: "Groups are addressed by groupId alone: use init(limit:cursor:includeSystem:). Removed by #4718.")
+    /// - Serves: GET /app/{appId}/api/groups#type
+    @available(*, deprecated, message: "Groups are addressed by groupId alone: use init(limit:cursor:includeSystem:). Removed by #7034.")
     public init(
         type: String?,
         limit: Int? = nil,
@@ -343,7 +345,7 @@ public struct DirectGroupAdd: Decodable, Sendable, Equatable {
     /// holds). `nil` for a platform-managed system group (`_col-*`).
     public let role: GroupRole?
     public let addedAt: String?
-    // DEPRECATED(#4718): the fallback goes when the server stops sending addedBy.
+    // DEPRECATED(#7034): the fallback goes when the server stops sending addedBy.
     let addedBySent: String?
     /// Who added the member; `""` when the server does not send it.
     public var addedBy: String {
@@ -371,7 +373,7 @@ public struct DeferredGroupAdd: Decodable, Sendable, Equatable {
     public let appInvitationCreated: Bool
     public let deferredId: String
     public let expiresAt: String
-    // DEPRECATED(#4718): the fallback goes when the server stops sending groupType.
+    // DEPRECATED(#7034): the fallback goes when the server stops sending groupType.
     let groupTypeSent: String?
     /// The group's stored type; `""` when the server does not send it.
     public var groupType: String {

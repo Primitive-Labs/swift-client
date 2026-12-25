@@ -25,7 +25,10 @@ final class TypedSitesB3Tests: XCTestCase {
             offlineStore: OfflineStore(),
             emitter: emitter,
             refreshProxy: refreshProxy,
-            persistConfig: AuthConfig()
+            persistConfig: AuthConfig(),
+            // `enableOfflineAccess` stores its grant here; the machine's own
+            // Keychain item for `test-app` would outlive the test.
+            keychain: MemoryGrantKeychain()
         )
         if let transport = transport { controller.setTransport(transport) }
         return controller

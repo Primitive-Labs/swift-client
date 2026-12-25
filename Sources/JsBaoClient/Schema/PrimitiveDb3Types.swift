@@ -87,6 +87,11 @@ final class Db3KnownTypeRegistry: @unchecked Sendable {
     /// The most names a refusal's `details["knownTypes"]` lists.
     static let listed = 50
 
+    /// The platform db3 types the client itself ships models for, known to
+    /// every build: no app can declare them, so the guard never refuses them.
+    /// A session's db3 (`AgentSessionView`) is of `primitive:agentSession`.
+    static let platformTypes: Set<String> = ["primitive:agentSession"]
+
     func register(_ types: PrimitiveDb3Types) {
         lock.withLock {
             if types.knownTypesOnly { on = true }
@@ -108,9 +113,10 @@ final class Db3KnownTypeRegistry: @unchecked Sendable {
     /// Whether the setting is on.
     var knownTypesOnly: Bool { lock.withLock { on } }
 
-    /// Whether the build knows `type`: always with the setting off.
+    /// Whether the build knows `type`: always with the setting off, and
+    /// always for a platform type the client ships.
     func isKnown(_ type: String) -> Bool {
-        lock.withLock { !on || names.contains(type) }
+        lock.withLock { !on || Self.platformTypes.contains(type) || names.contains(type) }
     }
 
     /// Let `db3Id` open whatever its type, for the life of the client.
@@ -120,7 +126,7 @@ final class Db3KnownTypeRegistry: @unchecked Sendable {
 
     /// Whether a db3 of `type` opens: the build knows it, or the db3 was let in.
     func opens(_ db3Id: String, type: String) -> Bool {
-        lock.withLock { !on || names.contains(type) || allowed.contains(db3Id) }
+        lock.withLock { !on || Self.platformTypes.contains(type) || names.contains(type) || allowed.contains(db3Id) }
     }
 
     /// The refusal of a create naming `type`, or `nil` when it may go ahead.

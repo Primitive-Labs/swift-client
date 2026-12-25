@@ -40,7 +40,7 @@ final class Db3GeoLiveTests: XCTestCase {
     private func placeType() async throws -> String {
         let type = "swift-geo-\(UUID().uuidString.prefix(6).lowercased())"
         _ = try await ctx.appRequest(
-            method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)", body: ["schema": Self.placeType], jwt: live.app.ownerJWT
+            method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)", body: ["schema": Self.placeType], jwt: live.app.consoleJWT
         )
         return type
     }
@@ -130,7 +130,7 @@ final class Db3GeoLiveTests: XCTestCase {
         let type = "swift-geo-model-\(UUID().uuidString.prefix(6).lowercased())"
         let schema = "[models.place.fields.title]\ntype = \"string\"\n\n[models.place.fields.at]\ntype = \"geo\"\nrequired = true\n\n[models.place.fields.pin]\ntype = \"geo\"\n"
         _ = try await ctx.appRequest(
-            method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)", body: ["schema": schema], jwt: live.app.ownerJWT
+            method: "PUT", appId: live.app.appId, path: "/db3-types/\(type)", body: ["schema": schema], jwt: live.app.consoleJWT
         )
         let x = try await live.client("model", models: [PlaceRecord.primitiveSchema])
         let info = try await x.db3.create(title: "Places", type: type)

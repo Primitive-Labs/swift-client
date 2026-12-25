@@ -39,10 +39,10 @@ final class SignedUploadHermeticTests: XCTestCase {
 
     private static func url(_ token: String) -> String { "https://api.example.com/blob-upload/\(token)" }
 
-    private static func token(kind: String?, contentType: String = "text/plain", version: String = "v2") -> String {
+    private static func token(kind: String?, contentType: String = "text/plain") -> String {
         var payload: [String: Any] = ["targetId": "target", "blobId": "01JD6252BLOBXXXXXXXXXXXXXX", "contentType": contentType, "maxBytes": 64]
         if let kind { payload["kind"] = kind }
-        return "\(version).\(b64url(payload)).c2lnbmF0dXJl"
+        return "v3.\(b64url(payload)).c2lnbmF0dXJl"
     }
 
     private static let bucketAnswer = Data(#"{"blobId":"01JD6252BLOBXXXXXXXXXXXXXX","bucketId":"b1","tokenId":"t1","filename":"f.txt","contentType":"text/plain","numBytes":5,"createdAt":"2026-12-04T00:00:00.000Z"}"#.utf8)
@@ -84,20 +84,19 @@ final class SignedUploadHermeticTests: XCTestCase {
         XCTAssertEqual(sent.value.first?.value(forHTTPHeaderField: "X-Global-Admin-App-Id"), "partition-6252")
         XCTAssertNil(sent.value.first?.value(forHTTPHeaderField: "Authorization"))
 
-        // A db3 token (v2 kind db3, or a shipped v1) is refused by the bucket method and sent by the db3 method.
-        for token in [Self.token(kind: "db3"), Self.token(kind: nil, version: "v1")] {
-            let before = sent.value.count
-            let refused = await thrown { _ = try await client.blobBuckets.uploadSigned(url: Self.url(token), data: Data("x".utf8)) }
-            XCTAssertEqual((refused as? JsBaoError)?.code, .invalidArgument, token)
-            XCTAssertEqual(sent.value.count, before, token)
-        }
+        // A db3 token (kind db3) is refused by the bucket method and sent by the db3 method.
+        let db3Token = Self.token(kind: "db3")
+        let before = sent.value.count
+        let refused = await thrown { _ = try await client.blobBuckets.uploadSigned(url: Self.url(db3Token), data: Data("x".utf8)) }
+        XCTAssertEqual((refused as? JsBaoError)?.code, .invalidArgument, db3Token)
+        XCTAssertEqual(sent.value.count, before, db3Token)
         _ = answer(client, status: 201, body: Self.db3Answer)
         let db3: Db3SignedUploadResult = try await client.db3.uploadSigned(url: Self.url(Self.token(kind: "db3")), data: Data("x".utf8))
         XCTAssertEqual(db3.numBytes, 5)
 
         // A token whose payload cannot be read: no Content-Type, and not refused for its kind.
         let unreadable = answer(client, status: 201, body: Self.bucketAnswer)
-        _ = try await client.blobBuckets.uploadSigned(url: Self.url("v2.not-a-payload.c2ln"), data: Data("x".utf8))
+        _ = try await client.blobBuckets.uploadSigned(url: Self.url("v3.not-a-payload.c2ln"), data: Data("x".utf8))
         XCTAssertEqual(unreadable.value.count, 1)
         XCTAssertNil(unreadable.value.first?.value(forHTTPHeaderField: "Content-Type"))
     }

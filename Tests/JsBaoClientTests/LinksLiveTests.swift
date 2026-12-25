@@ -19,7 +19,7 @@ final class LinksLiveTests: XCTestCase {
         testApp = try await ctx.createTestApp(name: "swift-links")
 
         let user = try await ctx.createTestUser(
-            appId: testApp.appId, role: "admin", email: "links-user@test.local"
+            appId: testApp.appId, email: "links-user@test.local"
         )
         client = createTestClient(appId: testApp.appId, token: user.jwt)
         try await client.connect()

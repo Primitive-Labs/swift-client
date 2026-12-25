@@ -1,6 +1,6 @@
 import JsBaoClient
 
-// Mark a database public so server functions may serve it to signed-out visitors (app owners and admins only).
+// Mark a database public so server functions may serve it to signed-out visitors (a console admin only).
 func markPublic(client: JsBaoClient, db3Id: String) async throws -> Bool {
   // #region example
   let permissions = client.db3.permissions(db3Id)

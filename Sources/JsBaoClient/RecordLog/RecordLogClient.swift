@@ -38,6 +38,9 @@ final class RecordLogClientState: @unchecked Sendable {
     private var _resolving: Set<String> = []
     private var _unresolved: Set<String> = []
     private var _connection: RecordLogSocketConnection?
+    /// The one resolver slot saves refused as stale that conflict go to, with
+    /// the token of the registration that filled it.
+    private var _staleResolver: (token: UUID, resolver: StaleWriteResolver)?
 
     /// The identity this client's writers are minted under: a ULID minted
     /// lazily once per `JsBaoClient` instance, never persisted. A relaunch is a
@@ -52,6 +55,23 @@ final class RecordLogClientState: @unchecked Sendable {
         }
     }
 
+    /// The resolver the slot holds, or `nil`: every db3's session asks at each pass.
+    var staleWriteResolver: StaleWriteResolver? { lock.withLock { _staleResolver?.resolver } }
+
+    /// Fill the slot with `resolver` (empty it with `nil`); answers the
+    /// registration's token.
+    @discardableResult
+    func setStaleWriteResolver(_ resolver: StaleWriteResolver?) -> UUID {
+        let token = UUID()
+        lock.withLock { _staleResolver = resolver.map { (token, $0) } }
+        return token
+    }
+
+    /// Empty the slot, if it still holds the registration `token` made.
+    func clearStaleWriteResolver(ifStill token: UUID) {
+        lock.withLock { if _staleResolver?.token == token { _staleResolver = nil } }
+    }
+
     func binding(_ documentId: String) -> RecordLogDocumentBinding? { lock.withLock { _bindings[documentId] } }
     func session(_ documentId: String) -> RecordLogSession? { lock.withLock { _sessions[documentId] } }
 
@@ -64,10 +84,15 @@ final class RecordLogClientState: @unchecked Sendable {
             return made
         }
     }
-    /// The socket was lost: no document's unanswered open can be answered (#6679).
+    /// The socket was lost: no document's unanswered open can be answered
+    /// (#6679), and every document's next frame, a closed one's included,
+    /// copies its send marks into the earlier-connection boundary.
     func forgetOpenSendTimes() {
         let histories = lock.withLock { Array(_histories.values) }
-        for history in histories { history.openSentAt = nil }
+        for history in histories {
+            history.openSentAt = nil
+            history.boundaryCopied = false
+        }
     }
     var bindings: [(String, RecordLogDocumentBinding)] { lock.withLock { _bindings.map { ($0.key, $0.value) } } }
     var sessions: [RecordLogSession] { lock.withLock { Array(_sessions.values) } }
@@ -158,8 +183,8 @@ final class RecordLogClientState: @unchecked Sendable {
         }
     }
 
-    /// Forget every open document and the client id: the store was reset for
-    /// another user, and this client's writers must not be reused for them.
+    /// Forget every open document and the client id: binds move to another
+    /// user's store, and this client's writers must not be reused for them.
     func resetForAnotherUser() -> [(String, RecordLogDocumentBinding, RecordLogSession)] {
         lock.withLock {
             let open = _bindings.compactMap { id, binding in _sessions[id].map { (id, binding, $0) } }
@@ -173,7 +198,11 @@ final class RecordLogClientState: @unchecked Sendable {
 }
 
 /// The socket every format-3 session sends on: frames go out in the order they
-/// were handed over, one at a time, on one lane. Artifacts a receipt reads
+/// were handed over, one at a time, on one lane. A frame is serialized as it
+/// is dispatched, so what `outgoing` adds (a db3 open's share-link key) is
+/// read for the identity in force at the send, never at the queueing: an
+/// open queued under one user carries none of that user's keys onto a socket
+/// another user's token re-authenticated meanwhile (finding 6686-23). Artifacts a receipt reads
 /// (a load's manifest and chunks, a segment's) are fetched over HTTP.
 ///
 /// `@unchecked Sendable`: its stored properties are immutable after `init`;
@@ -181,24 +210,31 @@ final class RecordLogClientState: @unchecked Sendable {
 /// the lane's only mutable state lives in the consuming task, under no lock
 /// because one task owns it.
 final class RecordLogSocketConnection: RecordLogConnection, @unchecked Sendable {
-    private let lane: AsyncStream<String>.Continuation
+    private let lane: AsyncStream<[String: JSONValue]>.Continuation
     private let consumer: Task<Void, Never>
     private let isOpen: @Sendable () -> Bool
     private let mayUseNetwork: @Sendable () -> Bool
     private let fetch: (@Sendable (String) async throws -> Data)?
+    /// What each frame becomes as it is handed over (a db3's `record.open`
+    /// carries the share-link key remembered for it).
+    private let outgoing: (@Sendable ([String: JSONValue]) -> [String: JSONValue])?
 
     init(
         send: @escaping @Sendable (String) async -> Void, isOpen: @escaping @Sendable () -> Bool,
         networkingAllowed: @escaping @Sendable () -> Bool = { true },
-        fetch: (@Sendable (String) async throws -> Data)? = nil
+        fetch: (@Sendable (String) async throws -> Data)? = nil,
+        outgoing: (@Sendable ([String: JSONValue]) -> [String: JSONValue])? = nil
     ) {
-        let (stream, lane) = AsyncStream.makeStream(of: String.self)
+        let (stream, lane) = AsyncStream.makeStream(of: [String: JSONValue].self)
         self.lane = lane
         self.isOpen = isOpen
         self.mayUseNetwork = networkingAllowed
         self.fetch = fetch
+        self.outgoing = outgoing
         self.consumer = Task {
-            for await text in stream { await send(text) }
+            for await frame in stream {
+                await send(RecordLogJSON.text(.object(outgoing?(frame) ?? frame)))
+            }
         }
     }
 
@@ -215,7 +251,7 @@ final class RecordLogSocketConnection: RecordLogConnection, @unchecked Sendable 
     }
 
     func send(_ frame: [String: JSONValue]) {
-        lane.yield(RecordLogJSON.text(.object(frame)))
+        lane.yield(frame)
     }
 
     func connected() -> Bool { isOpen() }
@@ -319,7 +355,7 @@ extension JsBaoClient {
         recordLogState.session(documentId)
     }
 
-    private var recordLogConnection: RecordLogSocketConnection {
+    var recordLogConnection: RecordLogSocketConnection {
         recordLogState.connection {
             RecordLogSocketConnection(
                 send: { [weak self] text in
@@ -339,7 +375,9 @@ extension JsBaoClient {
                 fetch: { [weak self] path in
                     guard let self else { throw CancellationError() }
                     return try await self.fetchRecordLogArtifact(path)
-                }
+                },
+                // A db3's open presents the share-link key remembered for it (#6686).
+                outgoing: { [weak self] frame in self?.db3LinkKeys.outgoing(frame) ?? frame }
             )
         }
     }
@@ -355,7 +393,7 @@ extension JsBaoClient {
         let data: Data
         let status: Int?
         do {
-            let (body, response) = try await NetworkSession.data(from: url)
+            let (body, response) = try await NetworkSession.data(from: url, timing: currentRequestTiming())
             data = body
             status = (response as? HTTPURLResponse)?.statusCode
         } catch {
@@ -408,15 +446,36 @@ extension JsBaoClient {
             throw documentFormatUnsupported(documentId: documentId)
         }
         guard format == RecordLogTransport.documentFormat else { return }
-        _ = try await recordLogHost(documentId)
+        _ = try await recordLogAppHost(documentId)
     }
 
-    /// The store host for this client's storage, or the typed refusal.
-    private func recordLogHost(_ documentId: String) async throws -> any Format2SqlHost {
+    /// The app file's host, or the typed refusal when the storage cannot hold a db3.
+    private func recordLogAppHost(_ documentId: String) async throws -> any Format2SqlHost {
         guard let provider = await offlineStore.getStorageProvider() else {
             throw Format2Storage.unavailable(reason: .notPersistent, documentId: documentId)
         }
         return try Format2Storage.host(for: provider, documentId: documentId)
+    }
+
+    /// The user whose record-log store the client reads: the signed-in user,
+    /// or with no token the offline identity's (an unlocked grant, or the
+    /// last user resumed at a launch that could not reach the server); `nil`
+    /// when no user is known.
+    func recordLogUser() -> String? {
+        authController.getUserId().flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// The record-log store of the known user (``recordLogUser()``), with no
+    /// switch made and nothing created; `nil` when no user is known, the
+    /// storage holds no record-log store, or the user has none yet.
+    ///
+    /// - Throws: when that user's store cannot be opened. It is never
+    ///   answered with another user's store.
+    func recordLogUserStore() async throws -> (any Format2SqlHost)? {
+        guard let provider = await offlineStore.getStorageProvider(), let app = provider as? any Format2SqlHost else { return nil }
+        recordLogStores.attach(app)
+        guard let userId = recordLogUser() else { return nil }
+        return try await recordLogStores.store(for: userId, create: false)
     }
 
     // MARK: - Binding
@@ -467,9 +526,11 @@ extension JsBaoClient {
         _ documentId: String, sessionEnded: (@Sendable () -> Bool)?
     ) async throws -> RecordLogDocumentBinding {
         if let existing = recordLogState.binding(documentId) { return existing }
-        let host = try await recordLogHost(documentId)
+        let app = try await recordLogAppHost(documentId)
         if sessionEnded?() == true { throw CancellationError() }
-        try await checkRecordLogOwner(host: host)
+        guard let host = try await checkRecordLogOwner(appHost: app) else {
+            throw Format2Storage.noKnownUser(documentId: documentId)
+        }
         if sessionEnded?() == true { throw CancellationError() }
         // #5155 — another user's db3 that lives only on this device is not theirs to bind.
         if let userId = authController.getUserId(), !userId.isEmpty,
@@ -544,6 +605,9 @@ extension JsBaoClient {
                 },
                 syncFailed: { [weak self] documentId, reason in
                     self?.logger.debug("[record-log]", documentId, "— the open did not complete:", reason)
+                    // A refused open that presented a share-link key forgets
+                    // it: a dead link is presented once (#6686).
+                    if reason == "ACCESS_DENIED" { self?.db3LinkKeys.openRefused(documentId) }
                     self?.documentManager.completePendingSyncOperation(documentId)
                     self?._db3Lifecycle.syncFailed(documentId, reason)
                 },
@@ -585,7 +649,11 @@ extension JsBaoClient {
                 // (and the db3s let in through allowUnknownType).
                 acceptsType: { [weak self] documentId, name in
                     self?.db3KnownTypes.opens(documentId, type: name) ?? true
-                }
+                },
+                staleWrites: { [weak self] in self?.staleWritesMode ?? .resend },
+                // The client's one slot, read at each pass: a resolver set before
+                // the db3 opened, or after, is the one asked.
+                staleWriteResolver: { [weak self] in self?.recordLogState.staleWriteResolver }
             ),
             logger: logger,
             history: recordLogState.history(documentId)
@@ -1031,15 +1099,22 @@ extension JsBaoClient {
     /// account wipe). Unacknowledged writes are dropped and handed back as one
     /// `DocumentWriteRefusedEvent` with `.documentStorePurged`.
     func purgeRecordLogDocument(_ documentId: String) async {
-        guard let provider = await offlineStore.getStorageProvider(),
-              let host = provider as? any Format2SqlHost,
-              (try? RecordLogStore.hasTables(host: host)) == true
-        else {
+        let userId = recordLogUser()
+        guard let host = try? await recordLogUserStore() else {
+            await unbindRecordLogDocument(documentId)
+            return
+        }
+        await purgeRecordLogDocument(documentId, host: host, userId: userId)
+    }
+
+    /// Purge `documentId` from `host`, the store of `userId` (or of nobody known).
+    private func purgeRecordLogDocument(_ documentId: String, host: any Format2SqlHost, userId: String?) async {
+        guard (try? RecordLogStore.hasTables(host: host)) == true else {
             await unbindRecordLogDocument(documentId)
             return
         }
         // #5155 — another user's db3 that lives only on this device: its only copy stays.
-        if let userId = authController.getUserId(), !userId.isEmpty,
+        if let userId,
            (try? RecordLogStore.isVisible(host: host, documentId: documentId, userId: userId)) == false {
             logger.warn("[record-log]", documentId, "— kept: it lives only on this device, and is another user's")
             return
@@ -1057,20 +1132,50 @@ extension JsBaoClient {
         }
     }
 
-    /// Purge every format-3 document this device holds.
-    func purgeAllRecordLogDocuments() async {
+    /// Delete `userId`'s record-log store, the user signing out (#7212):
+    /// each of their db3s is purged as an eviction would (unsent writes are
+    /// handed back with `.documentStorePurged`), then the store's file is
+    /// deleted. Every other user's store is left alone, and with `nil` (no
+    /// user was known) nothing is deleted. A store that cannot be opened is
+    /// left as it is, and is never replaced by another user's.
+    func purgeAllRecordLogDocuments(for userId: String?) async {
         guard let provider = await offlineStore.getStorageProvider(),
-              let host = provider as? any Format2SqlHost
+              let app = provider as? any Format2SqlHost
         else { return }
+        recordLogStores.attach(app)
+        guard let target = userId.flatMap({ $0.isEmpty ? nil : $0 }) else { return }
+        let lease: (host: any Format2SqlHost, release: @Sendable (Bool) async -> Void)?
+        do {
+            // Held: a sign-in landing during the wipe moves binds to its
+            // user's store, but this one closes only once purged.
+            lease = try await recordLogStores.leaseStore(for: target)
+        } catch {
+            logger.warn(
+                "[record-log] the wipe deleted no db3: the record-log store of the user signing out could not be opened (",
+                error.localizedDescription, ")"
+            )
+            return
+        }
+        guard let lease else { return }
+        await purgeAllRecordLogDocuments(in: lease.host, target: target)
+        // A db3 an older build's reset left here for another user (#5155)
+        // keeps the file; so does the user signing in again meanwhile.
+        let othersLeft = ((try? RecordLogStore.storedDocumentIds(host: lease.host, userId: nil)) ?? []).isEmpty == false
+        await lease.release(!othersLeft && recordLogUser() != target)
+    }
+
+    /// Purge every format-3 document of `host`, the store of `target` (or of
+    /// nobody known).
+    private func purgeAllRecordLogDocuments(in host: any Format2SqlHost, target: String?) async {
         guard (try? RecordLogStore.hasTables(host: host)) == true else { return }
         let documents: [String] = (try? host.withConnection { connection in
             try connection.query("SELECT doc_id FROM record_log_state").compactMap { $0["doc_id"].stringValue }
         }) ?? []
         // Another user's db3 that lives only on this device is theirs to remove (#5155).
-        let userId = (try? RecordLogStore.owner(host: host)) ?? authController.getUserId()
+        let visibleTo = target ?? (try? RecordLogStore.owner(host: host)) ?? nil
         for documentId in Set(documents + recordLogState.bindings.map(\.0)) {
-            if let userId, (try? RecordLogStore.isVisible(host: host, documentId: documentId, userId: userId)) == false { continue }
-            await purgeRecordLogDocument(documentId)
+            if let visibleTo, (try? RecordLogStore.isVisible(host: host, documentId: documentId, userId: visibleTo)) == false { continue }
+            await purgeRecordLogDocument(documentId, host: host, userId: visibleTo)
         }
     }
 
@@ -1094,44 +1199,64 @@ extension JsBaoClient {
 
     // MARK: - The principal
 
-    /// Compare the user the record-log tables belong to with the one signed in.
+    /// Point the record-log binds at the store of the user known now and
+    /// answer it.
     ///
-    /// The browser's store is scoped by user through its file's namespace; this
-    /// client's file is one per app, so the owner is written down. When both are
-    /// known and differ the store is reset: every open format-3 document is
-    /// closed, every document's rows, entries and projections are removed, and
-    /// the client id is minted again — the previous user's writers are bound to
-    /// them on the server, and their unsent writes are theirs, so no refusal is
-    /// raised for them. Signed out (an offline relaunch before the token is
-    /// back), nothing is compared. The owner is written at the first bind under
-    /// a known user.
+    /// Every user has a record-log store of their own (``RecordLogStores``),
+    /// as the browser's store is scoped by user through its namespace. The
+    /// user is the signed-in one, or with no token the offline identity's.
+    /// When binds move to another user's store, every open format-3 document
+    /// is closed and the client id is minted again (the previous user's
+    /// writers are bound to them on the server); nothing of the previous
+    /// user's store is removed, so their unsent writes wait for their next
+    /// sign-in. An older build's store in the app file becomes its owner's
+    /// store the first time a store is asked for.
     ///
-    /// - Throws: when the owner cannot be read, or the reset or the owner's
-    ///   update does not complete. Nothing of the store may be bound then: the
-    ///   bind that called this fails, and the next one checks again.
-    func checkRecordLogOwner(host explicitHost: (any Format2SqlHost)? = nil) async throws {
-        guard let userId = authController.getUserId(), !userId.isEmpty else { return }
-        let host: any Format2SqlHost
+    /// With `open` false (a sign-in, which binds nothing yet) the switch is
+    /// made and nothing is opened or created. Answers the store, or `nil`
+    /// when no user is known, the storage holds no record-log store, or
+    /// `open` is false.
+    ///
+    /// - Throws: when the user's store cannot be opened or is another user's,
+    ///   or an older build's store could not be moved. Nothing of any store
+    ///   may be bound then: the bind that called this fails, and the next one
+    ///   checks again.
+    @discardableResult
+    func checkRecordLogOwner(appHost explicitHost: (any Format2SqlHost)? = nil, open: Bool = true) async throws -> (any Format2SqlHost)? {
+        let app: any Format2SqlHost
         if let explicitHost {
-            host = explicitHost
+            app = explicitHost
         } else {
             guard let provider = await offlineStore.getStorageProvider(),
                   let found = provider as? any Format2SqlHost
-            else { return }
-            host = found
+            else { return nil }
+            app = found
         }
-        let owner = try RecordLogStore.owner(host: host)
-        if owner == userId { return }
-        if let owner {
-            try await resetRecordLogStore(host: host, from: owner, to: userId)
-            return
+        let stores = recordLogStores
+        stores.attach(app)
+        guard let userId = recordLogUser() else { return nil }
+        await stores.switchTo(userId) { [weak self] previous in
+            guard let self, let previous else { return }
+            let unsent = Self.unsentWrites(stores.openStore(for: previous))
+            let closed = await self.closeAllRecordLogDocuments()
+            self.logger.log(
+                "[record-log] another user signed in: the previous user's store is kept "
+                    + "(\(unsent) unsent write(s) wait for their next sign-in, \(closed) open document(s) closed)"
+            )
         }
-        // Nothing to compare against yet: only a store that holds record-log
-        // tables is claimed, so a client that never binds a format-3 document
-        // creates none of them.
-        if try explicitHost != nil || RecordLogStore.hasTables(host: host) {
-            try RecordLogStore.setOwner(host: host, userId: userId)
+        guard open else {
+            try stores.checkSharedStore(fallbackOwner: userId)
+            return nil
         }
+        return try await stores.store(for: userId)
+    }
+
+    /// The unsent writes `host` holds, for the switch's log line; 0 when unknown.
+    private static func unsentWrites(_ host: (any Format2SqlHost)?) -> Int {
+        guard let host, (try? RecordLogStore.hasTables(host: host)) == true else { return 0 }
+        return (try? RecordLogStore(host: host, documentId: "", clientId: "").reading { sql in
+            try sql.first("SELECT COUNT(*) AS n FROM record_log_pending WHERE void = 0 AND acked IS NULL")?["n"].intValue
+        }) ?? 0
     }
 
     /// The owner check at sign-in, which has no caller to throw to: a check
@@ -1140,7 +1265,7 @@ extension JsBaoClient {
     /// own check passes.
     func checkRecordLogOwnerAtSignIn() async {
         do {
-            try await checkRecordLogOwner()
+            try await checkRecordLogOwner(open: false)
         } catch {
             let closed = await closeAllRecordLogDocuments()
             logger.warn(
@@ -1162,23 +1287,6 @@ extension JsBaoClient {
             disconnectRecordLogMembers(documentId)
         }
         return open.count
-    }
-
-    private func resetRecordLogStore(host: any Format2SqlHost, from previous: String, to userId: String) async throws {
-        let closed = await closeAllRecordLogDocuments()
-        let dropped: Int
-        do {
-            // A db3 that lives only on this device stays, the previous user's (#5155).
-            dropped = try RecordLogStore.purgeAll(host: host, previousOwner: previous)
-            try RecordLogStore.setOwner(host: host, userId: userId)
-        } catch {
-            logger.warn("[record-log] resetting the store for another user failed:", error.localizedDescription)
-            throw error
-        }
-        logger.log(
-            "[record-log] another user signed in: the record-log store of the previous user was reset (",
-            dropped, "unsent write(s) of theirs dropped,", closed, "open document(s) closed)"
-        )
     }
 
     /// Point every shared model's member of `documentId` back at its Y.Doc-less

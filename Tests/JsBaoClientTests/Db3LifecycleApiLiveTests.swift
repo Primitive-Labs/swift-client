@@ -8,8 +8,8 @@ import XCTest
 /// - 12: `create(title:type:)` answers the typed db3 held by its creator and
 ///   is resident at once: `stored()` lists it, a declared model saves and
 ///   queries before any subscribe, and the first subscribe sends that write
-///   to the room. A sync-off create (app owner) is not resident and a
-///   subscribe turns it gone `.syncOff`; a member's sync-off create is 403.
+///   to the room. A sync-off create (the console's) is not resident and a
+///   subscribe that reaches the room turns it gone `.syncOff`; a member's sync-off create is 403.
 /// - 13: `get` reports the grant; `delete`; `listMine`; `transfer` answers
 ///   the bare row; a format-1 document is `NOT_A_DB3`.
 /// - 14: `getOrCreateWithAlias` creates once, then answers the reference; a
@@ -48,7 +48,7 @@ final class Db3LifecycleApiLiveTests: XCTestCase {
     private func pushType() async throws -> String {
         let name = "swift-notes-\(UUID().uuidString.prefix(6).lowercased())"
         _ = try await ctx.appRequest(
-            method: "PUT", appId: live.app.appId, path: "/db3-types/\(name)", body: ["schema": Self.schema], jwt: live.app.ownerJWT
+            method: "PUT", appId: live.app.appId, path: "/db3-types/\(name)", body: ["schema": Self.schema], jwt: live.app.consoleJWT
         )
         return name
     }
@@ -103,7 +103,8 @@ final class Db3LifecycleApiLiveTests: XCTestCase {
 
     func testASyncOffCreateIsNotResidentAndASubscribeTurnsItGoneSyncOff() async throws {
         let owner = try await live.client("owner", models: [Self.note])
-        let info = try await owner.db3.create(title: "Server only", sync: false)
+        // Creating a db3 with sync off is the console's (#6968); it is held for the first user, who subscribes.
+        let info = try await live.console().db3.create(title: "Server only", sync: false, custodian: "user:\(live.app.ownerUserId)")
         XCTAssertFalse(info.sync)
         let state = try await owner.db3.state(info.id)
         XCTAssertFalse(state.resident)
@@ -113,6 +114,22 @@ final class Db3LifecycleApiLiveTests: XCTestCase {
         let gone = ThreadSafeBox<[Db3GoneEvent]>([])
         let heard = owner.eventEmitter.subscribe(Db3GoneEvent.self) { event in gone.mutate { $0.append(event) } }
         defer { heard.cancel() }
+
+        // The device was never told this id is a db3, so it asks the server first. A member's reads of a
+        // db3 with sync off are refused, its holder's included, and that refusal ends the subscribe.
+        let unknown = try owner.db3.subscribe(info.id, options: Db3SubscribeOptions(readyTimeout: 20))
+        let refused = await db3Outcome { try await unknown.ready() }
+        XCTAssertEqual(refused, "DB3_ACCESS_REFUSED")
+        unknown.dispose()
+
+        // Named by an alias it is known as a db3, so the subscribe reaches the room, which says sync is off.
+        let alias = AliasRef(scope: .user, aliasKey: "server-only")
+        _ = try await live.console().db3.aliases.set(
+            SetAliasParams(scope: .user, aliasKey: alias.aliasKey, documentId: info.id, userId: live.app.ownerUserId)
+        )
+        let named = try await owner.db3.getOrCreateWithAlias(Db3GetOrCreateWithAliasOptions(alias: alias, title: "Unused"))
+        XCTAssertFalse(named.created)
+        XCTAssertEqual(named.id, info.id)
         let handle = try owner.db3.subscribe(info.id, options: Db3SubscribeOptions(readyTimeout: 20))
         let got = await db3Outcome { try await handle.ready() }
         XCTAssertEqual(got, "DB3_SYNC_OFF")
@@ -136,8 +153,8 @@ final class Db3LifecycleApiLiveTests: XCTestCase {
     // MARK: - Behavior 13
 
     func testGetDeleteListMineTransferAndNotADb3() async throws {
-        // A member holds a db3: `get` answers their own grant. (An app owner
-        // or admin reads every db3 through the app's authority, with no grant.)
+        // A member holds a db3: `get` answers their own grant. (The console
+        // reads every db3 through the app's authority, with no grant.)
         let holderUser = try await ctx.createTestUser(appId: live.app.appId)
         let holder = try await live.client("holder", models: [Self.note], token: holderUser.jwt)
         let held = try await holder.db3.create(title: "Held", tags: ["kept"])
@@ -153,7 +170,7 @@ final class Db3LifecycleApiLiveTests: XCTestCase {
         let group = try await ctx.createGroup(app: live.app, name: "readers", initialMembers: [(userId: member.userId, role: "member")])
         _ = try await ctx.appRequest(
             method: "POST", appId: live.app.appId, path: "/db3/\(held.id)/group-permissions",
-            body: ["groupId": group.groupId, "permission": "reader"], jwt: live.app.ownerJWT
+            body: ["groupId": group.groupId, "permission": "reader"], jwt: live.app.consoleJWT
         )
         let memberClient = try await live.client("member", models: [Self.note], token: member.jwt)
         let viaGroup = try await memberClient.db3.get(held.id)
@@ -168,8 +185,9 @@ final class Db3LifecycleApiLiveTests: XCTestCase {
         XCTAssertTrue(mine.items.allSatisfy { $0.tags == [] })
         XCTAssertEqual(mine.items.first?.permission, .owner)
 
-        // transfer answers the bare row.
-        let moved = try await owner.db3.transfer(theirs.id, to: "app")
+        // transfer answers the bare row; one to the app is the console's (#6968).
+        _ = try await owner.db3.get(theirs.id)
+        let moved = try await live.console().db3.transfer(theirs.id, to: "app")
         XCTAssertEqual(moved.id, theirs.id)
         XCTAssertEqual(moved.custodian, "app")
         XCTAssertEqual(moved.tags, [])
@@ -223,18 +241,32 @@ final class Db3LifecycleApiLiveTests: XCTestCase {
     func testTheSyncTypeAppAccessAndCustodyCallsAnswerTheirRoutes() async throws {
         let owner = try await live.client("owner", models: [Self.note])
         let db3 = try await owner.db3.create(title: "Managed")
+        _ = try await owner.db3.get(db3.id)
+        // Sync, a type, app access, the owner row and a transfer to the app are the
+        // console's (#6968): the db3's holder is a member, refused like any other.
+        let console = try await live.console()
+        let holderSync = await status { _ = try await owner.db3.setSync(db3.id, sync: false) }
+        XCTAssertEqual(holderSync.0, 403)
+        let holderAccess = await status { _ = try await owner.db3.setAppAccess(db3.id, level: .readWrite) }
+        XCTAssertEqual(holderAccess.0, 403)
+        let holderRow = await status { _ = try await owner.db3.setOwnerRow(db3.id, present: false) }
+        XCTAssertEqual(holderRow.0, 403)
+        let holderTransfer = await status { _ = try await owner.db3.transfer(db3.id, to: "app") }
+        XCTAssertEqual(holderTransfer.0, 403)
 
-        let off = try await owner.db3.setSync(db3.id, sync: false)
+        let off = try await console.db3.setSync(db3.id, sync: false)
         XCTAssertEqual(off, Db3SyncChange(id: db3.id, sync: false, changed: true))
-        let synced = try await owner.db3.getSync(db3.id)
+        let synced = try await console.db3.getSync(db3.id)
         XCTAssertEqual(synced, Db3SyncState(id: db3.id, sync: false))
-        _ = try await owner.db3.setSync(db3.id, sync: true)
+        _ = try await console.db3.setSync(db3.id, sync: true)
 
         let type = try await pushType()
-        let attached = try await owner.db3.setType(db3.id, type: type)
+        let holderType = await status { _ = try await owner.db3.setType(db3.id, type: type) }
+        XCTAssertEqual(holderType.0, 403)
+        let attached = try await console.db3.setType(db3.id, type: type)
         XCTAssertEqual(attached.type, type)
         XCTAssertEqual(attached.outcome, "committed")
-        let typed = try await owner.db3.getType(db3.id)
+        let typed = try await console.db3.getType(db3.id)
         XCTAssertEqual(typed.type, type)
         XCTAssertNotNil(typed.installed)
         XCTAssertEqual(typed.installed?.revision, attached.revision)
@@ -242,26 +274,26 @@ final class Db3LifecycleApiLiveTests: XCTestCase {
         // App access lets a member with no row read it, and its removal takes that back.
         let member = try await ctx.createTestUser(appId: live.app.appId)
         let memberClient = try await live.client("member", models: [Self.note], token: member.jwt)
-        let granted = try await owner.db3.setAppAccess(db3.id, level: .readWrite)
+        let granted = try await console.db3.setAppAccess(db3.id, level: .readWrite)
         XCTAssertEqual(granted, Db3AppAccessChange(id: db3.id, level: .readWrite, changed: true))
-        let access = try await owner.db3.getAppAccess(db3.id)
+        let access = try await console.db3.getAppAccess(db3.id)
         XCTAssertEqual(access, Db3AppAccess(id: db3.id, level: .readWrite))
         let viaApp = try await memberClient.db3.get(db3.id)
         XCTAssertEqual(viaApp.id, db3.id)
-        let revoked = try await owner.db3.setAppAccess(db3.id, level: nil)
+        let revoked = try await console.db3.setAppAccess(db3.id, level: nil)
         XCTAssertEqual(revoked, Db3AppAccessChange(id: db3.id, level: nil, changed: true))
         let refused = await status { _ = try await memberClient.db3.get(db3.id) }
         XCTAssertEqual(refused.0, 403)
 
         // The owner row goes and comes back while the custodian stays.
-        let removed = try await owner.db3.setOwnerRow(db3.id, present: false)
+        let removed = try await console.db3.setOwnerRow(db3.id, present: false)
         XCTAssertFalse(removed.ownerRow)
         XCTAssertTrue(removed.changed)
         XCTAssertEqual(removed.custodian, "user:\(live.app.ownerUserId)")
-        let restored = try await owner.db3.setOwnerRow(db3.id, present: true)
+        let restored = try await console.db3.setOwnerRow(db3.id, present: true)
         XCTAssertTrue(restored.ownerRow)
 
-        let moved = try await owner.db3.transfer(db3.id, to: "app")
+        let moved = try await console.db3.transfer(db3.id, to: "app")
         XCTAssertEqual(moved.custodian, "app")
         XCTAssertEqual(moved.id, db3.id)
     }

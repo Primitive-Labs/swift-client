@@ -88,7 +88,7 @@ final class LoopbackAPIServer: @unchecked Sendable {
 
     init(responder: @escaping @Sendable (Request) -> Response) throws {
         self.responder = { request, respond in respond(responder(request)) }
-        listener = try NWListener(using: .tcp, on: .any)
+        listener = try NWListener.loopbackOnly()
     }
 
     /// A server whose responder answers when it chooses, by calling `respond`
@@ -101,7 +101,7 @@ final class LoopbackAPIServer: @unchecked Sendable {
         ) -> Void
     ) throws {
         self.responder = deferredResponder
-        listener = try NWListener(using: .tcp, on: .any)
+        listener = try NWListener.loopbackOnly()
     }
 
     /// Starts the listener and blocks until it is ready (bounded), returning

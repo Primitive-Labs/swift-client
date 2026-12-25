@@ -348,6 +348,24 @@ struct RecordLogViewReader {
         return QueryTranslator.ViewTextIndex(table: table, fields: index.fields, weights: weights)
     }
 
+    /// A `$search`'s join of `search`'s matches, ranked (#5223), the filter
+    /// without it, and what the join binds: a page and a count (#7150) read
+    /// the matches through the same join, so a count runs the page's plan.
+    /// `matches` is the joined rows and `on` the join's condition, for a
+    /// count that leads with the matches. No join for a filter without `$search`.
+    private static func searchJoin(
+        _ search: QueryTranslator.ViewTextIndex?, _ filter: DocumentFilter
+    ) throws -> (rest: DocumentFilter, join: String, matches: String, on: String, bindings: [Format2SqlValue]) {
+        var rest = filter
+        guard let search, let value = rest.removeValue(forKey: RecordLogTextSearch.key) else { return (filter, "", "", "", []) }
+        let match = try RecordLogTextSearch.match(try RecordLogTextSearch.parse(value), indexFields: search.fields)
+        let fts = quoted(search.table)
+        let weights = search.weights.map { ", \(number($0))" }.joined()
+        let matches = "(SELECT rowid, -bm25(\(fts)\(weights)) AS \(scoreKey) FROM \(fts) WHERE \(fts) MATCH ?) AS _search"
+        let on = "_search.rowid = record_log_view.rowid"
+        return (rest, " JOIN \(matches) ON \(on)", matches, on, [.text(match)])
+    }
+
     /// The key a search's rank is selected, sorted and paged by.
     static let scoreKey = "_score"
 
@@ -541,17 +559,7 @@ struct RecordLogViewReader {
         // A text search joins its index's matches, ranked (#5223); the rest of
         // the filter is translated as any filter is.
         let search = try searchIndex(model, filter)
-        var rest = filter
-        var join = ""
-        var joinBindings: [Format2SqlValue] = []
-        if let search, let value = rest.removeValue(forKey: RecordLogTextSearch.key) {
-            let match = try RecordLogTextSearch.match(try RecordLogTextSearch.parse(value), indexFields: search.fields)
-            let fts = Self.quoted(search.table)
-            let weights = search.weights.map { ", \(Self.number($0))" }.joined()
-            join = " JOIN (SELECT rowid, -bm25(\(fts)\(weights)) AS \(Self.scoreKey) FROM \(fts) WHERE \(fts) MATCH ?) AS _search"
-                + " ON _search.rowid = record_log_view.rowid"
-            joinBindings = [.text(match)]
-        }
+        var (rest, join, _, _, joinBindings) = try Self.searchJoin(search, filter)
         // A `$near` is its filter's only key: its k nearest rows are joined, nearest first (#5230).
         if near != nil { rest = [:] }
         // As is a `$geoNear` (#6589).
@@ -755,9 +763,13 @@ struct RecordLogViewReader {
         let near = try nearIndex(model, filter)
         if near != nil { try store.vectorEntryReadForTest?() }
         try QueryTranslator.requireViewIdentifier(model, context: "query model")
-        // A text search keeps the rows its index matches (#5223).
+        // A text search joins its index's matches as a page does (#5223, #7150).
+        // The matches lead by `CROSS JOIN`, which SQLite never reorders: left
+        // free, the planner may walk the model and probe the text index once
+        // per record, where a page's sort by score keeps the matches first.
         let search = try searchIndex(model, filter)
-        var (clause, params) = try QueryTranslator.translateView(filter, textIndex: search, vectorIndex: near, model: model, geo: geo)
+        let (rest, _, matches, on, joinBindings) = try Self.searchJoin(search, filter)
+        var (clause, params) = try QueryTranslator.translateView(rest, textIndex: search, vectorIndex: near, model: model, geo: geo)
         let maxDrift = try Db3DriftJudge.checked(maxDrift)
         guard !documents.isEmpty else { return 0 }
         return try store.readView { sql in
@@ -767,13 +779,14 @@ struct RecordLogViewReader {
             if !local.tables.isEmpty || near != nil {
                 let members: ((String) -> String?)? = local.tables.isEmpty ? nil : { local.table($0) }
                 (clause, params) = try QueryTranslator.translateView(
-                    filter, memberIndexTable: members, textIndex: search, vectorIndex: near, model: model, geo: geo
+                    rest, memberIndexTable: members, textIndex: search, vectorIndex: near, model: model, geo: geo
                 )
             }
             let type = typeCondition(model)
             let plus = geoLeads(filter) ? "+" : ""
-            let statement = "SELECT COUNT(*) AS n FROM \(viewFrom(model)) WHERE \(plus)\(type.sql) AND (\(clause)) AND \(plus)\(Self.scopeClause(documents.count))"
-            let bindings = type.bindings + params.map(Format2SqlValue.init(bindable:)) + documents.map { .text($0) }
+            let from = matches.isEmpty ? viewFrom(model) : "\(matches) CROSS JOIN \(viewFrom(model)) ON \(on)"
+            let statement = "SELECT COUNT(*) AS n FROM \(from) WHERE \(plus)\(type.sql) AND (\(clause)) AND \(plus)\(Self.scopeClause(documents.count))"
+            let bindings = joinBindings + type.bindings + params.map(Format2SqlValue.init(bindable:)) + documents.map { .text($0) }
             if geo != nil { try store.geoJudgedForTest?() }
             noteRun(model, statement, bindings)
             let count = try sql.first(statement, bindings)?["n"].intValue ?? 0

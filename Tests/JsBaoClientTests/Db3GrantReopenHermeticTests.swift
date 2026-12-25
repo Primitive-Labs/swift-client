@@ -29,6 +29,8 @@ final class Db3GrantReopenHermeticTests: XCTestCase {
         var resyncs: [String] = []
         var doorOpen = false
         var emitted: [any JsBaoEventPayload] = []
+        /// Run once by the next state read, between its read of the marks and its phase.
+        var duringRead: (() -> Void)?
 
         func with<T>(_ body: (World) -> T) -> T { lock.withLock { body(self) } }
 
@@ -39,7 +41,7 @@ final class Db3GrantReopenHermeticTests: XCTestCase {
         func gone() -> [Db3GoneEvent] { with { $0.emitted.compactMap { $0 as? Db3GoneEvent } } }
 
         func deps() -> Db3LifecycleDeps {
-            Db3LifecycleDeps(
+            var deps = Db3LifecycleDeps(
                 emit: { [self] payload in with { $0.emitted.append(payload) } },
                 socketUp: { true },
                 resolveFormat: { _ in 3 },
@@ -52,6 +54,16 @@ final class Db3GrantReopenHermeticTests: XCTestCase {
                 storedState: { _ in RecordLogStoredState(cursor: 4, rows: 1, writers: [], replacing: false, lastCatchUpAt: 1_000) },
                 storedIds: { [Db3GrantReopenHermeticTests.id] }
             )
+            // A read asks this after it took the marks and before its phase.
+            deps.isPendingCreate = { [self] _ in
+                let hook = with { world -> (() -> Void)? in
+                    defer { world.duringRead = nil }
+                    return world.duringRead
+                }
+                hook?()
+                return false
+            }
+            return deps
         }
     }
 
@@ -123,6 +135,39 @@ final class Db3GrantReopenHermeticTests: XCTestCase {
         try await eventually(description: "gone again") { handle.state.phase == .gone }
         lifecycle.permissionChanged(Self.id, heard: .readWrite)
         XCTAssertEqual(world.with { $0.resyncs }, [Self.id, Self.id])
+        handle.dispose()
+    }
+
+    /// The room's `live` reported while a read of the db3's state runs: the
+    /// read took the refused mark before the lift and the grant's clearing
+    /// after it, so applied it would tell `gone` over `live` and emit a second
+    /// gone event. It is read again instead.
+    func testALiftReportedWhileAReadRunsIsNotUndoneByThatRead() async throws {
+        let (lifecycle, world) = make()
+        let handle = try await live(lifecycle, world)
+        refuse(lifecycle, world)
+        try await eventually(description: "gone") { handle.state.phase == .gone }
+        lifecycle.permissionChanged(Self.id, heard: .readWrite)
+        try await eventually(description: "no longer gone") { handle.state.phase != .gone }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(world.gone().count, 1)
+        let told = world.states().count
+
+        world.with {
+            $0.duringRead = {
+                world.with { $0.marks?.permission = nil }
+                lifecycle.statusChanged(Self.id, RecordLogSessionStatus(phase: .live))
+            }
+        }
+        lifecycle.permissionChanged(Self.id)
+        try await eventually(description: "the read ran") { world.with { $0.duringRead == nil } }
+        try await eventually(description: "live again") { handle.state.phase == .live }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let phases = world.states().map(\.phase)
+        XCTAssertFalse(phases[told...].contains(.gone), "no gone after the lift: \(phases)")
+        XCTAssertEqual(world.gone().count, 1, "the lift emits no gone event")
+        XCTAssertEqual(handle.state.phase, .live)
+        XCTAssertEqual(handle.state.permission, .readWrite)
         handle.dispose()
     }
 

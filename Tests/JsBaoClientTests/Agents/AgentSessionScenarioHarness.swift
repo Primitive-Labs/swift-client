@@ -3,7 +3,8 @@ import XCTest
 @testable import JsBaoClient
 
 /// The live setup the agent session suites share (#3810): one app with an
-/// owner, two participants, a viewer, a stranger and a tenant admin; a second
+/// owner, two participants, a viewer and a stranger, and the console admin
+/// that operates it (#6968: no app user has app authority); a second
 /// app with a user of its own; the pushed functions (`create`, `note`,
 /// `lookup`, `sweep`); and seven agents steered at temperature 0 — PLAIN,
 /// TOOLS, INITIATOR, EXPIRES, CONTEXT, SERVER and PRESENT (#4549: a server
@@ -34,7 +35,8 @@ final class AgentSessionScenarioHarness: @unchecked Sendable {
     let part2: TestUser
     let viewer: TestUser
     let stranger: TestUser
-    let admin: TestUser
+    /// The app's console token: the app-authority reads and refusals.
+    let consoleJWT: String
     let outsider: TestUser
 
     let stamp: String
@@ -63,7 +65,7 @@ final class AgentSessionScenarioHarness: @unchecked Sendable {
 
     private init(
         ctx: TestContext, appId: String, otherAppId: String, owner: TestUser, part: TestUser,
-        part2: TestUser, viewer: TestUser, stranger: TestUser, admin: TestUser, outsider: TestUser,
+        part2: TestUser, viewer: TestUser, stranger: TestUser, consoleJWT: String, outsider: TestUser,
         stamp: String
     ) {
         self.ctx = ctx
@@ -74,7 +76,7 @@ final class AgentSessionScenarioHarness: @unchecked Sendable {
         self.part2 = part2
         self.viewer = viewer
         self.stranger = stranger
-        self.admin = admin
+        self.consoleJWT = consoleJWT
         self.outsider = outsider
         self.stamp = stamp
     }
@@ -84,7 +86,8 @@ final class AgentSessionScenarioHarness: @unchecked Sendable {
     static func make(_ name: String) async throws -> AgentSessionScenarioHarness {
         let ctx = TestContext()
         try await ctx.initialize()
-        let appId = try await ctx.createTestApp(name: name).appId
+        let app = try await ctx.createTestApp(name: name)
+        let appId = app.appId
         let otherAppId = try await ctx.createTestApp(name: "\(name)-other").appId
         let h = AgentSessionScenarioHarness(
             ctx: ctx, appId: appId, otherAppId: otherAppId,
@@ -93,7 +96,7 @@ final class AgentSessionScenarioHarness: @unchecked Sendable {
             part2: try await ctx.createTestUser(appId: appId, name: "Quinn Participant"),
             viewer: try await ctx.createTestUser(appId: appId, name: "Val Viewer"),
             stranger: try await ctx.createTestUser(appId: appId, name: "Sam Stranger"),
-            admin: try await ctx.createTestUser(appId: appId, role: "admin", name: "Ada Admin"),
+            consoleJWT: app.consoleJWT,
             outsider: try await ctx.createTestUser(appId: otherAppId, name: "Oscar Outsider"),
             stamp: "\(Int(Date().timeIntervalSince1970 * 1000) % 1_000_000_000)-\(UUID().uuidString.prefix(4).lowercased())"
         )
@@ -294,9 +297,18 @@ final class AgentSessionScenarioHarness: @unchecked Sendable {
     /// A connected client for `user` in `app` (this harness's app by default),
     /// storing on its own SQLite file.
     func client(_ user: TestUser, app: String? = nil) async throws -> JsBaoClient {
+        try await client(token: user.jwt, app: app)
+    }
+
+    /// A connected client on the app's console token, as the operator.
+    func console() async throws -> JsBaoClient {
+        try await client(token: consoleJWT)
+    }
+
+    private func client(token: String, app: String? = nil) async throws -> JsBaoClient {
         try FileManager.default.createDirectory(atPath: storeDirectory, withIntermediateDirectories: true)
         let client = createTestClient(
-            appId: app ?? appId, token: user.jwt,
+            appId: app ?? appId, token: token,
             storageConfig: .sqlite(directory: storeDirectory + "/\(UUID().uuidString.prefix(8)).sqlite")
         )
         clientsBox.withValue { $0.append(client) }

@@ -259,6 +259,21 @@ public actor OfflineStore {
         return record?.value
     }
 
+    /// The stored copy of the offline grant, read without binding a user's
+    /// metadata store: at launch the store is not bound to anyone yet. A read
+    /// that fails is `.unreadable`, never `.absent`, so a grant that may be a
+    /// protected one is not taken for a missing one.
+    func lookupGrant(key: String = "grant") async -> OfflineGrantLookup {
+        guard let provider = storageProvider, provider.isReady() else { return .unreadable }
+        do {
+            let record: StorageRecord<OfflineGrant>? = try await provider.get(store: Self.storeGrants, key: key)
+            guard let grant = record?.value else { return .absent }
+            return .found(grant)
+        } catch {
+            return .unreadable
+        }
+    }
+
     public func deleteGrant(appId: String, userId: String, key: String) async throws {
         try await ensureMetadataDb(appId: appId, userId: userId)
         guard let provider = storageProvider else { return }
@@ -565,6 +580,56 @@ public actor OfflineStore {
         }
     }
 
+    // MARK: - Last-user slot
+
+    /// The key of the last-user slot: the last user who signed in on this
+    /// device, or the marker that their session ended. Keyed like the
+    /// signed-out record, so two storage prefixes of one app keep their own.
+    static func lastUserKey(appId: String, namespace: String) -> String {
+        "last-user:\(appId):\(namespace)"
+    }
+
+    /// Slot writes asked for before any provider was bound, by key; only the
+    /// latest is kept, as for the signed-out record.
+    private var deferredLastUser: [String: LastUserRecord] = [:]
+
+    /// Read the slot. A slot that exists but cannot be read, or whose content
+    /// is neither an active record nor an ended marker, is `.unreadable`.
+    func loadLastUser(appId: String, namespace: String) async -> LastUserSlot {
+        let key = Self.lastUserKey(appId: appId, namespace: namespace)
+        if let deferred = deferredLastUser[key] { return LastUserSlot(deferred) }
+        do {
+            guard let provider = try await readyRecordProvider(appId: appId, namespace: namespace) else {
+                return .unreadable
+            }
+            let row: StorageRecord<LastUserRecord>? = try await provider.get(store: Self.storeAuth, key: key)
+            guard let record = row?.value else { return .absent }
+            return LastUserSlot(record)
+        } catch {
+            return .unreadable
+        }
+    }
+
+    /// Replace the slot's content.
+    func persistLastUser(appId: String, namespace: String, record: LastUserRecord) async throws {
+        let key = Self.lastUserKey(appId: appId, namespace: namespace)
+        guard authStorageProvider ?? storageProvider != nil else {
+            deferredLastUser[key] = record
+            return
+        }
+        deferredLastUser[key] = nil
+        guard let provider = try await readyRecordProvider(appId: appId, namespace: namespace) else { return }
+        try await provider.put(store: Self.storeAuth, key: key, value: record, metadata: nil)
+    }
+
+    /// Store a slot write asked for before storage bound. A no-op when there
+    /// is none, or nothing is bound yet.
+    func applyDeferredLastUser(appId: String, namespace: String) async throws {
+        let key = Self.lastUserKey(appId: appId, namespace: namespace)
+        guard authStorageProvider ?? storageProvider != nil, let record = deferredLastUser[key] else { return }
+        try await persistLastUser(appId: appId, namespace: namespace, record: record)
+    }
+
     // MARK: - Client version policy
 
     /// The store and key of the app's last fetched version policy: beside the
@@ -805,6 +870,12 @@ public struct CommitError: Codable, Sendable {
     }
 }
 
+/// A stored offline grant.
+///
+/// A grant stored with PIN fallback (`method` `"pin"`) keeps only `key`,
+/// `userId`, `appId`, `expiresAt` and `method` in clear: the rest of the
+/// claims are sealed in `ivB64`/`ciphertextB64` under a data key that `pin`
+/// holds wrapped by a key derived from the user's PIN.
 public struct OfflineGrant: Codable, Sendable {
     public var key: String
     public var userId: String
@@ -814,6 +885,196 @@ public struct OfflineGrant: Codable, Sendable {
     public var name: String?
     public var expiresAt: String?
     public var method: String?
+    /// The grant the server signed, as `POST /auth/offline-grant` answered
+    /// it. `nil` in a grant stored by an earlier version of the client.
+    public var token: String?
+    /// For a PIN-protected grant, the AES-GCM IV of the sealed claims
+    /// (base64url). `nil` otherwise.
+    public var ivB64: String? = nil
+    /// For a PIN-protected grant, the sealed claims with their tag
+    /// (base64url). `nil` otherwise.
+    public var ciphertextB64: String? = nil
+    /// For a PIN-protected grant, how the PIN derives the key that unwraps
+    /// the data key. `nil` otherwise.
+    public var pin: OfflineGrantPinParams? = nil
+}
+
+/// How a PIN-protected offline grant's PIN becomes its key: PBKDF2-HMAC-SHA-256
+/// over the PIN's UTF-8 bytes with `saltB64` and `iterations`, whose 32-byte
+/// output opens `wrappedDek`, the AES-GCM-wrapped data key.
+public struct OfflineGrantPinParams: Codable, Sendable, Equatable {
+    /// The data key, sealed with AES-GCM under the key the PIN derives.
+    public struct WrappedDek: Codable, Sendable, Equatable {
+        /// The AES-GCM IV (base64url).
+        public var ivB64: String
+        /// The wrapped data key with its tag (base64url).
+        public var ctB64: String
+    }
+
+    /// The PBKDF2 salt (base64url).
+    public var saltB64: String
+    /// The PBKDF2 rounds.
+    public var iterations: Int
+    /// The wrapped data key.
+    public var wrappedDek: WrappedDek
+}
+
+extension OfflineGrant {
+    /// Decodes the fields an earlier client stored as before, and the PIN
+    /// wrapping leniently: a wrapping value of the wrong type reads as absent,
+    /// so the header still decodes and a `pin` record is still seen as one.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        key = try container.decode(String.self, forKey: .key)
+        userId = try container.decode(String.self, forKey: .userId)
+        appId = try container.decode(String.self, forKey: .appId)
+        rootDocId = try container.decodeIfPresent(String.self, forKey: .rootDocId)
+        email = try container.decodeIfPresent(String.self, forKey: .email)
+        name = try container.decodeIfPresent(String.self, forKey: .name)
+        expiresAt = try container.decodeIfPresent(String.self, forKey: .expiresAt)
+        method = try container.decodeIfPresent(String.self, forKey: .method)
+        token = try container.decodeIfPresent(String.self, forKey: .token)
+        ivB64 = try? container.decodeIfPresent(String.self, forKey: .ivB64)
+        ciphertextB64 = try? container.decodeIfPresent(String.self, forKey: .ciphertextB64)
+        pin = try? container.decodeIfPresent(OfflineGrantPinParams.self, forKey: .pin)
+    }
+
+    /// A `pin` grant with all of its wrapping: the PIN parameters and the
+    /// sealed claims. A `pin` grant without them is one an earlier build
+    /// stored unprotected.
+    var isPinWrapped: Bool {
+        method == "pin" && pin != nil && ivB64 != nil && ciphertextB64 != nil
+    }
+
+    /// The `method` and `userId` of a stored record read on their own, for a
+    /// record that does not decode as a grant. Each is `nil` when absent or
+    /// not a string, and both are for data that is not a JSON object. No
+    /// other value of the record is decoded, so one this client cannot
+    /// represent (a number such as `1e400`) does not hide a `pin` method.
+    static func storedMethod(of data: Data) -> (method: String?, userId: String?) {
+        guard let header = try? JSONDecoder().decode(StoredMethodHeader.self, from: data) else { return (nil, nil) }
+        return (header.method, header.userId)
+    }
+
+    /// Only `method` and `userId` of a stored record, each read on its own.
+    private struct StoredMethodHeader: Decodable {
+        var method: String?
+        var userId: String?
+
+        private enum CodingKeys: String, CodingKey { case method, userId }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            method = try? container.decodeIfPresent(String.self, forKey: .method)
+            userId = try? container.decodeIfPresent(String.self, forKey: .userId)
+        }
+    }
+
+    /// The claims a PIN seals: everything the server granted.
+    struct SealedClaims: Codable, Sendable {
+        var userId: String
+        var appId: String
+        var rootDocId: String?
+        var email: String?
+        var name: String?
+        var expiresAt: String?
+        var token: String?
+    }
+
+    /// The record to store for `claims` under `pin`: a fresh salt and data
+    /// key, the claims sealed, and only `key`, `userId`, `appId`, `expiresAt`
+    /// and `method` in clear. `nil` for an empty PIN.
+    static func pinWrapped(claims: OfflineGrant, pin: String) -> OfflineGrant? {
+        let sealedClaims = SealedClaims(
+            userId: claims.userId, appId: claims.appId, rootDocId: claims.rootDocId,
+            email: claims.email, name: claims.name, expiresAt: claims.expiresAt, token: claims.token
+        )
+        guard let plaintext = try? JSONEncoder().encode(sealedClaims),
+              let sealed = OfflinePinCipher.sealWithPin(plaintext, pin: pin)
+        else { return nil }
+        var record = claims.pinHeader
+        record.ivB64 = sealed.ivB64
+        record.ciphertextB64 = sealed.ciphertextB64
+        record.pin = OfflineGrantPinParams(
+            saltB64: sealed.saltB64, iterations: sealed.iterations,
+            wrappedDek: .init(ivB64: sealed.wrappedDekIvB64, ctB64: sealed.wrappedDekCtB64)
+        )
+        return record
+    }
+
+    /// The clear part of a PIN-protected grant, which the offline store's
+    /// copy holds: no sealed claims and no wrapping.
+    var pinHeader: OfflineGrant {
+        OfflineGrant(
+            key: key, userId: userId, appId: appId, rootDocId: nil, email: nil, name: nil,
+            expiresAt: expiresAt, method: "pin", token: nil
+        )
+    }
+
+    /// The sealed parts of a PIN-protected grant, `nil` unless it is one.
+    var pinSealed: OfflinePinCipher.Sealed? {
+        guard isPinWrapped, let pin, let ivB64, let ciphertextB64 else { return nil }
+        return OfflinePinCipher.Sealed(
+            saltB64: pin.saltB64, iterations: pin.iterations,
+            wrappedDekIvB64: pin.wrappedDek.ivB64, wrappedDekCtB64: pin.wrappedDek.ctB64,
+            ivB64: ivB64, ciphertextB64: ciphertextB64
+        )
+    }
+}
+
+/// What a read of the stored offline grant found.
+enum OfflineGrantLookup: Sendable {
+    case found(OfflineGrant)
+    case absent
+    case unreadable
+}
+
+/// The content of the last-user slot, as stored: an active record names the
+/// last user who signed in and when they were last online; an ended marker
+/// says that user's session ended (`cause` is `logout`, `rejected` for a
+/// refresh the server answered 401, or `cleared` for a token the app cleared).
+/// Times are milliseconds since the epoch, as in the JS client.
+struct LastUserRecord: Codable, Sendable, Equatable {
+    var version: Int
+    var ended: Bool?
+    var userId: String?
+    var email: String?
+    var name: String?
+    var lastOnlineAt: Double?
+    var endedAt: Double?
+    var cause: String?
+
+    static func active(userId: String, email: String? = nil, name: String? = nil, lastOnlineAt: Date = Date()) -> LastUserRecord {
+        LastUserRecord(
+            version: 1, ended: nil, userId: userId, email: email, name: name,
+            lastOnlineAt: (lastOnlineAt.timeIntervalSince1970 * 1000).rounded(), endedAt: nil, cause: nil
+        )
+    }
+
+    static func endedMarker(userId: String?, cause: String, at date: Date = Date()) -> LastUserRecord {
+        LastUserRecord(
+            version: 1, ended: true, userId: userId, email: nil, name: nil,
+            lastOnlineAt: nil, endedAt: (date.timeIntervalSince1970 * 1000).rounded(), cause: cause
+        )
+    }
+}
+
+/// What the last-user slot holds.
+enum LastUserSlot: Sendable, Equatable {
+    case absent
+    case active(LastUserRecord)
+    case ended(LastUserRecord)
+    case unreadable
+
+    init(_ record: LastUserRecord) {
+        if record.ended == true {
+            self = .ended(record)
+        } else if let userId = record.userId, !userId.isEmpty, record.lastOnlineAt != nil {
+            self = .active(record)
+        } else {
+            self = .unreadable
+        }
+    }
 }
 
 public struct PersistedJwtRecord: Codable, Sendable {

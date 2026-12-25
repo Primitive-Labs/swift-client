@@ -246,14 +246,14 @@ final class RoleSurfacesHermeticTests: XCTestCase {
         let typed = Self.declarations(in: api, matching: #"public func \w+\(groupType:"#)
         XCTAssertEqual(typed.count, 10, "expected the ten typed-label group methods")
         for (decl, attributes) in typed + Self.declarations(in: api, matching: #"public func create\("#) {
-            XCTAssertTrue(Self.isDeprecatedFor4718(attributes), "\(decl) is not deprecated naming #4718")
+            XCTAssertTrue(Self.isDeprecatedFor7034(attributes), "\(decl) is not deprecated naming #7034")
         }
         let types = try ClientSourceText.code("Types/GroupsTypes.swift")
         for pattern in [#"public struct CreateGroupParams\b"#, #"public var type: String\?"#] {
             let found = Self.declarations(in: types, matching: pattern)
             XCTAssertEqual(found.count, 1, "\(pattern) not declared once")
             for (decl, attributes) in found {
-                XCTAssertTrue(Self.isDeprecatedFor4718(attributes), "\(decl) is not deprecated naming #4718")
+                XCTAssertTrue(Self.isDeprecatedFor7034(attributes), "\(decl) is not deprecated naming #7034")
             }
         }
     }
@@ -298,11 +298,11 @@ final class RoleSurfacesHermeticTests: XCTestCase {
         let code = try ClientSourceText.code("API/DocumentsAPI.swift")
         let typed = Self.declarations(in: code, matching: #"public func revokeGroupPermission\(\s*documentId: String,\s*groupType:"#)
         XCTAssertEqual(typed.count, 1)
-        XCTAssertTrue(typed.allSatisfy { Self.isDeprecatedFor4718($0.attributes) })
+        XCTAssertTrue(typed.allSatisfy { Self.isDeprecatedFor7034($0.attributes) })
         let types = try ClientSourceText.code("Types/DocumentTypes.swift")
         let oldInit = Self.declarations(in: types, matching: #"public init\(groupType: String, groupId: String, permission: String\)"#)
         XCTAssertEqual(oldInit.count, 1)
-        XCTAssertTrue(oldInit.allSatisfy { Self.isDeprecatedFor4718($0.attributes) })
+        XCTAssertTrue(oldInit.allSatisfy { Self.isDeprecatedFor7034($0.attributes) })
     }
 
     // MARK: - Behavior 29: the type-config namespaces are gone
@@ -336,7 +336,7 @@ final class RoleSurfacesHermeticTests: XCTestCase {
     // MARK: - Behavior 30: every marker names the removal issue
 
     /// Every deprecation attribute in the group, collection and document
-    /// client files names #4718, the issue that removes the compatibility
+    /// client files names #7034, the issue that removes the compatibility
     /// surface. The floor keeps the scan from passing on files that declare
     /// no deprecation at all. A whole-family deprecation (#5356) names its
     /// family and successor instead, ending with `(api-surface-stability)`;
@@ -351,7 +351,7 @@ final class RoleSurfacesHermeticTests: XCTestCase {
             for line in lines where line.contains("@available(*, deprecated")
                 && !line.contains("(api-surface-stability)\")") {
                 markers.append(line.trimmingCharacters(in: .whitespaces))
-                XCTAssertTrue(line.contains("#4718"), "\(file): \(line.trimmingCharacters(in: .whitespaces)) does not name #4718")
+                XCTAssertTrue(line.contains("#7034"), "\(file): \(line.trimmingCharacters(in: .whitespaces)) does not name #7034")
             }
         }
         XCTAssertGreaterThanOrEqual(markers.count, 40, "expected the group, collection and document deprecations")
@@ -391,7 +391,7 @@ final class RoleSurfacesHermeticTests: XCTestCase {
         return found
     }
 
-    static func isDeprecatedFor4718(_ attributes: String) -> Bool {
-        attributes.contains("@available(*, deprecated") && attributes.contains("#4718")
+    static func isDeprecatedFor7034(_ attributes: String) -> Bool {
+        attributes.contains("@available(*, deprecated") && attributes.contains("#7034")
     }
 }

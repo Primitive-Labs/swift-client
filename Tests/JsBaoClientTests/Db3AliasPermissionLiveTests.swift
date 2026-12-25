@@ -5,12 +5,11 @@ import XCTest
 /// `permission` against the dev server, the Swift twin of the JS client's
 /// #5022 suite.
 ///
-/// - 8: an app owner's own `reader` create is resident at `reader`: before a
-///   subscribe a save is refused on the device and nothing is sent; after one
-///   it is still refused and nothing lands.
-/// - 9: an app owner's `reader` create for a member is the member's: the
-///   owner's device adopts nothing, and the member reads rows the owner seeds
-///   once granted `read-write`, and cannot write.
+/// - 8: the app's first user is refused a `reader` create of their own (no app
+///   user has app authority, #6968); a holder at `reader`, set up by the
+///   console, is refused a save after a subscribe and nothing lands.
+/// - 9: an app user's `reader` create for another member is refused; a member
+///   who holds `reader` reads the seeded rows and cannot write.
 /// - 10: a member's `reader` create is refused 403 and creates nothing.
 /// - 11: a member's default create is adopted as owner and writable.
 /// - 12: an unknown level is 400 (a raw request; the Swift enum has no such case).
@@ -47,7 +46,7 @@ final class Db3AliasPermissionLiveTests: XCTestCase {
     private func pushType() async throws -> String {
         let name = "swift-inbox-\(UUID().uuidString.prefix(6).lowercased())"
         _ = try await ctx.appRequest(
-            method: "PUT", appId: live.app.appId, path: "/db3-types/\(name)", body: ["schema": Self.schema], jwt: live.app.ownerJWT
+            method: "PUT", appId: live.app.appId, path: "/db3-types/\(name)", body: ["schema": Self.schema], jwt: live.app.consoleJWT
         )
         return name
     }
@@ -66,6 +65,16 @@ final class Db3AliasPermissionLiveTests: XCTestCase {
             return words.count > 1 && words[0] == "HTTP" ? Int(words[1]) : -1
         } catch {
             return -1
+        }
+    }
+
+    /// The HTTP status an alias create was refused with (`nil` when it answered).
+    private func createStatus(_ client: JsBaoClient, _ options: Db3GetOrCreateWithAliasOptions) async -> Int? {
+        do {
+            _ = try await client.db3.getOrCreateWithAlias(options)
+            return nil
+        } catch {
+            return (error as? HttpError)?.status ?? -1
         }
     }
 
@@ -93,82 +102,91 @@ final class Db3AliasPermissionLiveTests: XCTestCase {
         return refusals.value[0].error.code.rawValue
     }
 
+    /// A db3 `member` holds only a `reader` row on, as the console sets one up:
+    /// held for the member, its owner row removed, then the row granted.
+    private func readerDb3(for member: TestUser, title: String, type: String) async throws -> String {
+        let console = live.app.consoleJWT
+        let made = try await ctx.appRequest(
+            method: "POST", appId: live.app.appId, path: "/db3",
+            body: ["title": title, "type": type, "custodian": "user:\(member.userId)"], jwt: console
+        )
+        let db3Id = try XCTUnwrap(made["id"] as? String)
+        _ = try await ctx.appRequest(
+            method: "PUT", appId: live.app.appId, path: "/db3/\(db3Id)/owner-row", body: ["present": false], jwt: console
+        )
+        _ = try await ctx.appRequest(
+            method: "PUT", appId: live.app.appId, path: "/db3/\(db3Id)/permissions",
+            body: ["userId": member.userId, "permission": "reader"], jwt: console
+        )
+        return db3Id
+    }
+
     // MARK: - Behavior 8
 
-    func testAnOwnersOwnReaderCreateRefusesASaveOnTheDeviceAndAfterASubscribe() async throws {
+    /// No app user has app authority (#6968), so the first user's own reader
+    /// create is refused; the reader-only holder is one the console sets up.
+    func testAReaderOnlyHolderIsRefusedASaveAfterASubscribeAndTheFirstUsersOwnReaderCreateIsRefused() async throws {
         let type = try await pushType()
         let owner = try await live.client("owner", models: [Self.note])
-        let result = try await owner.db3.getOrCreateWithAlias(Db3GetOrCreateWithAliasOptions(
+        let refusedCreate = await createStatus(owner, Db3GetOrCreateWithAliasOptions(
             alias: AliasRef(scope: .user, aliasKey: aliasKey("own-reader")), title: "Read-only for me", type: type, permission: .reader
         ))
-        XCTAssertTrue(result.created)
-        XCTAssertEqual(result.db3?.custodian, "user:\(live.app.ownerUserId)")
-        let db3Id = result.id
-        let state = try await owner.db3.state(db3Id)
-        XCTAssertTrue(state.resident)
-        XCTAssertFalse(state.subscribed)
-        XCTAssertEqual(state.permission, .reader)
+        XCTAssertEqual(refusedCreate, 403)
+        let stored = try await owner.db3.stored()
+        XCTAssertEqual(stored, [], "the refused create leaves nothing on the device")
+
+        let holder = try await ctx.createTestUser(appId: live.app.appId)
+        let db3Id = try await readerDb3(for: holder, title: "Read-only for me", type: type)
+        let client = try await live.client("holder", models: [Self.note], token: holder.jwt)
+        let read = try await client.db3.get(db3Id)
+        XCTAssertEqual(read.permission, .reader)
+        let handle = try client.db3.subscribe(db3Id)
+        try await handle.ready()
+        let subscribed = try await client.db3.state(db3Id)
+        XCTAssertEqual(subscribed.permission, .reader)
 
         let frames = LockedBox<[String]>([])
-        owner.recordLogFrameSentForTest = { text in
+        client.recordLogFrameSentForTest = { text in
             guard let frame = RecordLogJSON.parse(text)?.objectValue, frame["documentId"]?.stringValue == db3Id,
                   let kind = frame["type"]?.stringValue, kind.hasPrefix("record.") else { return }
             frames.withValue { $0.append(kind) }
         }
         XCTAssertThrowsError(
-            try owner.codegen.save(Self.note, id: RecordLogLiveApp.ulid(), values: ["title": .string("mine?")], in: db3Id)
+            try client.codegen.save(Self.note, id: RecordLogLiveApp.ulid(), values: ["title": .string("mine?")], in: db3Id)
         ) { error in
             XCTAssertEqual((error as? JsBaoError)?.code, .writeAccessDenied)
         }
-        try await Task.sleep(nanoseconds: 300_000_000)
-        XCTAssertEqual(frames.value, [], "no record frame for a refused save")
-        owner.recordLogFrameSentForTest = nil
-        let pending = try await owner.db3.state(db3Id).pendingWrites
-        XCTAssertEqual(pending, 0)
-        let read = try await owner.db3.get(db3Id)
-        XCTAssertEqual(read.permission, .reader)
-        let roomBefore = try await roomTitles(db3Id, jwt: live.app.ownerJWT)
-        XCTAssertEqual(roomBefore, [])
-
-        let handle = try owner.db3.subscribe(db3Id)
-        try await handle.ready()
-        let after = try await refusedSave(owner, db3Id)
-        XCTAssertTrue(["ACCESS_DENIED", "WRITE_ACCESS_DENIED"].contains(after), after)
-        let subscribed = try await owner.db3.state(db3Id)
-        XCTAssertEqual(subscribed.permission, .reader)
         try await Task.sleep(nanoseconds: 500_000_000)
-        let roomAfter = try await roomTitles(db3Id, jwt: live.app.ownerJWT)
-        XCTAssertEqual(roomAfter, [])
+        XCTAssertEqual(frames.value, [], "no record frame for a refused save")
+        client.recordLogFrameSentForTest = nil
+        let pending = try await client.db3.state(db3Id).pendingWrites
+        XCTAssertEqual(pending, 0)
+        let room = try await roomTitles(db3Id, jwt: holder.jwt)
+        XCTAssertEqual(room, [])
         handle.dispose()
     }
 
     // MARK: - Behavior 9
 
-    func testAnOwnersReaderCreateForAMemberIsTheMembersAndTheOwnersDeviceAdoptsNothing() async throws {
+    func testAnAppUsersReaderCreateForAMemberIsRefusedAndAReaderReadsButCannotWrite() async throws {
         let type = try await pushType()
         let member = try await ctx.createTestUser(appId: live.app.appId)
         let owner = try await live.client("owner", models: [Self.note])
-        let result = try await owner.db3.getOrCreateWithAlias(Db3GetOrCreateWithAliasOptions(
+        let refusedCreate = await createStatus(owner, Db3GetOrCreateWithAliasOptions(
             alias: AliasRef(scope: .user, aliasKey: aliasKey("member-inbox"), userId: member.userId),
             title: "Member's inbox", type: type, permission: .reader
         ))
-        XCTAssertTrue(result.created)
-        let created = try XCTUnwrap(result.db3)
-        XCTAssertEqual(created.custodian, "user:\(member.userId)")
-        XCTAssertEqual(created.createdBy, member.userId)
-        let db3Id = result.id
+        XCTAssertEqual(refusedCreate, 403)
         let stored = try await owner.db3.stored()
-        XCTAssertFalse(stored.map(\.id).contains(db3Id), "the owner's device does not keep it")
-        let ownerState = try await owner.db3.state(db3Id)
-        XCTAssertFalse(ownerState.resident)
+        XCTAssertEqual(stored, [], "the first user's device keeps nothing")
 
-        // The owner holds no grant on the member's synced db3 until they take one.
+        // The first user holds no grant on the member's db3; the console, which writes any db3, seeds it.
+        let db3Id = try await readerDb3(for: member, title: "Member's inbox", type: type)
         let seed: [String: Any] = ["id": RecordLogLiveApp.ulid(), "data": ["title": "seeded"]]
         let refused = await rawStatus("POST", "/db3/\(db3Id)/records/Note", seed, jwt: live.app.ownerJWT)
         XCTAssertEqual(refused, 403)
-        _ = try await owner.db3.permissions(db3Id).set(UpdatePermissionsData(userId: live.app.ownerUserId, permission: "read-write"))
-        let seeded = await rawStatus("POST", "/db3/\(db3Id)/records/Note", seed, jwt: live.app.ownerJWT)
-        XCTAssertNil(seeded, "seeded once granted read-write")
+        let seeded = await rawStatus("POST", "/db3/\(db3Id)/records/Note", seed, jwt: live.app.consoleJWT)
+        XCTAssertNil(seeded, "seeded as the console")
 
         let reader = try await live.client("member", models: [Self.note], token: member.jwt)
         let read = try await reader.db3.get(db3Id)
@@ -181,7 +199,7 @@ final class Db3AliasPermissionLiveTests: XCTestCase {
         let outcome = try await refusedSave(reader, db3Id)
         XCTAssertTrue(["ACCESS_DENIED", "WRITE_ACCESS_DENIED"].contains(outcome), outcome)
         try await Task.sleep(nanoseconds: 500_000_000)
-        let room = try await roomTitles(db3Id, jwt: live.app.ownerJWT)
+        let room = try await roomTitles(db3Id, jwt: member.jwt)
         XCTAssertEqual(room, ["seeded"], "nothing the member wrote landed")
         handle.dispose()
     }

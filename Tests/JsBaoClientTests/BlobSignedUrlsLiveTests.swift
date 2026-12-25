@@ -30,8 +30,9 @@ final class BlobSignedUrlsLiveTests: XCTestCase {
     private static let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")!
     private static let html = Data("<html><script>alert(1)</script></html>".utf8)
 
-    private func bucket(_ client: JsBaoClient, _ preset: BlobBucketPreset) async throws -> BlobBucketInfo {
-        try await client.blobBuckets.createBucket(params: CreateBlobBucketParams(
+    /// A bucket the console creates: no app user manages buckets (#6968).
+    private func bucket(_ preset: BlobBucketPreset) async throws -> BlobBucketInfo {
+        try await live.console().blobBuckets.createBucket(params: CreateBlobBucketParams(
             bucketKey: "swift6250-\(ULID.generate().lowercased())", name: "Swift 6250", ttlTier: .permanent, preset: preset
         ))
     }
@@ -88,7 +89,7 @@ final class BlobSignedUrlsLiveTests: XCTestCase {
 
     func testBucketMintAnswersInInputOrderAndEachUrlDownloadsWithNoToken() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .authenticated)
+        let info = try await bucket(.authenticated)
         let stored = owner.blobBuckets.blobs(info.bucketId)
         let a = try await stored.upload(data: Data("swift bucket a".utf8), options: BucketBlobUploadOptions(contentType: "text/plain"))
         let b = try await stored.upload(data: Data("swift bucket b".utf8), options: BucketBlobUploadOptions(contentType: "text/plain"))
@@ -154,7 +155,7 @@ final class BlobSignedUrlsLiveTests: XCTestCase {
 
     func testExpiryAndDispositionAreSentAndHonouredOnBothContexts() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .authenticated)
+        let info = try await bucket(.authenticated)
         let bucketPng = try await owner.blobBuckets.blobs(info.bucketId).upload(data: Self.png, options: BucketBlobUploadOptions(contentType: "image/png"))
         let bucketHtml = try await owner.blobBuckets.blobs(info.bucketId).upload(data: Self.html, options: BucketBlobUploadOptions(contentType: "text/html"))
         let db3Id = try await createdOnServer(owner, title: "Signed options").id
@@ -204,7 +205,7 @@ final class BlobSignedUrlsLiveTests: XCTestCase {
 
     func testARefusalThrowsTheServersStatusAndCode() async throws {
         let owner = try await live.client("owner", models: [])
-        let personal = try await bucket(owner, .personalUploads)
+        let personal = try await bucket(.personalUploads)
         let (_, first) = try await member()
         let theirs = try await first.blobBuckets.blobs(personal.bucketId).upload(data: Data("theirs".utf8))
         let (_, second) = try await member()
@@ -236,7 +237,7 @@ final class BlobSignedUrlsLiveTests: XCTestCase {
 
     func testASignedFetchLeavesNoLocalCopyAndAReadStillUsesTheAuthenticatedDownload() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .authenticated)
+        let info = try await bucket(.authenticated)
         let bucketBlob = try await owner.blobBuckets.blobs(info.bucketId).upload(
             data: Data("bucket signed read".utf8), options: BucketBlobUploadOptions(contentType: "text/plain", retainLocal: false)
         )
@@ -282,7 +283,7 @@ final class BlobSignedUrlsLiveTests: XCTestCase {
 
     func testOfflineTheMintThrowsAndQueuesNothing() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .authenticated)
+        let info = try await bucket(.authenticated)
         let db3Id = try await createdOnServer(owner, title: "Offline").id
         let (bucketContext, bucketTransport) = bucketBlobs(owner, info.bucketId)
         let (db3Context, db3Transport) = db3Blobs(owner, db3Id)
@@ -306,7 +307,7 @@ final class BlobSignedUrlsLiveTests: XCTestCase {
 
     func testAnEmptyListAndARepeatedIdOnBothKinds() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .authenticated)
+        let info = try await bucket(.authenticated)
         let a = try await owner.blobBuckets.blobs(info.bucketId).upload(data: Data("dup a".utf8))
         let b = try await owner.blobBuckets.blobs(info.bucketId).upload(data: Data("dup b".utf8))
         let db3Id = try await createdOnServer(owner, title: "Edges").id
@@ -331,7 +332,7 @@ final class BlobSignedUrlsLiveTests: XCTestCase {
 
     func testABucketByKeyOrIdMintsAndAnOddStringIsSentEncoded() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .authenticated)
+        let info = try await bucket(.authenticated)
         let blob = try await owner.blobBuckets.blobs(info.bucketId).upload(data: Data("by key or id".utf8))
         for name in [info.bucketKey, info.bucketId] {
             let (context, _) = bucketBlobs(owner, name)
@@ -352,7 +353,7 @@ final class BlobSignedUrlsLiveTests: XCTestCase {
 
     func testNoLoggedLineHoldsAMintedUrlOrToken() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .authenticated)
+        let info = try await bucket(.authenticated)
         let blob = try await owner.blobBuckets.blobs(info.bucketId).upload(data: Data("logged?".utf8))
         let db3Id = try await createdOnServer(owner, title: "Logs").id
         let db3Blob = try await owner.db3.blobs(db3Id).upload(data: Data("logged db3?".utf8))

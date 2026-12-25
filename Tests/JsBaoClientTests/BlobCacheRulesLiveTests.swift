@@ -27,8 +27,9 @@ final class BlobCacheRulesLiveTests: XCTestCase {
         await ctx?.cleanup()
     }
 
-    private func bucket(_ client: JsBaoClient, _ preset: BlobBucketPreset) async throws -> BlobBucketInfo {
-        try await client.blobBuckets.createBucket(params: CreateBlobBucketParams(
+    /// A bucket the console creates: no app user manages buckets (#6968).
+    private func bucket(_ preset: BlobBucketPreset) async throws -> BlobBucketInfo {
+        try await live.console().blobBuckets.createBucket(params: CreateBlobBucketParams(
             bucketKey: "swift6247c-\(ULID.generate().lowercased())", name: "Swift 6247 cache", ttlTier: .permanent, preset: preset
         ))
     }
@@ -45,7 +46,7 @@ final class BlobCacheRulesLiveTests: XCTestCase {
 
     func testStaleBucketCopiesAreRemovedWhenAccessEndsAndKeptWhenUnchanged() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .authenticated)
+        let info = try await bucket(.authenticated)
         let user = try await ctx.createTestUser(appId: live.app.appId)
         let member = try await live.client("member", models: [], token: user.jwt)
         let blobs = member.blobBuckets.blobs(info.bucketKey)
@@ -78,7 +79,7 @@ final class BlobCacheRulesLiveTests: XCTestCase {
         XCTAssertEqual(notFound.0, 404)
 
         // The bucket switched to admin-only: 403 removes the copy.
-        _ = try await owner.blobBuckets.updateBucket(bucketIdOrKey: info.bucketId, params: UpdateBlobBucketParams(preset: .adminOnly))
+        _ = try await live.console().blobBuckets.updateBucket(bucketIdOrKey: info.bucketId, params: UpdateBlobBucketParams(preset: .adminOnly))
         let refused = await db3BlobRefusal { _ = try await blobs.read(blobId: revoked.blobId) }
         XCTAssertEqual(refused.0, 403)
 
@@ -135,7 +136,7 @@ final class BlobCacheRulesLiveTests: XCTestCase {
 
     func testABlobStoredAgainWithOtherBytesIsReadAsTheNewBytes() async throws {
         let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .authenticated)
+        let info = try await bucket(.authenticated)
         let user = try await ctx.createTestUser(appId: live.app.appId)
         let device = try await live.client("device", models: [], token: user.jwt)
         let blobs = device.blobBuckets.blobs(info.bucketKey)
@@ -166,9 +167,8 @@ final class BlobCacheRulesLiveTests: XCTestCase {
     // MARK: - E9
 
     func testASignedOutCopyIsNotServedAfterASignIn() async throws {
-        let owner = try await live.client("owner", models: [])
-        let info = try await bucket(owner, .publicAccess)
-        let stored = try await owner.blobBuckets.blobs(info.bucketId).upload(data: Data("public".utf8))
+        let info = try await bucket(.publicAccess)
+        let stored = try await live.console().blobBuckets.blobs(info.bucketId).upload(data: Data("public".utf8))
         let signedOut = JsBaoClient(options: JsBaoClientOptions(
             apiUrl: TestConfig.httpUrl, wsUrl: TestConfig.wsUrl, appId: live.app.appId, token: nil, offline: false,
             globalAdminAppId: TestConfig.globalAdminAppId, wsHeaders: ["X-Global-Admin-App-Id": TestConfig.globalAdminAppId],

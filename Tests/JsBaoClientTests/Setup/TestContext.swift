@@ -2,11 +2,24 @@ import CryptoKit
 import Foundation
 @testable import JsBaoClient
 
+/// A test app and the two tokens that work it (#6968).
+///
+/// `ownerJWT` is the app's first user, an ordinary member: no app user has
+/// app authority, so it gets what grants and rules allow. `consoleJWT` is the
+/// console token that operates the app (settings, db3 types, buckets, a db3's
+/// sync, app and public access, another user's alias or access), as the JS
+/// fixture's `consoleJWT`.
 struct TestApp {
     let appId: String
     let name: String
     let ownerUserId: String
     let ownerJWT: String
+    let consoleJWT: String
+
+    /// Who the server records for a console write on an app route (a grant's
+    /// `grantedBy`, `publicAccessUpdatedBy`): the app's system id, since a
+    /// console admin is no app user.
+    var consoleActorId: String { "sys:\(appId)" }
 }
 
 struct TestUser {
@@ -124,8 +137,7 @@ final class TestContext: @unchecked Sendable {
 
         // Create app via admin API.
         // Use the super-admin's own email as initialAdminEmail — the admin API
-        // requires this to reference an existing admin user. The super-admin
-        // becomes the app owner automatically.
+        // requires this to reference an existing admin user.
         let appResult = try await adminPost("/admin/api/apps", body: [
             "name": uniqueName,
             "mode": "public",
@@ -139,23 +151,28 @@ final class TestContext: @unchecked Sendable {
 
         createdAppsBox.withValue { $0.append(appId) }
 
-        // The create-app response includes "createdBy" which is the userId of
-        // the owner that was auto-created for the initialAdminEmail.
-        guard let ownerUserId = appResult["createdBy"] as? String else {
-            throw TestSetupError("Failed to create app: missing createdBy in response \(appResult)")
-        }
-
-        // Mint a test JWT for the owner
-        let ownerJWT = try await mintTestJwt(appId: appId, userId: ownerUserId, role: "owner")
+        // A console admin is never an app user, so creating the app leaves it
+        // with no app users. The app's first user is added as a member: app
+        // roles are removed, and the server refuses an `owner` or `admin` role
+        // with `APP_ROLES_REMOVED`. Operator work goes through `consoleJWT`.
+        let owner = try await createTestUser(
+            appId: appId,
+            email: "swift-owner-\(UUID().uuidString.prefix(8))@test.local",
+            name: "\(uniqueName) Owner"
+        )
 
         return TestApp(
             appId: appId,
             name: uniqueName,
-            ownerUserId: ownerUserId,
-            ownerJWT: ownerJWT
+            ownerUserId: owner.userId,
+            ownerJWT: owner.jwt,
+            consoleJWT: superuserJWT
         )
     }
 
+    /// Adds a user to the app and mints their token. `member` is the only role
+    /// the server grants; any other is refused `APP_ROLES_REMOVED` (#6968).
+    /// Operator work uses the app's `consoleJWT`, not a user.
     func createTestUser(appId: String, role: String = "member", email: String? = nil, name: String? = nil) async throws -> TestUser {
         let userEmail = email ?? "swift-user-\(UUID().uuidString.prefix(8))@test.local"
         let userName = name ?? "Swift Test User"
@@ -212,11 +229,11 @@ final class TestContext: @unchecked Sendable {
         return userId
     }
 
-    /// Update app settings via `PUT /app/{appId}/api/settings` (owner JWT).
-    /// Used by the passkey tests to flip `passkeyEnabled` / RP config the
-    /// same way the JS suite does (tests/api/http/app-passkeys.test.ts).
-    func updateAppSettings(appId: String, updates: [String: Any], jwt: String) async throws {
-        _ = try await appRequest(method: "PUT", appId: appId, path: "/settings", body: updates, jwt: jwt)
+    /// Update app settings via `PUT /app/{appId}/api/settings`, as the test
+    /// superuser. `jwt` is not sent: callers pass the app's first user's
+    /// token, and an app user is a member, who cannot change settings.
+    func updateAppSettings(appId: String, updates: [String: Any], jwt _: String) async throws {
+        try await updateAppSettings(appId: appId, body: updates)
     }
 
     // MARK: - Document Operations
@@ -605,11 +622,9 @@ final class TestContext: @unchecked Sendable {
     /// refused, so live suites make their groups here: the Swift twin of
     /// `tests/helpers/create-group-4735.ts`.
     ///
-    /// `custodian` defaults to `user:<ownerUserId>`, the app owner who was the
-    /// caller of the session creates this replaces. A suite whose subject is
-    /// the role table passes an ordinary member instead, because the app
-    /// owner's session holds app authority and is admitted before the role
-    /// table is read. `initialMembers` are `(userId, role)` pairs, `role`
+    /// `custodian` defaults to `user:<ownerUserId>`, the app's first
+    /// user, who was the caller of the session creates this replaces.
+    /// `initialMembers` are `(userId, role)` pairs, `role`
     /// `manager` or `member`. The server mints the group's id (#4917): read it
     /// from the returned `GroupInfo`.
     @discardableResult

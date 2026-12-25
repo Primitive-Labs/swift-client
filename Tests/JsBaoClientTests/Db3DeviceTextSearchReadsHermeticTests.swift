@@ -157,8 +157,11 @@ final class Db3DeviceTextSearchReadsHermeticTests: XCTestCase {
                       "\(trace.viewReads)")
         trace.clear()
         _ = try store.countView("Note", ["$search": "night"])
-        XCTAssertTrue(trace.viewReads.contains { $0.contains("record_log_view.rowid IN (SELECT rowid FROM \"\(table)\" WHERE \"\(table)\" MATCH ?)") },
-                      "\(trace.viewReads)")
+        // A count joins the matches as a page does, the matches leading (#7150).
+        XCTAssertTrue(trace.viewReads.contains {
+            $0.hasPrefix("SELECT COUNT(*) AS n FROM (SELECT rowid, -bm25(\"\(table)\"")
+                && $0.contains("FROM \"\(table)\" WHERE \"\(table)\" MATCH ?) AS _search CROSS JOIN record_log_view ON _search.rowid = record_log_view.rowid")
+        }, "\(trace.viewReads)")
         // The rest of the filter applies by AND.
         XCTAssertEqual(try ids(search(store, "night", filter: ["kind": "a"])).sorted(), night.filter { kinds[$0] == "a" })
     }

@@ -115,7 +115,7 @@ final class LargeUpdateTests: XCTestCase {
 
         // Verify client2 received all 3 large updates
         let map2: YMap<String> = doc2.getOrCreateMap(named: "seqData")
-        try await eventually(timeout: 15, description: "client2 receives all sequential large updates") {
+        try await eventually(timeout: 45, description: "client2 receives all sequential large updates") {
             for i in 0..<3 {
                 guard map2.containsKey("large_\(i)") else { return false }
                 let val: String? = map2["large_\(i)"]
@@ -243,7 +243,7 @@ final class LargeUpdateTests: XCTestCase {
 
         // Client 2 should see exact same content
         let map2: YMap<String> = doc2.getOrCreateMap(named: "document")
-        try await eventually(timeout: 15, description: "client2 receives and matches large content") {
+        try await eventually(timeout: 45, description: "client2 receives and matches large content") {
             guard map2.containsKey("content") else { return false }
             let val: String? = map2["content"]
             return val == largeContent
@@ -256,8 +256,10 @@ final class LargeUpdateTests: XCTestCase {
         }
         try await delay(5)
 
-        // Client 1 should see it
-        try await eventually(timeout: 15, description: "client1 receives client2's large update") {
+        // Client 1 should see it. A large update goes through blob storage,
+        // which can take well over 15 s on a dev server that has served the
+        // whole Swift suite; the wait is generous, the content check exact.
+        try await eventually(timeout: 45, description: "client1 receives client2's large update") {
             guard map1.containsKey("content2") else { return false }
             let val: String? = map1["content2"]
             return val == largeContent2

@@ -43,7 +43,12 @@ final class RecordLogLiveTests: XCTestCase {
     override func tearDown() async throws {
         for client in clients { await client.destroy() }
         clients = []
-        try? FileManager.default.removeItem(atPath: directory)
+        // setUp may throw before `directory` is assigned (the dev server is
+        // not reachable). A nil read here would trap and take the whole
+        // xctest process, and every class after this one, down with it.
+        if let directory: String = directory {
+            try? FileManager.default.removeItem(atPath: directory)
+        }
         await ctx?.cleanup()
     }
 
@@ -298,8 +303,9 @@ final class RecordLogLiveTests: XCTestCase {
         XCTAssertEqual(refusals.value.count, 1)
         XCTAssertEqual(refusals.value.first?.error.code, .documentStorePurged)
         XCTAssertEqual(refusals.value.first?.writes?.map(\.recordId), ["lost"])
-        let provider = await client.offlineStore.getStorageProvider()
-        let host = try XCTUnwrap(provider as? any Format2SqlHost)
+        // The signed-in user's own record-log store (#7212).
+        let found = await client.db3Host()
+        let host = try XCTUnwrap(found)
         try host.withConnection { connection in
             for table in RecordLogSchema.clientTables {
                 let n = try connection.query("SELECT COUNT(*) AS n FROM \(table) WHERE doc_id = ?", [.text(documentId)]).first?["n"].intValue

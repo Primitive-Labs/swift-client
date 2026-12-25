@@ -68,7 +68,8 @@ public struct ResolvedBackend: Sendable, Equatable {
             analyticsAutoEvents: options.analyticsAutoEvents,
             deviceIndexes: options.deviceIndexes,
             appVersion: options.appVersion,
-            platform: options.platform
+            platform: options.platform,
+            performanceReporting: options.performanceReporting
         )
     }
 

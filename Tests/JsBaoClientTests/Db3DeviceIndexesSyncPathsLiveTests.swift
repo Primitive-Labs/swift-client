@@ -68,7 +68,8 @@ final class Db3DeviceIndexesSyncPathsLiveTests: XCTestCase {
     }
 
     func testTheDeviceIndexesEqualARebuildAfterEverySyncPath() async throws {
-        let x = try await live.client("x", models: [Self.note])
+        // Step 3's pending create is handed back past the floor, as `staleWrites: .refuse` keeps it (#6918).
+        let x = try await live.client("x", models: [Self.note], staleWrites: .refuse)
         let documentId = try await live.createDocument(x)
         try await live.open(x, documentId)
         _ = try await x.db3.indexes.register(documentId, Db3IndexRegistration(model: "Note", field: "title", kind: .text, on: .device))

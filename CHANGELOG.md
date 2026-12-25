@@ -20,6 +20,270 @@ true: the mirror has no tags. Corrected in #2367.)
 
 ## Unreleased
 
+### Added: PIN-protected offline grants and `unlockOffline(pinProvider:)`
+
+`enableOfflineAccess(options:)` with `allowPinFallback: true` (and
+`preferBiometric` false) and a `pinProvider` now stores a grant that only the
+user's PIN unlocks: the provider is asked once, before the grant is
+requested, and the grant is sealed under a key derived from the PIN, in the
+format the JavaScript client writes and reads. The Keychain item and the
+offline store's copy keep only `userId`, `appId`, `expiresAt` and `method` in
+clear. With no `pinProvider`, or one that answers an empty PIN, nothing is
+requested or stored and the result is `enabled: false` with reason
+`"pin_required"`.
+
+`JsBaoClient.unlockOffline(pinProvider:)` and `AuthAPI.unlockOffline(pinProvider:)`
+unlock such a grant with its PIN. A wrong or empty PIN returns `false` with
+`OfflineAuthFailedEvent` reason `"pin_incorrect"` and keeps the grant;
+`unlockOffline()` with no PIN returns `false` with `"pin_required"`. Other new
+reasons: `"invalid_grant"` (the stored grant cannot be read) and
+`"interrupted"` (a sign-out, a token or a change of the stored grant came
+while the PIN was asked). `renewOfflineGrantOnline(options:)` keeps the
+protection: without `allowPinFallback` and a `pinProvider` it returns `false`
+and keeps the stored PIN grant, and it does the same when the stored grant
+cannot be read from the Keychain. A `pin` grant stored by an earlier build
+without PIN protection is still refused with `"pin_unverified"`, and no
+offline launch unlocks a PIN grant. `OfflineGrant` gains optional `ivB64`,
+`ciphertextB64` and `pin` (`OfflineGrantPinParams`), and the public `AuthAPI`
+initializer an optional last `unlockOfflineWithPin` closure; existing code
+compiles unchanged.
+### Fixed: a blob upload logs `blob_upload_started`
+
+Each blob upload logs the `blob_upload_started` auto-event (feature `blobs`)
+once, when its first attempt begins, with `documentId`, `blobId`, `attempts`
+and `numBytes`, as the JavaScript client does. Before, only
+`blob_upload_succeeded` and `blob_upload_failed` were logged. Set
+`AnalyticsAutoEventsConfig.blobUploadsStart` to `false` to turn it off.
+
+### Fixed: upload and sync auto-events carry `attempts` and stay their user's
+
+`blob_upload_succeeded` and `blob_upload_failed` carry `attempts`, as the
+JavaScript client's do. These two and `sync_error` are dropped when another
+user signs in before the event is recorded; before, they could be logged as
+that user's.
+
+`BlobUploadCompletedEvent.attempts` counts the attempt that succeeded for an
+upload that was retried, as it already did for one that was not: an upload
+that failed once and then succeeded reports 2, not 1.
+### Changed: `session_end` is filed under the feature `session`
+
+The `session_end` analytics event the client logs for you has the feature
+`session`, as the JavaScript client's does and as `user_active_daily` and
+`user_returned` do. It was `_session`. Events already recorded keep the old
+name, so a query that covers both filters on the action alone:
+`primitive analytics events --where action=session_end`.
+
+### Breaking: `BlobBucketInfo.convertedFromRuleSet` is removed
+
+A bucket's info no longer has `convertedFromRuleSet`. A bucket's access is its
+stored `preset` alone. A response that still carries the key (an older server)
+decodes as before. Stop reading the property.
+
+### Added: an event that starts a turn
+
+`AgentSessionEvent` takes `startTurn`, `context`, `timezone` and `locale`
+(defaulted initializer parameters, sent only when set): with
+`startTurn: true` the agent takes its next turn with the event as its input,
+run as you, with no message sent. `AgentSessionEventResult` adds `turnId` and
+`queued`.
+
+### Changed: each user's databases live in a store of their own on the device
+
+Every user who signs in on a device now has a record-log store of their own,
+a file beside the app's storage file, as the JavaScript client keeps a store
+per user. Another user signing in opens their own store: the first user's
+databases and unsent writes stay on the device, hidden from the new user, and
+are sent when the first user signs in again (in the same process or after a
+relaunch). Before, the sign-in reset the store and those writes were lost.
+
+The store an earlier build kept in the app's file becomes the store of the
+user it names as its owner, once, the first time the client needs a store;
+nothing in it is reset or lost. A device-only database that an earlier
+build's user switch kept for another user goes to that user's store in the
+same step, so it stays theirs. `logout(wipeLocal: true)` deletes the
+signing-out user's store only, and `logout()` and `revokeOfflineGrant()` leave
+every store as before. With no user signed in or known offline there is no
+store: opening a database then throws `FORMAT2_STORAGE_UNAVAILABLE` (reason
+`no-user`).
+
+### Added: `swift-bao-codegen` reads a db3 type's `text_index`
+
+A db3 type file's `[models.<model>.text_index]` table is accepted and
+generates nothing: the generated models are the ones the file without it
+gives. A table js-bao's loader refuses (a field the model does not declare
+as a string, a cleared field, `id`, an unknown key, a bad `on`,
+`tokenizer`, `prefix` or `weights`, or a document schema with no `[type]`
+table) is refused, naming `[models.<model>.text_index]`.
+
+### Added: request timing and `performanceReporting`
+
+Every request to the app API, and every channel subscribe, upload-URL request
+and state-vector check the client waits on, emits `RequestTimingEvent`
+(`.requestTiming`): the method and route, `durationMs` until the response was
+handed to the client, `status` and `ok`, `serverMs` and `networkMs` from the
+response's `Server-Timing` total, the `cf-ray` `requestId`, and `slow` (over
+500 ms). A 401 that is refreshed and retried emits one event per attempt.
+
+`JsBaoClientOptions.performanceReporting` (`PerformanceReporting`, `.off` by
+default; `.on`, `true` or `.on(slowThresholdMs:sampleRate:)`) reports slow
+calls and a 1% sample of the rest to `POST analytics/client-timings`, at most
+once a minute, when the app enters the background, and on `disconnect()` and
+`destroy()`. A call is reported only under the signed-in user whose
+credentials it was sent with. An illegal threshold or sample rate stops
+construction; `PerformanceReporting.resolved()` throws `.invalidArgument` for
+it. With reporting off nothing is sent.
+### Breaking: `notifications.send(params:)` is removed
+
+`client.notifications.send(params:)` only worked for an app user holding the
+admin role, and no app user holds it any more. Send a notification from a
+server function with `ctx.api.notifications.send`. The server route is
+unchanged, `SendNotificationParams` and `NotificationSendResponse` are still
+public, and the inbox and push-device calls are unchanged.
+### Added: an offline launch resumes the last signed-in user
+
+A launch that cannot reach the server no longer starts signed out. The client
+remembers the last user who signed in on the device, with or without
+`persistJwtInStorage`, and a launch whose refresh fails on the network starts
+as that user with no token: `userId` is set, `isAuthenticated()` is true,
+`authState.offline` (and `AuthStateEvent.offline`) is true, and the user's
+storage and stored db3s are bound and readable. When the server is reachable
+again the client refreshes and continues as the same user with its local data
+and unsent writes. Only a refresh the server answers 401, or `logout()`, ends
+the identity; until the next sign-in no launch resumes that user or unlocks a
+stored grant by itself.
+
+The last user's stored offline grant is unlocked at such a launch when the new
+`JsBaoClientOptions.autoUnlockOfflineOnInit` is `true` (the default); with
+`false` the launch resumes from the last-user record alone, within 7 days of
+the user's last time online. Only the last signed-in user's grant is ever
+considered. The stored grant now keeps the server's signed `token`
+(`OfflineGrant.token`).
+
+### Changed: `AuthState.authenticated` and `isAuthenticated()` count an offline identity
+
+`AuthState.authenticated`, `AuthStateEvent.authenticated` and
+`isAuthenticated()` are true whenever a user is known, including a user known
+offline with no token (after `unlockOffline()` or an offline launch). Read
+`authState.offline` to tell that state from a sign-in with a token. Code that
+used `authenticated` to mean "holds a token" should read
+`client.auth.token != nil`. `unlockOffline()` now binds the user's storage
+(the blob upload queue included) and stored db3s before it returns, and the
+`.offline` mode it sets lasts only until reachability returns or a refresh
+succeeds, when the mode it replaced is put back. `offlineGrantStatus` reports
+a user resumed from the last-user record alone as no grant (`available` is
+whether a grant is stored, as `isOfflineGrantAvailable()` says), and
+`updateToken(nil)` ends an offline identity whatever `cause` it names.
+
+### Changed: `unlockOffline()` refuses a PIN-fallback grant and another user's grant
+
+A grant created with `allowPinFallback: true` is stored without PIN
+protection, and no PIN can be verified, so `unlockOffline()` now returns
+`false` for it with `OfflineAuthFailedEvent` reason `"pin_unverified"`, and an
+offline launch never unlocks it. While a token for one user is held, unlocking
+another user's grant returns `false` with reason `"user_mismatch"`. Neither
+refusal changes the identity, the mode or the stored grant. A grant stored by
+`enableOfflineAccess()` while nobody was signed in names no user, and neither
+`unlockOffline()` nor an offline launch unlocks it. A grant's `expiresAt` is
+now read with or without fractional seconds (the server writes milliseconds),
+so an expired grant is no longer unlocked; a grant with no `expiresAt`, or one
+that cannot be read, counts as expired (`OfflineAuthFailedEvent` reason
+`"expired"`).
+
+### Breaking: a database's link access is a share link
+
+`client.db3.permissions(id).setLinkAccess(_:)` on a database with link access
+off answers `link`, `<db3Id>.<key>`, and the database's id alone no longer
+admits a member. Hand out the link; a member calls `client.db3.useLink(_:)`,
+and the client then sends the key with every request for that database (its
+`client.db3` calls, `client.db3.blobs(_:)` and the index-model download) and
+every sync open, reconnects included. `client.db3.forgetLink(_:)` stops it; a
+refused open forgets the key, and so does signing out. `rotateLink()` replaces
+the link, `parseDb3Link(_:)` splits one, and `LinkAccessResult` gains `link`
+and `linkKeyed`. A link shared earlier keeps admitting by id until its owner
+rotates it.
+### Added: `AuthCode` cases for every server code an app receives
+
+`HttpError.authCode` and `AuthError.code` now return a typed case where they
+returned `nil`: `.emailNotVerified` (Sign in with Apple or Google refused
+because the provider reports the email as unverified), `.authUserDisabled`,
+`.rateLimited`, `.otpMaxAttempts`, `.otpNotEnabled`,
+`.googleSignInAttemptInvalid`, `.googleOAuthMisconfigured` and
+`.reservedEmailForAdmin`. A `switch` over `AuthCode` with no `default` must
+handle the new cases.
+
+### Fixed: `AgentSessionView` opens a session in a known-types build
+
+With `GeneratedModels.db3Types` registered from a build generated with
+`--known-types-only`, opening an agent session's view threw
+`.db3TypeUnknownToClient`, because no app can declare the type of a session's
+database. A session's database now opens in every build with no
+`allowUnknownType`, and listings no longer mark it `knownType == false`. A
+database of an app type the build does not declare is still refused.
+
+### Changed: no response model needs the deprecated group and collection fields
+
+No Swift property changes type. Each response model below decodes a response
+without its deprecated field, or with it `null`, and the property reads:
+
+| Property | When the field is absent |
+|---|---|
+| `CollectionInfo.collectionType` | `"default"` |
+| `CollectionInfo.permission` | the level for `role`, or `nil` with no `role` |
+| `GroupInfo.groupType`, `CollectionGroupMemberAdd.groupType` | `""` |
+| `permission` on `CollectionMemberEntry`, `DirectCollectionAdd`, `DeferredCollectionAdd`, `CollectionGroupMemberAdd` and `PendingCollectionInvitationEntry` | the level for `role`: `.reader` for viewer and contributor, `.readWrite` for editor, manager and owner |
+| `DirectCollectionAdd.addedBy`, `CollectionGroupMemberAdd.addedBy` | `""` |
+| `CollectionMemberEntry.addedBy`, `CollectionMemberEntry.groupType` | `nil` |
+
+`""` reads the same as a sent empty string, so read `role` and `groupId`
+rather than testing these properties.
+
+### Changed (breaking): writes refused for the offline window are sent again
+
+A db3 save the server refuses because the device was offline longer than
+the window (`DOCUMENT_OFFLINE_WINDOW_EXPIRED`, `DOCUMENT_EPOCH_FROZEN`) no
+longer reaches `db3:write-refused` or `document:write-refused`. The client
+sends it again, in order, checking that nobody changed what it writes since
+the device last synced, and the save's call returns once it applies. A save
+another client's change reaches goes to the resolver registered with
+`client.onStaleWriteConflict(_:)` (or `setStaleWriteResolver(_:)`), which
+answers `.mine(saveId)`, `.theirs(saveId)` or `.merged(saveId, records)`.
+With no resolver, the save's call throws `StaleWriteUnresolved` and the save
+waits in `client.staleWriteConflicts(documentId:)` until
+`client.resolveStaleWriteConflicts(documentId:_:)` answers it; `.theirs`
+makes the call throw `StaleWriteDiscarded`. Each record in conflict carries
+a `reason`: `changed`, `deleted`, `exists`, `unsupported` (the server is too
+old for the check, or the check is too large) or `ambiguous` (an increment
+that may have reached the server before the device went offline).
+
+An evict without `force` refuses while a db3 has saves in the conflict list
+or waiting behind one; signing out removes them.
+
+To keep the previous behavior, pass `staleWrites: .refuse` to
+`JsBaoClientOptions`: refused writes are handed back in `db3:write-refused`
+with their code, as before.
+
+### Added: `$notContains` in a db3's device queries; `$eqStrict` and point `$eq` in write conditions
+
+A db3 query this client answers from its own copy now takes `$notContains`
+(`f.tags.notContains("archived")`, or `["tags": ["$notContains": "archived"]]`)
+in `find`, `count`, typed queries and `explain`, as the server's queries do:
+it matches records whose set lacks the member, and records whose set is
+absent, `null` or cleared, but no record holding a value that isn't a set.
+It used to throw `Unsupported operator`.
+
+A write's `condition` now takes `["done": ["$eqStrict": false]]` (a boolean
+or a number, compared with its type, so `false` never matches `0`) and
+`["at": ["$eq": ["lat": 1, "lng": 2]]]` (a point, compared by `lat` and
+`lng`), as the JS client's do. In queries both answer as before: `$eqStrict`
+throws `Unsupported operator`, and a point `$eq` matches no record.
+
+### Changed: deprecation messages name the issue that removes them
+
+The deprecation messages of the role-compatibility members (the typed group
+calls, the collection `permission` fields and their kin) say they are removed
+by #7034, the project that now removes the deprecated API, where they named
+#4718. No member's deprecation changed.
+
 ### Deprecated: the group and collection document listings
 
 `GroupsAPI.listDocuments(groupId:)` and `GroupsAPI.listDatabases(groupId:)`

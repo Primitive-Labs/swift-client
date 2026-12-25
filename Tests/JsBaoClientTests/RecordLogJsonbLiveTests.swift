@@ -133,7 +133,8 @@ final class RecordLogJsonbLiveTests: XCTestCase {
         }
         XCTAssertNotNil(try live.marks(x1, documentId).lastCatchUpAt)
         await x1.destroy()
-        let planted = SQLiteStorageProvider(path: file)
+        // The owner's own record-log store beside the app file (#7212).
+        let planted = SQLiteStorageProvider(path: recordLogStoreFile(file, live.app.ownerUserId))
         try await planted.initialize(namespace: "previous-release")
         try RecordLogPreviousRelease.downgrade(planted)
         let before = try planted.withConnection { connection in
