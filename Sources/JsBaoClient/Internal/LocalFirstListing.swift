@@ -162,15 +162,15 @@ enum LocalFirstListing {
         // `DocumentManager.handleServerDocuments` applies whatever key is
         // present — so writing an empty string here would blank a good cached
         // value (e.g. an offline rename not yet synced).
-        var payload: [String: Any] = [
-            "documentId": info.documentId,
-            "permission": info.permission.rawValue,
+        var payload: [String: JSONValue] = [
+            "documentId": .string(info.documentId),
+            "permission": .string(info.permission.rawValue),
         ]
-        if !info.title.isEmpty { payload["title"] = info.title }
-        if !info.createdBy.isEmpty { payload["createdBy"] = info.createdBy }
-        if !info.createdAt.isEmpty { payload["createdAt"] = info.createdAt }
-        if !info.lastModified.isEmpty { payload["modifiedAt"] = info.lastModified }
-        if let tags = info.tags { payload["tags"] = tags }
-        return payload
+        if !info.title.isEmpty { payload["title"] = .string(info.title) }
+        if !info.createdBy.isEmpty { payload["createdBy"] = .string(info.createdBy) }
+        if !info.createdAt.isEmpty { payload["createdAt"] = .string(info.createdAt) }
+        if !info.lastModified.isEmpty { payload["modifiedAt"] = .string(info.lastModified) }
+        if let tags = info.tags { payload["tags"] = .array(tags.map { .string($0) }) }
+        return payload.mapValues { $0.toAny() }
     }
 }

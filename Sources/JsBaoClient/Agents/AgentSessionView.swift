@@ -25,7 +25,7 @@ public enum AgentSessionMarkRead: Sendable, Equatable {
     /// Once the view is open, and again whenever new activity arrives while
     /// it is open (or a reconnect finds it unread), so activity you watched
     /// arrive does not stay unread on your other devices. Nothing is sent for
-    /// an app owner or admin who is not in the session, or after `close()`;
+    /// a console admin, or after `close()`;
     /// a failed mark is retried on the next activity or reconnect.
     case whileOpen
 }

@@ -65,7 +65,7 @@ public enum CollectionPermission: RawRepresentable, CaseIterable, Codable, Senda
 
 /// The caller's effective permission on a document *inside* a collection:
 /// the document level (`.owner`, `.readWrite`, `.reader`, or `.unknown`).
-/// Admins/owners always resolve to `.owner`. Mirrors JS
+/// Console admins always resolve to `.owner`. Mirrors JS
 /// `CollectionDocumentInfo.permission`.
 public typealias CollectionDocumentPermission = DocumentAccessLevel
 
@@ -214,7 +214,7 @@ public struct CollectionDb3Info: Decodable, Sendable, Equatable {
     public let sync: Bool
     /// Its type's name, or `nil` for an untyped db3.
     public let type: String?
-    /// The caller's level on the db3 (`.owner` for an app owner or admin). A
+    /// The caller's level on the db3 (`.owner` for a console admin). A
     /// level this client does not know is `.unknown`.
     public let permission: DocumentAccessLevel?
     /// The collection it is listed in.

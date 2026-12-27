@@ -85,13 +85,13 @@ public final class BlobBucketsAPI: @unchecked Sendable {
 
     // MARK: - Bucket CRUD
 
-    /// Create a new blob bucket (admin/owner only).
+    /// Create a new blob bucket (console admins only).
     /// - Stability: production
     public func createBucket(params: CreateBlobBucketParams) async throws -> BlobBucketInfo {
         try await transport.request(method: .post, path: "/blob-buckets", body: params)
     }
 
-    /// List all blob buckets for the current app (admin/owner only).
+    /// List all blob buckets for the current app (console admins only).
     /// The server returns `{ items: [...] }`; this method unwraps to the
     /// items array to match the JS surface (which also returns the
     /// list directly).

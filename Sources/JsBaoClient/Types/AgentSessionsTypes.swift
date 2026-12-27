@@ -26,7 +26,7 @@ public struct AgentSessionMembers: Codable, Sendable, Equatable {
 }
 
 /// The caller's standing in a session: their role in it, or `admin` when they
-/// reached it as an app owner or admin without being in it. Open: a role this
+/// reached it as a console admin. Open: a role this
 /// client does not know reads `.unknown(raw)`.
 public enum AgentSessionRole: Sendable, Equatable, Hashable, Codable {
     case owner
@@ -162,8 +162,8 @@ public struct AgentSessionInfo: Decodable, Sendable, Equatable {
     public internal(set) var lastActivityAt: String?
     /// Whether you have activity in this session you have not marked read
     /// (`markRead`): an agent's answer or pause, a turn's end, or another
-    /// member's message or event. Always `false` for an app owner or admin
-    /// who is not in the session; `false` when the server does not send it.
+    /// member's message or event. Always `false` for a console admin;
+    /// `false` when the server does not send it.
     public internal(set) var hasUnread: Bool
     /// When you last marked the session read (ISO-8601), or `nil`.
     public internal(set) var lastReadAt: String?
@@ -176,13 +176,13 @@ public struct AgentSessionInfo: Decodable, Sendable, Equatable {
     public internal(set) var status: AgentSessionStatus
     /// The active turn, or `nil` when none runs.
     public let turn: AgentSessionTurnSummary?
-    /// For app owners and admins only: what only the session object knows
+    /// For console admins only: what only the session object knows
     /// (the active and last turn, the queue, the lease, the server calls).
     /// Carried whole: new keys may appear, so read the ones you know.
     public let object: JSONValue?
-    /// For app owners and admins only: the turn contexts the session kept.
+    /// For console admins only: the turn contexts the session kept.
     public let turnContexts: JSONValue?
-    /// For app owners and admins only: the last turn's summary and timing.
+    /// For console admins only: the last turn's summary and timing.
     public let lastTurn: JSONValue?
 
     private enum CodingKeys: String, CodingKey {
@@ -422,7 +422,7 @@ public struct AgentSessionChangedEvent: Sendable, Equatable, Decodable {
 /// Filters and paging for `client.agents.sessions.list`.
 public struct ListAgentSessionsOptions: Sendable, Equatable {
     /// Whose sessions to list. `nil` for your own; naming another user
-    /// requires being an app owner or admin.
+    /// requires being a console admin.
     public var userId: String?
     /// Only this agent's sessions.
     public var agent: String?

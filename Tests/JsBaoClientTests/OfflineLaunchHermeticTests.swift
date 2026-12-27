@@ -816,12 +816,40 @@ final class MemoryGrantKeychain: OfflineGrantKeychain, @unchecked Sendable {
         set { lock.withLock { _loadError = newValue } }
     }
 
+    private var _biometricsUsable = true
+    private var _savedRequiringBiometric: Bool?
+
+    /// Whether this device could ask for a biometric (#7621).
+    var biometricsUsable: Bool {
+        get { lock.withLock { _biometricsUsable } }
+        set { lock.withLock { _biometricsUsable = newValue } }
+    }
+
+    /// The `requireBiometric` of the last save.
+    var savedRequiringBiometric: Bool? { lock.withLock { _savedRequiringBiometric } }
+
+    private var _saveError: Error?
+
+    /// Every save throws this, storing nothing.
+    var saveError: Error? {
+        get { lock.withLock { _saveError } }
+        set { lock.withLock { _saveError = newValue } }
+    }
+
     func save(key: String, data: Data, requireBiometric: Bool) throws {
-        lock.withLock { items[key] = data }
+        try lock.withLock {
+            if let error = _saveError { throw error }
+            items[key] = data
+            _savedRequiringBiometric = requireBiometric
+        }
     }
 
     private var _afterLoad: (@Sendable (_ loadNumber: Int) -> Void)?
     private var loads = 0
+
+    /// How often a stored item was read: each read of a biometric item is a
+    /// Face ID / Touch ID prompt on a device.
+    var loadCount: Int { lock.withLock { loads } }
 
     /// Run after each read, outside this keychain's lock, with the read's
     /// number (1 for the first), after the value it returns was taken.

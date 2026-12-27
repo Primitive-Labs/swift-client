@@ -526,7 +526,7 @@ public final class Db3API: @unchecked Sendable {
     /// `client.db3` calls that ask the server about the db3 wait for the
     /// commit on their own.
     ///
-    /// A sync-off create (an app owner or admin) or one naming a `custodian`
+    /// A sync-off create (a console admin) or one naming a `custodian`
     /// waits for the server: it answers the route's db3, fires
     /// `Db3CreatedEvent` before it returns, and a refusal throws the route's
     /// `HttpError` and fires `Db3CreateFailedEvent`. A sync-off db3 is never
@@ -542,16 +542,16 @@ public final class Db3API: @unchecked Sendable {
     /// ```swift
     /// let orders = try await client.db3.create(title: "Orders", type: "orders")
     /// let answer = try await client.documents.commitOfflineCreate(documentId: orders.id)
-    /// let archive = try await client.db3.create(title: "Archive", sync: false) // an app owner or admin only
+    /// let archive = try await client.db3.create(title: "Archive", sync: false) // a console admin only
     /// let scratch = try await client.db3.create(title: "Scratch", localOnly: true) // never leaves the device
     /// ```
     ///
     /// - Parameters:
     ///   - title: The db3's title.
     ///   - type: A db3 type of this app (`db3-types/<name>.toml`).
-    ///   - sync: `false` for a db3 no client opens over a socket (an app owner
-    ///     or admin only); omitted means on.
-    ///   - custodian: Who holds it, `app` or `user:<userId>` (an app owner or
+    ///   - sync: `false` for a db3 no client opens over a socket (a console
+    ///     admin only); omitted means on.
+    ///   - custodian: Who holds it, `app` or `user:<userId>` (a console
     ///     admin only); omitted means the caller.
     ///   - tags: Its tags.
     ///   - metadata: An opaque metadata blob (at most 4 KB).
@@ -590,8 +590,8 @@ public final class Db3API: @unchecked Sendable {
     /// - Parameters:
     ///   - title: The db3's title.
     ///   - type: A db3 type of this app.
-    ///   - sync: `false` for a db3 no client opens over a socket (an app owner or admin only).
-    ///   - custodian: Who holds it (an app owner or admin only).
+    ///   - sync: `false` for a db3 no client opens over a socket (a console admin only).
+    ///   - custodian: Who holds it (a console admin only).
     ///   - tags: Its tags.
     ///   - metadata: An opaque metadata blob (at most 4 KB).
     ///   - allowUnknownType: Create it whatever the build knows of `type`. Never sent.
@@ -786,7 +786,9 @@ public final class Db3API: @unchecked Sendable {
     }
 
     /// A db3, with the caller's `permission`, `accessSource` and `grantedAt`
-    /// when they hold it through a grant.
+    /// when they hold it through a grant. A member of a collection that holds
+    /// it reads `.collection` and a member of a group that holds it `.group`,
+    /// each with its id in `accessSourceId`.
     ///
     /// Waits first for a pending create of the db3 to commit: throws `.pendingCreate`
     /// offline or after 30 seconds, or the create's refusal (see ``Db3API``).
@@ -806,8 +808,8 @@ public final class Db3API: @unchecked Sendable {
     }
 
     /// Rename a db3 and answer it as ``get(_:)`` does, with the new title and
-    /// `modifiedAt`. Its owner, a `read-write` grant or link, and an app owner
-    /// or admin rename it. The title is stored trimmed. On success this
+    /// `modifiedAt`. Its owner, a `read-write` grant or link, and a console
+    /// admin rename it. The title is stored trimmed. On success this
     /// device's stored copy takes the new title (``stored()``); on a refusal
     /// nothing here changes. Connected devices of users who hold a direct
     /// grant hear the new title; anyone else reads it at their next ``get(_:)``
@@ -922,7 +924,7 @@ public final class Db3API: @unchecked Sendable {
     }
 
     /// Delete a db3 with its records, grants and blobs. Its owner deletes it,
-    /// and so does an app owner or admin.
+    /// and so does a console admin.
     ///
     /// A db3 that lives only on this device is removed here with nothing
     /// sent: its subscriptions end as evicted and `Db3EvictedEvent` fires
@@ -1019,7 +1021,7 @@ public final class Db3API: @unchecked Sendable {
     }
 
     /// One page of the db3s the signed-in user holds, oldest first, each with
-    /// the level of the user's own row (`nil` when an admin removed it).
+    /// the level of the user's own row (`nil` when a console admin removed it).
     /// `listMine(_:)` is the full form, which also lists the db3s shared with
     /// you and those granted to the app.
     ///
@@ -1143,8 +1145,8 @@ public final class Db3API: @unchecked Sendable {
     ///
     /// `permission` sets the alias user's level on a db3 this call creates:
     /// `.owner` (the default), `.readWrite` or `.reader`, which writes no owner
-    /// row and one grant at that level. A level other than `.owner` needs an
-    /// app owner or admin; a member is refused 403. A `.reader` db3 you create
+    /// row and one grant at that level. A level other than `.owner` needs a console
+    /// admin; a member is refused 403. A `.reader` db3 you create
     /// for yourself is read-only here at once: a save throws `.writeAccessDenied`
     /// and nothing is sent. One created for another user is not stored here.
     ///
@@ -1152,7 +1154,7 @@ public final class Db3API: @unchecked Sendable {
     /// let home = try await client.db3.getOrCreateWithAlias(
     ///     Db3GetOrCreateWithAliasOptions(alias: AliasRef(scope: .user, aliasKey: "home"), title: "Home", type: "notes")
     /// )
-    /// let inbox = try await client.db3.getOrCreateWithAlias(  // an app owner or admin
+    /// let inbox = try await client.db3.getOrCreateWithAlias(  // a console admin
     ///     Db3GetOrCreateWithAliasOptions(
     ///         alias: AliasRef(scope: .user, aliasKey: "inbox", userId: memberId), title: "Inbox", permission: .reader
     ///     )
@@ -1223,7 +1225,7 @@ public final class Db3API: @unchecked Sendable {
 
     /// Turn a db3's sync on or off. Off, every subscribed client hears the db3
     /// gone (`Db3GoneEvent` with `.syncOff`) and only its records routes reach
-    /// it; on again, clients subscribe as before. An app owner or admin only.
+    /// it; on again, clients subscribe as before. A console admin only.
     ///
     /// Waits first for a pending create of the db3 to commit: throws `.pendingCreate`
     /// offline or after 30 seconds, or the create's refusal (see ``Db3API``).
@@ -1259,7 +1261,7 @@ public final class Db3API: @unchecked Sendable {
     }
 
     /// Attach a type to a db3, installing its current revision whole or not
-    /// at all. An app owner or admin only; a type is never detached.
+    /// at all. A console admin only; a type is never detached.
     ///
     /// Waits first for a pending create of the db3 to commit: throws `.pendingCreate`
     /// offline or after 30 seconds, or the create's refusal (see ``Db3API``).
@@ -1296,7 +1298,7 @@ public final class Db3API: @unchecked Sendable {
         return try await transport.request(method: .get, path: Self.path(db3Id, "/app-access"))
     }
 
-    /// One page of the collections a db3 is in. An app owner or admin sees
+    /// One page of the collections a db3 is in. A console admin sees
     /// every one; any other member sees only the collections they are a
     /// direct member of, the ones `client.collections.list` answers them. A
     /// page can hold fewer items than `limit`, or none, while `hasMore` is
@@ -1337,7 +1339,7 @@ public final class Db3API: @unchecked Sendable {
     }
 
     /// Grant every current and future member of the app a level on a db3, or
-    /// remove that grant with `nil`. An app owner or admin only; refused on a
+    /// remove that grant with `nil`. A console admin only; refused on a
     /// sync-off db3 (`DB3_SYNC_OFF_NO_SHARING`).
     ///
     /// Waits first for a pending create of the db3 to commit: throws `.pendingCreate`
@@ -1422,8 +1424,10 @@ public final class Db3API: @unchecked Sendable {
     // MARK: - Access
 
     /// A db3's effective access: the caller's, or with `userId` that member's
-    /// (an app owner or admin may name anyone, a member only themselves). A
-    /// member reached by the db3's app access reads `accessSource` `"app"`.
+    /// (a console admin may name anyone, a member only themselves). A
+    /// member reached by the db3's app access reads `accessSource` `"app"`; one
+    /// reached through a collection that holds the db3 reads `"collection"`, and
+    /// through a group `"group"`, each with its id in `accessSourceId`.
     ///
     /// Waits first for a pending create of the db3 to commit: throws `.pendingCreate`
     /// offline or after 30 seconds, or the create's refusal (see ``Db3API``).
@@ -1521,7 +1525,7 @@ public final class Db3API: @unchecked Sendable {
     }
 
     /// Remove or restore the owner row of a db3 a user holds, while they stay
-    /// its custodian. An app owner or admin only.
+    /// its custodian. A console admin only.
     ///
     /// Waits first for a pending create of the db3 to commit: throws `.pendingCreate`
     /// offline or after 30 seconds, or the create's refusal (see ``Db3API``).
@@ -2543,7 +2547,7 @@ public final class Db3IndexesAPI: Sendable {
 
     /// Register an index and answer it as it now is. Registering an index a
     /// declaration already keeps adds your origin to it. Needs the db3's
-    /// owner, or an app owner or admin. On a db3 this client has subscribed
+    /// owner, or a console admin. On a db3 this client has subscribed
     /// (or opened), the local copy holds the index before this returns, so a
     /// query on the field right after uses it; another copy takes it at its
     /// next subscribe, before `ready()` returns.
@@ -2761,7 +2765,7 @@ public final class Db3IndexesAPI: Sendable {
     /// under way, so a device trains it again: every device drops its copy
     /// and answers `$near` exactly until a new model is installed, and an
     /// upload naming the old revision is refused. Needs the db3's owner (or
-    /// an app owner or admin). Refused `DB3_INDEX_MODEL_NOT_FOUND` when there
+    /// a console admin). Refused `DB3_INDEX_MODEL_NOT_FOUND` when there
     /// is neither. On a db3 this client has subscribed (or opened), the local
     /// copy reads the index list again before this returns.
     ///
@@ -2808,7 +2812,7 @@ public final class Db3IndexesAPI: Sendable {
 /// a db3, bound with `set(_:)`, read with `resolve(_:)` and removed with
 /// `delete(_:)`, mirroring `client.documents.aliases` over the db3 alias
 /// routes. Only `.user` scope exists; `userId` defaults to the caller, and
-/// only an app owner or admin may name another member. A document that is
+/// only a console admin may name another member. A document that is
 /// not a db3 is refused `HttpError` status 409, `serverCode` `"NOT_A_DB3"`;
 /// an id that is no db3 of the app, 404 `"DB3_NOT_FOUND"`.
 ///
@@ -2985,7 +2989,7 @@ extension Db3API {
     /// entry, not one change per record. Needs write access. With
     /// `drop: true` the model itself goes too (its declaration, observed
     /// fields and indexes), so it is no longer listed: that needs the index
-    /// gate (the db3's owner, an app owner or admin) and is refused
+    /// gate (the db3's owner or a console admin) and is refused
     /// `DB3_MODEL_DROP_REFUSED_TYPED` on a db3 that has a type.
     ///
     /// On a db3 this client has open and syncing, it returns once this device

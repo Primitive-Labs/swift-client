@@ -3852,6 +3852,11 @@ public final class JsBaoClient: @unchecked Sendable {
 
     /// Enable offline access by requesting a grant from the server and storing it securely.
     /// Requires online connectivity.
+    ///
+    /// The result's `method` names the protection stored. With `enabled`
+    /// `false`, nothing was requested or stored and any earlier grant stays.
+    /// Throws `.unavailable` and stores nothing when the signed-in user
+    /// changes or signs out before the grant is stored.
     /// - Stability: production
     public func enableOfflineAccess(options: EnableOfflineAccessOptions = EnableOfflineAccessOptions()) async throws -> EnableOfflineAccessResult {
         try await authController.enableOfflineAccess(options: options)
@@ -3867,8 +3872,10 @@ public final class JsBaoClient: @unchecked Sendable {
     /// replaced is put back and the client refreshes. A PIN-protected grant
     /// is refused (`OfflineAuthFailedEvent` reason `"pin_required"`): unlock
     /// it with `unlockOffline(pinProvider:)`. Also refused: a `pin` grant an
-    /// earlier build stored without PIN protection (`"pin_unverified"`), and
-    /// another user's grant while a token is held (`"user_mismatch"`).
+    /// earlier build stored without PIN protection (`"pin_unverified"`),
+    /// another user's grant while a token is held (`"user_mismatch"`), and a
+    /// biometric unlock that a sign-out or a sign-in overtook during the
+    /// prompt (`"interrupted"`).
     /// - Stability: production
     public func unlockOffline() async throws -> Bool {
         try await finishUnlock(authController.unlockOffline(pinProvider: nil))
@@ -3933,7 +3940,13 @@ public final class JsBaoClient: @unchecked Sendable {
         authController.getOfflineGrantStatus()
     }
 
-    /// Renew the offline access grant while online.
+    /// Renew the offline access grant while online, never with less protection
+    /// than the stored grant has, and with its retention unless `options` state
+    /// one. A biometric grant stays biometric with no options passed and no
+    /// prompt; a PIN grant needs `allowPinFallback` and a `pinProvider`.
+    /// Returns `false`, leaving the stored grant as it was, when the
+    /// protection cannot be kept, or when the signed-in user or the stored
+    /// grant changed meanwhile.
     /// - Stability: production
     public func renewOfflineGrantOnline(options: EnableOfflineAccessOptions = EnableOfflineAccessOptions()) async throws -> Bool {
         try await authController.renewOfflineGrantOnline(options: options)
@@ -6110,19 +6123,23 @@ public final class JsBaoClient: @unchecked Sendable {
         let candidates = documentManager.evictionCandidateSnapshot(
             seenIds: [], retainIds: retainIds
         )
+        let levelsSince = documentManager.startLevelRead()
         let listing = try await fetchWholeScopeListing(
             payloadType: options.payloadType, sessionEnded: sessionEnded
         )
         guard let listing, let docs = Self.documentRows(.array(listing)), !sessionEnded() else {
             return
         }
-        await documentManager.handleServerDocuments(
+        let lowered = await documentManager.handleServerDocuments(
             docs,
             authoritative: Self.listingIsAuthoritative(options),
             retainIds: retainIds,
             evictOnly: candidates,
+            levelsSince: levelsSince,
+            directGrantsOnly: true,
             sessionEnded: sessionEnded
         )
+        await documentManager.confirmLowerLevels(lowered, sessionEnded: sessionEnded)
 
         // An ids listing does not authorize an eviction by itself (see
         // `listingIsAuthoritative`), so it defers to a per-document check
@@ -6210,6 +6227,7 @@ public final class JsBaoClient: @unchecked Sendable {
         sessionEnded: () -> Bool
     ) async throws {
         let candidate = documentManager.evictionCandidate(for: documentId)
+        let levelsSince = documentManager.startLevelRead()
         var row: [String: Any]?
         do {
             let answer: JSONValue? = try await gatedTransport.requestOptional(
@@ -6226,7 +6244,7 @@ public final class JsBaoClient: @unchecked Sendable {
 
         guard !sessionEnded() else { return }
         if let row {
-            await documentManager.handleServerDocuments([row], sessionEnded: sessionEnded)
+            await documentManager.handleServerDocuments([row], levelsSince: levelsSince, sessionEnded: sessionEnded)
             return
         }
         guard options.authoritative != false else { return }
@@ -6262,13 +6280,14 @@ public final class JsBaoClient: @unchecked Sendable {
         )
         for candidate in candidates {
             let documentId = candidate.documentId
+            let levelsSince = documentManager.startLevelRead()
             do {
                 let answer: JSONValue? = try await gatedTransport.requestOptional(
                     method: .get, path: Self.documentMetadataPath(documentId: documentId)
                 )
                 guard !sessionEnded() else { return }
                 guard let row = Self.documentRow(answer) else { continue }
-                await documentManager.handleServerDocuments([row], sessionEnded: sessionEnded)
+                await documentManager.handleServerDocuments([row], levelsSince: levelsSince, sessionEnded: sessionEnded)
             } catch {
                 guard !sessionEnded() else { return }
                 guard Self.isAccessLostError(error) else { continue }
@@ -7121,6 +7140,10 @@ public final class JsBaoClient: @unchecked Sendable {
             // Its state is read again, so `db3:state` carries the level (#5070).
             self._db3Lifecycle?.permissionChanged(documentId)
         }
+        // A listing brings the levels that changed while this device was away
+        // to the db3s it holds, subscribed to or not (#7757).
+        documentManager.isBoundDb3 = { [weak self] documentId in self?.isRecordLogDocument(documentId) ?? false }
+        documentManager.permissionListed = { [weak self] documentId in self?.applyListedPermission(documentId) }
         // A level the server sent just now is a grant the lifecycle hears: a
         // refused db3 asks its room again (#5101). The store takes it first,
         // as above; a level it already took changes nothing.
@@ -7221,11 +7244,18 @@ public final class JsBaoClient: @unchecked Sendable {
             // Background refresh behind a local-first `ownedDocuments` writes
             // the server rows into the same local metadata cache the
             // local-first path reads, so the next call is fresh (#2360).
-            syncServerDocuments: { [weak self] docs in
-                guard let self = self else { return }
-                await self.documentManager.handleServerDocuments(
-                    docs.map { LocalFirstListing.serverDocumentPayload($0) }
-                )
+            beginServerSync: { [weak self] in
+                // The rows are this user's: nothing of them lands once another
+                // signs in, by whatever door (#7757).
+                let session = self?.currentMetadataSession
+                let levelsSince = self?.documentManager.startLevelRead()
+                return { [weak self] docs in
+                    guard let self = self else { return }
+                    await self.documentManager.handleServerDocuments(
+                        docs.map { LocalFirstListing.serverDocumentPayload($0) }, levelsSince: levelsSince,
+                        sessionEnded: { [weak self] in self?.currentMetadataSession != session }
+                    )
+                }
             },
             // Lets the local-first paths apply the same root filter the
             // server applies to `/me/owned-documents` (#848 / #2360).

@@ -59,6 +59,15 @@ public final class DocumentManager: @unchecked Sendable {
     /// the provider is itself one of the claim's conditions (C14).
     private var localCopyClaimedAtOpen: Set<String> = []
     private var docPermissions: [String: DocumentPermission] = [:]
+    /// The db3s whose level a listing changed and whose stores have not taken it yet (#7757).
+    private var listedLevels: Set<String> = []
+    /// The order of what says a level (#7757): counts each server
+    /// `docMetadata` frame that carried a level or said the document is gone
+    /// as it is heard, and each request whose answer may bring levels as it
+    /// starts. `lastLevel` is each document's place in it of the newest frame
+    /// heard, or read whose level was taken.
+    private var levelOrder: UInt64 = 0
+    private var lastLevel: [String: UInt64] = [:]
     /// Db3s a resource holds (`noteResourceHeld`): their open reads no document info.
     private var resourceHeld: Set<String> = []
     private var docOpenStartTime: [String: CFAbsoluteTime] = [:]
@@ -901,10 +910,14 @@ public final class DocumentManager: @unchecked Sendable {
         Task { [weak self] in
             guard let self else { return }
             do {
+                let since = self.startLevelRead()
                 let info = try await fetchDocumentInfo(documentId)
                 // A level this client does not know leaves the seeded or
-                // cached permission in place.
+                // cached permission in place, and so does a db3's when a newer
+                // one was heard or read meanwhile (#7757).
                 guard let permission = DocumentPermission(info.permission) else { return }
+                let isBound = self.isBoundDb3?(documentId) == true
+                guard self.lock.withLock({ self.takeLevelLocked(documentId, since: since, isBound: isBound) }) else { return }
                 await self.cachePermission(documentId: documentId, permission: permission)
             } catch {
                 // Background refresh: a failure leaves the seeded or cached
@@ -1738,6 +1751,92 @@ public final class DocumentManager: @unchecked Sendable {
     /// refused db3 asks its room again.
     var permissionHeard: ((String, DocumentPermission) -> Void)?
 
+    /// Whether a db3's store is bound here, subscribed to or not.
+    var isBoundDb3: ((String) -> Bool)?
+
+    /// Hears that a listing changed a db3's level (#7757): the client gives
+    /// the level to the store when it is bound, else at its bind.
+    var permissionListed: ((String) -> Void)?
+
+    /// The level of a db3 whose store has not taken the one a listing
+    /// brought, as it is known now; `nil` when the store has taken it, or the
+    /// db3 was said to be gone since.
+    func takeListedPermission(_ documentId: String) -> DocumentPermission? {
+        lock.withLock { listedLevels.remove(documentId) == nil ? nil : docPermissions[documentId] }
+    }
+
+    /// Called as a request that may bring levels starts: its place in the
+    /// order, handed to `handleServerDocuments(levelsSince:)` with its answer.
+    func startLevelRead() -> UInt64 {
+        lock.withLock {
+            levelOrder &+= 1
+            return levelOrder
+        }
+    }
+
+    /// Record a server frame that carried the document's level or said it is
+    /// gone (under the lock).
+    private func noteLevelFrameLocked(_ documentId: String) {
+        levelOrder &+= 1
+        lastLevel[documentId] = levelOrder
+    }
+
+    /// Whether the level a read started at `since` brings for a document is
+    /// current, asked as it is taken (under the lock). A db3's is not when a
+    /// newer frame was heard, or a read started after it answered; one taken
+    /// is recorded, changed or not.
+    private func takeLevelLocked(_ documentId: String, since: UInt64, isBound: Bool) -> Bool {
+        guard isBound || metadataIndex[documentId]?.documentFormat == 3 else { return true }
+        guard lastLevel[documentId, default: 0] <= since else { return false }
+        lastLevel[documentId] = since
+        return true
+    }
+
+    /// Read the level of each db3 a listing named with less than the client
+    /// knows (#7757), and take the answer. The listing carries the member's
+    /// direct grant alone, and a group's may give more; the document's own
+    /// read answers with the strongest. A read that fails leaves the level
+    /// known, and the next listing asks again.
+    func confirmLowerLevels(_ documentIds: [String], sessionEnded: () -> Bool = { false }) async {
+        let atOnce = 5
+        for start in stride(from: 0, to: documentIds.count, by: atOnce) {
+            if sessionEnded() { return }
+            let answers = await withTaskGroup(of: (String, UInt64, DocumentPermission?).self) { group in
+                for documentId in documentIds[start..<min(start + atOnce, documentIds.count)] {
+                    group.addTask { [weak self] in
+                        guard let self, let fetchDocumentInfo = self.fetchDocumentInfo else { return (documentId, 0, nil) }
+                        let since = self.startLevelRead()
+                        do {
+                            return (documentId, since, DocumentPermission(try await fetchDocumentInfo(documentId).permission))
+                        } catch {
+                            self.logger.debug("Confirming a lower listed level failed for", documentId, error.localizedDescription)
+                            return (documentId, since, nil)
+                        }
+                    }
+                }
+                return await group.reduce(into: []) { $0.append($1) }
+            }
+            for case let (documentId, since, permission?) in answers {
+                await handleServerDocuments(
+                    [["documentId": documentId, "permission": permission.rawValue]],
+                    levelsSince: since, sessionEnded: sessionEnded
+                )
+            }
+        }
+    }
+
+    /// Whether `level` gives less than `known`.
+    private static func isLower(_ level: DocumentPermission, than known: DocumentPermission) -> Bool {
+        func rank(_ permission: DocumentPermission) -> Int {
+            switch permission {
+            case .reader: return 1
+            case .readWrite: return 2
+            default: return 3
+            }
+        }
+        return rank(level) < rank(known)
+    }
+
     /// Note a db3 a resource holds (an agent session's): its open takes
     /// `reader` and runs no `fetchDocumentInfo`.
     func noteResourceHeld(_ documentId: String) {
@@ -1856,6 +1955,9 @@ public final class DocumentManager: @unchecked Sendable {
     /// `true` nothing more is written, evicted or announced. Each row persists
     /// under the user it was written for, not whoever is signed in by the time
     /// the write reaches storage.
+    ///
+    /// A level the listing changes reaches the store of a db3 held here, at
+    /// once or when the store is bound.
     public func handleServerDocuments(
         _ documents: [[String: Any]],
         authoritative: Bool = false,
@@ -1863,6 +1965,32 @@ public final class DocumentManager: @unchecked Sendable {
         evictOnly: [EvictionCandidate]? = nil,
         sessionEnded: () -> Bool = { false }
     ) async {
+        await handleServerDocuments(
+            documents, authoritative: authoritative, retainIds: retainIds, evictOnly: evictOnly,
+            levelsSince: nil, sessionEnded: sessionEnded
+        )
+    }
+
+    /// The same, for an answer whose request took the place `levelsSince`
+    /// (`startLevelRead`, #7757): a db3's level is left as it is when a newer
+    /// one was heard or read since. `nil` is an answer as of now.
+    ///
+    /// `directGrantsOnly` is for a listing of the whole scope, whose level is
+    /// the member's direct grant alone: a db3 listed with less than the level
+    /// known keeps it and is answered, for `confirmLowerLevels` to ask about.
+    /// A bound db3 with no level known takes writes, so `reader` is less.
+    @discardableResult
+    func handleServerDocuments(
+        _ documents: [[String: Any]],
+        authoritative: Bool = false,
+        retainIds: Set<String> = [],
+        evictOnly: [EvictionCandidate]? = nil,
+        levelsSince: UInt64?,
+        directGrantsOnly: Bool = false,
+        sessionEnded: () -> Bool = { false }
+    ) async -> [String] {
+        let since = levelsSince ?? startLevelRead()
+        var lowered: [String] = []
         var seenIds: Set<String> = []
         let nowIso = ISO8601DateFormatter().string(from: Date())
 
@@ -1870,17 +1998,28 @@ public final class DocumentManager: @unchecked Sendable {
             guard let documentId = docData["documentId"] as? String else { continue }
             seenIds.insert(documentId)
 
-            let perm = (docData["permission"] as? String).flatMap(DocumentPermission.init(rawValue:))
+            let isBound = isBoundDb3?(documentId) == true
             // The merge reads the cached entry and writes it back under one
             // lock. Read outside it, a commit that cleared `pendingCreate` in
             // between was overwritten with the stale `pendingCreate: true`,
             // and the create never settled: the create's HTTP answer and the
             // server's word on the new document arrive together.
-            let written: (owner: String, entry: LocalMetadataEntry)? = lock.withLock {
+            let written: (owner: String, entry: LocalMetadataEntry, levelChanged: Bool)? = lock.withLock {
                 if sessionEnded() { return nil }
                 var entry = metadataIndex[documentId] ?? LocalMetadataEntry(documentId: documentId)
+                let isDb3 = isBound || entry.documentFormat == 3
+                let known = entry.lastKnownPermission ?? entry.permission
+                var level = docData["permission"] as? String
+                if level != nil, !takeLevelLocked(documentId, since: since, isBound: isBound) { level = nil }
+                if directGrantsOnly, isDb3,
+                   let listed = level.flatMap(DocumentPermission.init(rawValue:)),
+                   let held = known.flatMap(DocumentPermission.init(rawValue:)) ?? (isBound ? .readWrite : nil), Self.isLower(listed, than: held) {
+                    lowered.append(documentId)
+                    level = nil
+                }
+                let levelChanged = isDb3 && level != nil && level != known
                 if let title = docData["title"] as? String { entry.title = title }
-                if let perm = docData["permission"] as? String { entry.permission = perm }
+                if let level { entry.permission = level }
                 if let createdBy = docData["createdBy"] as? String { entry.createdBy = createdBy }
                 if let createdAt = docData["createdAt"] as? String { entry.createdAt = createdAt }
                 if let modifiedAt = docData["modifiedAt"] as? String { entry.modifiedAt = modifiedAt }
@@ -1898,8 +2037,8 @@ public final class DocumentManager: @unchecked Sendable {
                 }
                 entry.metadataSyncedAt = nowIso
 
-                if let permStr = docData["permission"] as? String {
-                    entry.lastKnownPermission = permStr
+                if let level {
+                    entry.lastKnownPermission = level
                     entry.permissionCachedAt = nowIso
                 }
 
@@ -1908,15 +2047,19 @@ public final class DocumentManager: @unchecked Sendable {
                 // The doc is present again; a prior delete no longer suppresses
                 // a future one.
                 deletedMetadataIds.remove(documentId)
-                if let perm { docPermissions[documentId] = perm }
-                return (userId, entry)
+                if let permission = level.flatMap(DocumentPermission.init(rawValue:)) {
+                    docPermissions[documentId] = permission
+                    if levelChanged { listedLevels.insert(documentId) }
+                }
+                return (userId, entry, levelChanged)
             }
-            guard let (owner, entry) = written else { return }
+            guard let (owner, entry, levelChanged) = written else { return [] }
+            if levelChanged { permissionListed?(documentId) }
 
             // Persist
             _ = try? await putMetadataTracked(entry, userId: owner)
             if let hook = onServerDocumentPersistedForTest { await hook(documentId) }
-            if sessionEnded() { return }
+            if sessionEnded() { return [] }
 
             // Per-doc typed event, mirroring JS `handleServerDocuments`
             // (`src/client/internal/documentManager.ts`): action "updated",
@@ -1931,7 +2074,7 @@ public final class DocumentManager: @unchecked Sendable {
             ))
         }
 
-        guard authoritative, !sessionEnded() else { return }
+        guard authoritative, !sessionEnded() else { return lowered }
 
         // The stamps the candidates were captured with, re-checked at the
         // moment each document is evicted rather than only when the set was
@@ -1950,7 +2093,7 @@ public final class DocumentManager: @unchecked Sendable {
                 documentId: documentId, ifUnconfirmedSince: guardCandidate,
                 sessionEnded: sessionEnded
             )
-            if sessionEnded() { return }
+            if sessionEnded() { return [] }
             // The server confirmed it in the meantime; nothing was deleted and
             // nothing may be announced as deleted.
             guard evicted else { continue }
@@ -1965,6 +2108,7 @@ public final class DocumentManager: @unchecked Sendable {
                 source: "server"
             ))
         }
+        return lowered
     }
 
     /// Apply "the server no longer has this document" to one cached document:
@@ -2084,6 +2228,17 @@ public final class DocumentManager: @unchecked Sendable {
         }
     }
 
+    /// Whether a db3 the server knows of is cached here. A listing never
+    /// evicts it, but brings its level (#7757).
+    var cachesServerDb3: Bool {
+        lock.withLock {
+            metadataIndex.contains { documentId, entry in
+                entry.documentFormat == 3 && entry.localOnly != true && entry.pendingCreate != true
+                    && !localOnlyDocs.contains(documentId) && !pendingCreates.contains(documentId)
+            }
+        }
+    }
+
     /// A cached document that an authoritative listing could evict, captured
     /// with the metadata stamp it carried when the capture was taken.
     public struct EvictionCandidate: Sendable, Hashable {
@@ -2158,7 +2313,13 @@ public final class DocumentManager: @unchecked Sendable {
             // A db3 is kept: a revoked one keeps its rows and the writes the
             // room has not judged, and turns `gone` at its room's refusal
             // (`client.db3.evict` removes it), as the listing keeps it.
-            if lock.withLock({ metadataIndex[documentId]?.documentFormat }) == 3 { return }
+            let format = lock.withLock {
+                if source == "server" { noteLevelFrameLocked(documentId) }
+                // A level listed before the access went is not for its store.
+                listedLevels.remove(documentId)
+                return metadataIndex[documentId]?.documentFormat
+            }
+            if format == 3 { return }
             await evictLocalData(documentId: documentId)
             let alreadyDeleted = lock.withLock { !deletedMetadataIds.insert(documentId).inserted }
             if alreadyDeleted { return }
@@ -2217,6 +2378,7 @@ public final class DocumentManager: @unchecked Sendable {
                 next.permission = permissionString
                 next.lastKnownPermission = permissionString
                 next.permissionCachedAt = nowIso
+                if source == "server" { noteLevelFrameLocked(documentId) }
             }
 
             metadataIndex[documentId] = next
@@ -3271,6 +3433,7 @@ public final class DocumentManager: @unchecked Sendable {
             localCopyClaimedAtOpen.formIntersection(keep)
             unconfirmedLocalWrites.formIntersection(keep)
             docPermissions = docPermissions.filter { keep.contains($0.key) }
+            listedLevels.formIntersection(keep)
             pendingCreates.formIntersection(keep)
             // `openDocs` is cleared above, but nothing here closes the
             // documents or cancels their update observers: a `YDocument` the
@@ -3914,6 +4077,8 @@ public final class DocumentManager: @unchecked Sendable {
             let stillHeld = Set(openDocs.keys).union(updateSubscriptions.keys)
             metadataIndex.removeAll()
             metadataTouches.removeAll()
+            listedLevels.removeAll()
+            lastLevel.removeAll()
             pendingCreates.removeAll()
             unconfirmedLocalWrites.removeAll()
             localOnlyDocs.formIntersection(stillHeld)

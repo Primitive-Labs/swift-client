@@ -21,8 +21,8 @@ public final class GroupsAPI: @unchecked Sendable {
 
     /// Asks the server to create a group from this session. Only a server
     /// function creates a group on the app routes, so the server refuses
-    /// every session's create with a 403 (`FUNCTION_ROUTE_FUNCTION_ONLY`), an
-    /// app admin's included.
+    /// every session's create with a 403 (`FUNCTION_ROUTE_FUNCTION_ONLY`), a console
+    /// admin's included.
     /// - Stability: production
     @available(*, deprecated, message: "A session cannot create a group: create it from a server function or the admin API. Removed by #7034.")
     public func create(params: CreateGroupParams) async throws -> GroupInfo {
@@ -30,7 +30,7 @@ public final class GroupsAPI: @unchecked Sendable {
     }
 
     /// Lists groups with cursor pagination: an ordinary member's own groups,
-    /// or every group in the app for an app owner or admin. Pass
+    /// or every group in the app for a console admin. Pass
     /// `includeSystem: true` to surface platform-managed internal
     /// `_`-prefixed groups (excluded by default).
     /// - Stability: production
@@ -70,7 +70,7 @@ public final class GroupsAPI: @unchecked Sendable {
         try await transport.request(method: .patch, path: Self.path(groupType, groupId), body: params)
     }
 
-    /// Deletes a group by its ID. Only the owner, or an app owner or admin,
+    /// Deletes a group by its ID. Only the owner, or a console admin,
     /// may delete. The group stops granting access as soon as this returns.
     /// A large group's memberships and grants are removed in the background:
     /// the result then carries `status == "deleting"`.
@@ -88,7 +88,7 @@ public final class GroupsAPI: @unchecked Sendable {
 
     /// Transfers the group to another member: they become its custodian and
     /// hold `owner`, and the previous owner becomes a manager. No other role
-    /// changes. Only the owner, or an app owner or admin, may transfer;
+    /// changes. Only the owner, or a console admin, may transfer;
     /// moving a group to or from the app is for a server function or the
     /// admin API.
     ///
@@ -278,7 +278,7 @@ public final class GroupsAPI: @unchecked Sendable {
 
     /// Revoke one pending invitation's grants on a group: the `invitationId`
     /// that `listPendingInvitations(groupId:)` lists. The invitation and its
-    /// grants on other resources stay. The grant's adder, an app owner or
+    /// grants on other resources stay. The grant's adder, a console
     /// admin, or a caller the group's role table lets manage its members may
     /// revoke it; a refusal is thrown as an `HttpError`. Mirrors js-bao's
     /// `groups.revokePendingInvitation(groupId, invitationId)`.

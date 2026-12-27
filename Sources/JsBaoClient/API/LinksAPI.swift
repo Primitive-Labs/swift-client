@@ -91,7 +91,7 @@ public final class LinksAPI: @unchecked Sendable {
     /// This is an explicit knob because the client's `apiUrl` points at
     /// the Primitive worker, not at the app's own web domain, and the
     /// server's `GET /settings` endpoint (which exposes `baseUrl`) is
-    /// admin-only.
+    /// for console admins only.
     public var appBaseURL: URL? {
         get { lock.lock(); defer { lock.unlock() }; return _appBaseURL }
         set { lock.lock(); defer { lock.unlock() }; _appBaseURL = newValue }

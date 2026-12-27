@@ -16,11 +16,12 @@ public final class MeAPI: @unchecked Sendable {
     /// filtered local-cache subset. Defaults to `true` for standalone
     /// construction so the network path is taken.
     private let isOnline: () -> Bool
-    /// Writes a freshly-fetched server list back into the local document
-    /// metadata cache, so the next local-first `ownedDocuments` call sees it.
+    /// Called as a background refresh starts; what it answers writes the
+    /// fetched server list back into the local document metadata cache, so
+    /// the next local-first `ownedDocuments` call sees it.
     /// Wired to `DocumentManager.handleServerDocuments` by
     /// `JsBaoClient.setupSubApis`; a no-op for standalone construction.
-    private let syncServerDocuments: ([DocumentInfo]) async -> Void
+    private let beginServerSync: () -> ([DocumentInfo]) async -> Void
     /// The token's `rootDocId`, so the local-first paths can apply the same
     /// root predicate the server applies to `/me/owned-documents`.
     /// Wired to `JsBaoClient.getRootDocId()`; `nil` for standalone
@@ -63,7 +64,7 @@ public final class MeAPI: @unchecked Sendable {
             cache: cache,
             localMetadata: localMetadata,
             isOnline: isOnline,
-            syncServerDocuments: syncServerDocuments,
+            beginServerSync: { syncServerDocuments },
             rootDocId: rootDocId,
             logger: nil
         )
@@ -75,7 +76,7 @@ public final class MeAPI: @unchecked Sendable {
         cache: CacheFacade?,
         localMetadata: @escaping () -> [String: LocalMetadataEntry],
         isOnline: @escaping () -> Bool,
-        syncServerDocuments: @escaping ([DocumentInfo]) async -> Void,
+        beginServerSync: @escaping () -> ([DocumentInfo]) async -> Void,
         rootDocId: @escaping () -> String? = { nil },
         logger: Logger?
     ) {
@@ -83,7 +84,7 @@ public final class MeAPI: @unchecked Sendable {
         self.cache = cache
         self.localMetadata = localMetadata
         self.isOnline = isOnline
-        self.syncServerDocuments = syncServerDocuments
+        self.beginServerSync = beginServerSync
         self.rootDocId = rootDocId
         self.logger = logger
     }
@@ -514,12 +515,13 @@ public final class MeAPI: @unchecked Sendable {
         backgroundRefresh = Task { [weak self] in
             guard let self else { return }
             defer { self.refreshLock.withLock { self.refreshInFlight = false } }
+            let syncServerDocuments = self.beginServerSync()
             do {
                 let page = try await self.fetchOwnedDocuments(path: path, timeoutMs: timeoutMs)
                 // Cancelled by a logout: these rows belong to the session
                 // that just ended and must not land in the local cache.
                 guard !Task.isCancelled else { return }
-                await self.syncServerDocuments(page.items)
+                await syncServerDocuments(page.items)
                 // `Logger.debug` isn't autoclosure'd, so the interpolation
                 // would run at every log level without this guard.
                 if let logger = self.logger, logger.shouldLog(level: .debug) {

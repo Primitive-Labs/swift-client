@@ -20,7 +20,7 @@ public struct WatchAgentSessionsOptions: Sendable, Equatable {
     /// server's default is 50).
     public var limit: Int?
     /// Leave `nil`: a watched list is always the signed-in user's own, and
-    /// naming a user throws `.invalidArgument`. An app owner or admin reads
+    /// naming a user throws `.invalidArgument`. A console admin reads
     /// another user's sessions with `list`.
     public var userId: String?
 

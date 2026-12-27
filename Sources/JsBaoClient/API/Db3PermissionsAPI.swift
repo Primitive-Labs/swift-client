@@ -106,7 +106,7 @@ public final class Db3PermissionsAPI: Sendable {
 
     /// Revoke one pending invitation's grants on the db3: the `invitationId`
     /// that `listPendingInvitations()` lists. The invitation and its grants
-    /// on other resources stay. Only the grant's grantor or an app owner or
+    /// on other resources stay. Only the grant's grantor or a console
     /// admin may revoke it; a refusal is thrown as an `HttpError`.
     ///
     /// Waits first for a pending create of the db3 to commit: throws `.pendingCreate`
@@ -228,7 +228,7 @@ public final class Db3PermissionsAPI: Sendable {
     /// app's `signedOutAccess` is on, a server function may then serve it to
     /// callers who hold no sharing level on it, signed out included; public
     /// access never lets anyone open, sync, list or read it through a db3
-    /// route. An app owner or admin only: a member, the db3's owner included,
+    /// route. A console admin only: a member, the db3's owner included,
     /// is refused 403.
     ///
     /// Waits first for a pending create of the db3 to commit: throws `.pendingCreate`
@@ -262,7 +262,7 @@ public final class Db3PermissionsAPI: Sendable {
         return try await transport.request(method: .post, path: path("access-requests"), body: options)
     }
 
-    /// The pending access requests (the db3's owner and app admins).
+    /// The pending access requests (the db3's owner and console admins).
     ///
     /// Waits first for a pending create of the db3 to commit: throws `.pendingCreate`
     /// offline or after 30 seconds, or the create's refusal (see ``Db3API``).

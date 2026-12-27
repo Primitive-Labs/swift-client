@@ -444,8 +444,10 @@ public final class AuthAPI: @unchecked Sendable {
         _getOfflineGrantStatus()
     }
 
-    /// Renew the offline grant while online. Mirrors JS
-    /// `auth.renewOfflineGrantOnline(...)`. Returns whether renewal succeeded.
+    /// Renew the offline grant while online, never with less protection than
+    /// the stored grant has. Mirrors JS `auth.renewOfflineGrantOnline(...)`.
+    /// Returns whether renewal succeeded; `false` leaves the stored grant as
+    /// it was.
     /// - Stability: production
     @discardableResult
     public func renewOfflineGrant(

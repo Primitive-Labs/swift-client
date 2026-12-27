@@ -91,11 +91,6 @@ public struct DocumentInfo: Decodable, Sendable, Equatable {
     public let accessSource: DocumentAccessSource?
     /// The document's "anyone with the link" access level, or `nil` when link
     /// access is off. Visible to everyone who can open the document.
-    ///
-    /// To read this for a document you can *manage* but not read (an app owner
-    /// inspecting a member's private document), use
-    /// `documents.getLinkAccess(documentId:)` — the document GET is gated on
-    /// content access and would fail.
     public let linkAccess: DocumentLinkAccessLevel?
     /// `3` for a record-log document, `1` for an ordinary one, `nil` when the
     /// server did not say — which is every document described before formats
@@ -574,6 +569,11 @@ public enum DocumentLinkAccessLevel: RawRepresentable, CaseIterable, Codable, Se
 /// `.resource` means the caller is a member of the platform resource that
 /// holds the db3, such as an agent session, and reads it as a `reader`; only
 /// the `db3/*` routes answer it.
+/// `.collection` means the caller is a member of a collection that holds the
+/// db3; only the `db3/*` routes answer it. There, `.group` means a member of a
+/// group that holds the db3, also when the group holds it because a collection
+/// is shared with the group. `Db3Info.accessSourceId` names the collection or
+/// the group.
 ///
 /// A document or db3 answer whose `accessSource` names a value this client
 /// does not know decodes with `accessSource == nil`, so a later value never
@@ -590,6 +590,7 @@ public enum DocumentAccessSource: String, Codable, Sendable {
     case link
     case app
     case resource
+    case collection
 
     /// The `accessSource` under `key`: `nil` when it is absent, null, or a
     /// value this client does not know, rather than a decode failure.
@@ -614,7 +615,7 @@ public struct LinkAccessResult: Decodable, Sendable, Equatable {
     /// The db3's share link, `<db3Id>.<key>`: answered by a db3's
     /// `setLinkAccess`, `getLinkAccess` and `rotateLink` to a caller who
     /// manages the link (the db3's owner, an explicit `read-write` editor,
-    /// an app owner or admin, a function under system authority), and only
+    /// a console admin, a function under system authority), and only
     /// while the link is keyed. Hand it to the people you share with; they
     /// open the db3 with `client.db3.useLink(_:)`.
     /// - Stability: beta
@@ -827,14 +828,19 @@ public struct DocumentAccessResult: Decodable, Sendable {
     public let hasAccess: Bool
     public let permission: DocumentAccessLevel?
     /// How the access was obtained: `"owner"`, `"grant"`, `"group"` or
-    /// `"link"`. Present whenever `hasAccess` is true.
+    /// `"link"`, and from `client.db3.validateAccess(_:userId:)` also `"app"`,
+    /// `"resource"`, or `"collection"` for a member of a collection that holds
+    /// the db3. Present whenever `hasAccess` is true.
     public let accessSource: String?
-    /// The SUBJECT's role in the app (`"owner"`, `"admin"`, `"member"`),
-    /// present only when a `userId` was named.
+    /// With `accessSource` `"collection"`, the collection's id; with
+    /// `"group"`, the group's id; `nil` otherwise. Only
+    /// `client.db3.validateAccess(_:userId:)` answers it.
+    public let accessSourceId: String?
+    /// The SUBJECT's role in the app, `"member"` for every app user; present
+    /// only when a `userId` was named.
     ///
-    /// Reported beside `permission`, never folded into it: an `admin` or
-    /// `owner` with no grant may change a document's tags, and may not write
-    /// its content. Gate a content write on `permission` alone.
+    /// Reported beside `permission`, never folded into it: decide on
+    /// `permission` alone.
     public let appRole: String?
     public let error: String?
 }

@@ -199,7 +199,7 @@ public struct JsBaoErrorCode: RawRepresentable, Sendable, Hashable, CustomString
     /// `ready()` throws it and `Db3GoneEvent` carries it
     /// (`reason: .clientOutdated`). Update the client; the rows stay readable.
     public static let db3ClientOutdated = JsBaoErrorCode(rawValue: "DB3_CLIENT_OUTDATED")
-    /// The db3's sync is off (an admin or a function turned it off): no socket
+    /// The db3's sync is off (a console admin or a function turned it off): no socket
     /// reaches it. A subscription's `ready()` throws it, and the db3 is gone
     /// with `Db3GoneEvent.Reason.syncOff`, until its sync is on again.
     public static let db3SyncOff = JsBaoErrorCode(rawValue: "DB3_SYNC_OFF")
@@ -279,8 +279,8 @@ public struct JsBaoErrorCode: RawRepresentable, Sendable, Hashable, CustomString
     /// A create, alias create or type attach the caller's role may not make:
     /// the type says `create = "admins"` in its file, or the db3 is
     /// untyped and the app says `untypedDb3Create = "admins"` in app.toml.
-    /// `details["type"]` names the type (`null` for an untyped db3). App
-    /// admins, owners and server functions create as before. A local-first
+    /// `details["type"]` names the type (`null` for an untyped db3). Console
+    /// admins and server functions create as before. A local-first
     /// create returns first and reports it as `Db3CreateFailedEvent`.
     public static let db3CreateRoleRequired = JsBaoErrorCode(rawValue: "DB3_CREATE_ROLE_REQUIRED")
     /// A subscribe or refresh of a db3 whose type the build was not generated

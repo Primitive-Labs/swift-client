@@ -147,7 +147,8 @@ public struct AuthRefreshDeferredEvent: JsBaoEventPayload {
 public struct OfflineAuthEnabledEvent: JsBaoEventPayload {
     public static var eventKey: JsBaoEvent { .offlineAuthEnabled }
 
-    /// How the grant is protected, e.g. `"signed"` or `"biometric"`.
+    /// How the grant is protected: `"signed"`, `"largeBlob"` (Face ID /
+    /// Touch ID) or `"pin"`.
     public let method: String
 
     public init(method: String) {
@@ -176,10 +177,10 @@ public struct OfflineAuthFailedEvent: JsBaoEventPayload {
     /// Why the unlock failed, e.g. `"expired"` or `"biometric_cancelled"`.
     /// For a PIN-protected grant: `"pin_required"` (no PIN provider was
     /// given), `"pin_incorrect"` (a wrong or empty PIN; the grant is kept),
-    /// `"invalid_grant"` (the stored grant cannot be read), `"interrupted"`
-    /// (a sign-out, a token or a change of the stored grant came while the
-    /// PIN was asked), and `"pin_unverified"` for a PIN grant stored without
-    /// PIN protection.
+    /// `"invalid_grant"` (the stored grant cannot be read), and `"pin_unverified"` for a PIN grant stored without
+    /// PIN protection. For a PIN or biometric grant: `"interrupted"` (a
+    /// sign-out, a token or a change of the stored grant came while the PIN or
+    /// Face ID / Touch ID was asked).
     public let reason: String
 
     public init(reason: String) {

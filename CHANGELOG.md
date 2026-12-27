@@ -20,6 +20,94 @@ true: the mirror has no tags. Corrected in #2367.)
 
 ## Unreleased
 
+### Fixed: a db3 you hold follows an access change made while the device was away
+
+When a member's access to a db3 changes while their device is disconnected,
+the document listing read at the next connect now gives the new level to the
+copy on the device, whether or not the app is subscribed to it. A reader made a
+writer can save at once, a writer made a reader has local saves refused with
+`.writeAccessDenied`, and `PermissionEvent` and `client.db3.state(_:)` carry the
+new level. The listing names a member's direct grant only, so when it names less
+than the client knows, the client reads the db3's own level first: a member who
+may write through a group keeps writing. Before, the copy kept its old level
+until the app subscribed to the db3. The listing is now also read by a device
+that holds only db3s. The client reads it at most once every five minutes.
+
+### Fixed: `preferBiometric` with `allowPinFallback` falls back to the PIN
+
+`enableOfflineAccess(options:)` with `preferBiometric` and `allowPinFallback`
+both `true`, on a device with no usable biometrics (none enrolled, no
+hardware, or the app was refused Face ID), stores a grant that only the
+user's PIN opens (`method` `"pin"`), as the Kotlin and JavaScript clients do;
+the PIN options were ignored. With no `pinProvider`, or an empty PIN, nothing
+is requested or stored and the result is `enabled: false` with reason
+`"pin_required"`. With usable biometrics the grant is biometric, as before, and
+no PIN is asked. Pass a `pinProvider` to `unlockOffline(pinProvider:)` when you
+enable with the fallback.
+
+### Fixed: `preferBiometric` alone never replaces a grant it cannot protect
+
+`enableOfflineAccess(options:)` with `preferBiometric` and no `allowPinFallback`,
+on a device with no usable biometrics, answers `enabled: false` with reason
+`"biometric_unavailable"`. It sends no request and leaves any stored grant
+alone; before, it deleted the stored grant and then failed. Handle
+`enabled: false`, or set `allowPinFallback` with a `pinProvider`.
+
+### Fixed: `enableOfflineAccess` says which protection was stored
+
+The result's `method` is `"signed"`, `"largeBlob"` (Face ID / Touch ID) or
+`"pin"`; it was always `nil`.
+
+### Fixed: a renewal never weakens the offline grant
+
+`renewOfflineGrantOnline()` and `auth.renewOfflineGrant()` keep a Face ID /
+Touch ID grant behind Face ID / Touch ID, whatever the options, and show no
+prompt; with no options they replaced it with an unprotected grant. When
+biometrics are no longer usable the renewal answers `false` and leaves the
+stored grant; call `enableOfflineAccess(options:)` to store one with other
+protection. A renewal also answers `false` when the grant is revoked or
+replaced while it runs, by the same client or another client of the app in the
+same process.
+
+### Fixed: `retention.preserveOnSignOut` is honoured
+
+A grant enabled with `OfflineRetentionOptions(preserveOnSignOut: false)` is
+removed by every `logout()`; the option was ignored. With `true`, or no
+`retention`, a plain `logout()` keeps the grant, as before. A renewal keeps the
+policy unless its options state another.
+
+### Fixed: no offline grant is stored for a user who changed meanwhile
+
+When the user signs out or another signs in while `enableOfflineAccess` or
+`renewOfflineGrantOnline` asks for the PIN or waits for the server, no grant is
+stored for anyone: enabling throws `JsBaoError` `.unavailable` and renewing
+answers `false`. The grant was stored for whoever was signed in at the end.
+
+### Fixed: a sign-out during Face ID / Touch ID stops the unlock
+
+`unlockOffline()` for a biometric grant answers `false` with
+`OfflineAuthFailedEvent` reason `"interrupted"` when a sign-out, a sign-in or a
+new token comes while the prompt is open, as PIN unlocks do. It signed the
+grant's user in after the sign-out.
+### Added: `DocumentAccessSource.collection` and `accessSourceId`
+
+- For a member of a collection that holds a db3, `client.db3.get(_:)` answers
+  `accessSource == .collection`. It answered `nil` before, so code that read
+  `nil` for these members checks for `.collection`. A `switch` over
+  `DocumentAccessSource` with no `default` needs the new case.
+- `Db3Info` and `DocumentAccessResult`, the result of
+  `client.db3.validateAccess(_:userId:)`, gain `accessSourceId`: the
+  collection's id when the source is a collection, the group's id when it is a
+  group, `nil` otherwise. `DocumentAccessResult.accessSource` is still a string
+  (`"collection"`).
+
+```swift
+let info = try await client.db3.get(db3Id)
+if info.accessSource == .collection, let collectionId = info.accessSourceId {
+    print("shared through collection \(collectionId)")
+}
+```
+
 ### Breaking: `evictAllLocal()` removes synced database copies
 
 `client.evictAllLocal()` removes the device's copies of synced databases, as the

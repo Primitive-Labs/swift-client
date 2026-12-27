@@ -16,7 +16,7 @@ public final class InvitationsAPI: @unchecked Sendable {
 
     // MARK: - Invitations
 
-    /// Check the caller's invitation quota. Admins/owners always get
+    /// Check the caller's invitation quota. Console admins always get
     /// `unlimited: true`.
     /// - Stability: production
     public func quota() async throws -> InvitationQuota {
@@ -24,14 +24,15 @@ public final class InvitationsAPI: @unchecked Sendable {
     }
 
     /// Create an app-level invitation. Members can create invitations
-    /// when `memberInvitationsEnabled` is true; admins/owners always can.
+    /// when `memberInvitationsEnabled` is true; console admins always can.
     /// Only `params.email` is required.
     /// - Stability: production
     public func create(params: CreateInvitationParams) async throws -> AppInvitationInfo {
         try await transport.request(method: .post, path: "/invitations", body: params)
     }
 
-    /// List app-level invitations (admin/owner only). Returns a typed
+    /// List app-level invitations. A console admin lists every invitation; a
+    /// member lists the ones they sent. Returns a typed
     /// `{ items, hasMore, nextCursor? }` page.
     /// - Stability: production
     public func list(
@@ -46,13 +47,14 @@ public final class InvitationsAPI: @unchecked Sendable {
 
     /// Fetch a single app invitation by id. Includes `inviteToken` so
     /// callers can build their own accept-page CTA.
-    /// Permissions: app admin/owner, OR the original inviter.
+    /// Permissions: console admin, OR the original inviter.
     /// - Stability: production
     public func get(invitationId: String) async throws -> AppInvitationInfo {
         try await transport.request(method: .get, path: "/invitations/\(invitationId)")
     }
 
-    /// Delete an app-level invitation (admin/owner only). Cascade-deletes
+    /// Delete an app-level invitation (a console admin, or the member who sent
+    /// it). Cascade-deletes
     /// any linked deferred grants.
     /// - Stability: production
     public func delete(invitationId: String) async throws -> InvitationDeleteResult {
@@ -79,7 +81,7 @@ public final class InvitationsAPI: @unchecked Sendable {
 
     // MARK: - Deferred grants
 
-    /// List pending deferred grants (admin/owner only). Grants are
+    /// List pending deferred grants (console admins only). Grants are
     /// permissions/memberships created for users who haven't signed up
     /// yet — they activate when the user accepts the linked invitation.
     /// Returns a typed `{ items, hasMore, nextCursor? }` page; each grant is a
@@ -111,7 +113,7 @@ public final class InvitationsAPI: @unchecked Sendable {
         )
     }
 
-    /// Revoke a deferred grant. Admins/owners can revoke any; the
+    /// Revoke a deferred grant. Console admins can revoke any; the
     /// original granter can revoke their own.
     ///
     /// - Parameter type: `.document` or `.group` — required because

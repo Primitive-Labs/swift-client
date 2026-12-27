@@ -421,16 +421,15 @@ public struct LogoutOptions: Sendable {
 // MARK: Offline access result
 
 /// Result of `auth.enableOfflineAccess(...)`. Mirrors JS
-/// `{ enabled: boolean; method?; reason? }`. Decoded from the grant
-/// response the controller returns.
+/// `{ enabled: boolean; method?; reason? }`.
 public struct EnableOfflineAccessResult: Decodable, Sendable, Equatable {
-    /// Whether offline access is now enabled. Defaults to `true` when the
-    /// controller succeeds but the response omits the flag (the JS happy path
-    /// returns `{ enabled: true }`).
+    /// Whether a grant was stored.
     public let enabled: Bool
-    /// The unlock method established (`"largeBlob"`, `"pin"`, or `"signed"`).
+    /// The protection the grant was stored with: `"largeBlob"` (Face ID /
+    /// Touch ID), `"pin"`, or `"signed"` (none). `nil` when `enabled` is false.
     public let method: String?
-    /// Reason offline access could not be enabled, when `enabled` is false.
+    /// Why nothing was stored, when `enabled` is false: `"pin_required"` or
+    /// `"biometric_unavailable"`.
     public let reason: String?
 
     public init(enabled: Bool, method: String? = nil, reason: String? = nil) {

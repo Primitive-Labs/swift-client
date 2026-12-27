@@ -143,15 +143,21 @@ public final class DocumentsAPI: @unchecked Sendable {
         _ items: [DocumentInfo],
         authoritative: Bool,
         retainIds: Set<String>,
-        evictOnly: [DocumentManager.EvictionCandidate]? = nil
+        evictOnly: [DocumentManager.EvictionCandidate]? = nil,
+        levelsSince: UInt64,
+        isCurrent: () -> Bool
     ) async {
         guard let documentManager else { return }
-        await documentManager.handleServerDocuments(
+        let lowered = await documentManager.handleServerDocuments(
             items.map { LocalFirstListing.serverDocumentPayload($0) },
             authoritative: authoritative,
             retainIds: retainIds,
-            evictOnly: evictOnly
+            evictOnly: evictOnly,
+            levelsSince: levelsSince,
+            directGrantsOnly: true,
+            sessionEnded: { !isCurrent() }
         )
+        await documentManager.confirmLowerLevels(lowered, sessionEnded: { !isCurrent() })
     }
 
     /// Whether the persisted metadata rows have been read back into the local
@@ -216,7 +222,9 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// `seenIds` is what the caller's response already accounted for. When no
     /// cached document is missing from it there is nothing an authoritative
     /// pass could delete, and the walk is skipped: an app whose scope fits in
-    /// one unpaged response pays no extra request.
+    /// one unpaged response pays no extra request. A cached db3 is walked for
+    /// all the same: it is never evicted, but the walk brings its level, which
+    /// may have changed while this client was away (#7757).
     ///
     /// Those same missing documents are also the *only* ones the walk may
     /// evict, captured here with their metadata stamps and handed back to the
@@ -240,7 +248,8 @@ public final class DocumentsAPI: @unchecked Sendable {
         let candidates = documentManager.evictionCandidateSnapshot(
             seenIds: seenIds, retainIds: retainIds
         )
-        guard !candidates.isEmpty else { return }
+        guard !candidates.isEmpty || documentManager.cachesServerDb3 else { return }
+        let levelsSince = documentManager.startLevelRead()
 
         // #2951 removed the legacy `GET /documents` union list, so the scope
         // is the pair that replaced it — `me/owned-documents` plus
@@ -327,7 +336,9 @@ public final class DocumentsAPI: @unchecked Sendable {
             union,
             authoritative: true,
             retainIds: retainIds,
-            evictOnly: candidates
+            evictOnly: candidates,
+            levelsSince: levelsSince,
+            isCurrent: isCurrent
         )
     }
 
@@ -677,7 +688,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// Passing `userId` asks about THAT user instead of the caller:
     /// the answer is what the document routes would enforce for them, across
     /// direct grants, group grants (collection membership included) and
-    /// "anyone with the link" access. An app owner or admin may name anyone;
+    /// "anyone with the link" access. A console admin may name anyone;
     /// a member may name only themselves. Passing nothing keeps the call
     /// exactly as it was, body and all.
     ///
@@ -738,8 +749,8 @@ public final class DocumentsAPI: @unchecked Sendable {
     /// Revoke one pending invitation's grants on this document: the
     /// `invitationId` that `listPendingInvitations(documentId:)` lists. The
     /// invitation, its token and its grants on other resources stay, so the
-    /// invitee's signup still resolves those. Only the grant's grantor or an
-    /// app owner or admin may revoke it; a refusal is thrown as an
+    /// invitee's signup still resolves those. Only the grant's grantor or a console
+    /// admin may revoke it; a refusal is thrown as an
     /// `HttpError` (403, 404 when the document has no unaccepted grant of the
     /// invitation, 409 `ALREADY_RESOLVED`).
     /// Sends `DELETE /documents/:documentId/pending-invitations/:invitationId`.
@@ -778,7 +789,7 @@ public final class DocumentsAPI: @unchecked Sendable {
 
     /// Turn on "anyone with the link" access for a document. Any signed-in app
     /// user who has the document id then resolves to at least `level` without
-    /// an explicit grant. Requires document owner, app owner, or read-write
+    /// an explicit grant. Requires document owner, console admin, or read-write
     /// editor. Mirrors js-bao's `documents.setLinkAccess(id, level)`.
     ///
     /// - Parameters:
@@ -805,9 +816,8 @@ public final class DocumentsAPI: @unchecked Sendable {
 
     /// Read the current "anyone with the link" state for a document.
     /// Authorized for any caller who can read the document OR manage its
-    /// sharing (document owner, app owner, or read-write editor), so an app
-    /// owner can inspect the state without a content grant — which the
-    /// content-gated `get(documentId:)` would refuse. Returns
+    /// sharing (document owner, console admin, or read-write editor), so a console
+    /// admin can inspect the state without a content grant. Returns
     /// `linkAccess == nil` when link access is off.
     ///
     /// Mirrors js-bao's `documents.getLinkAccess(id)`. No client-side
@@ -955,7 +965,7 @@ public final class DocumentsAPI: @unchecked Sendable {
     // MARK: - Access requests
 
     /// Request access to a document the current user doesn't have a
-    /// permission grant on. Owners (and app admins) can approve/deny
+    /// permission grant on. Owners (and console admins) can approve/deny
     /// via `listAccessRequests` / `approveAccessRequest` /
     /// `denyAccessRequest`.
     /// - Stability: production
@@ -972,7 +982,7 @@ public final class DocumentsAPI: @unchecked Sendable {
         )
     }
 
-    /// List pending access requests for a document. Owner/admin only.
+    /// List pending access requests for a document. The document's owner or a console admin only.
     /// - Stability: production
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func listAccessRequests(
@@ -985,7 +995,7 @@ public final class DocumentsAPI: @unchecked Sendable {
         )
     }
 
-    /// Approve a pending access request. Owner/admin only.
+    /// Approve a pending access request. The document's owner or a console admin only.
     /// - Stability: production
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func approveAccessRequest(
@@ -1003,7 +1013,7 @@ public final class DocumentsAPI: @unchecked Sendable {
         )
     }
 
-    /// Deny a pending access request. Owner/admin only.
+    /// Deny a pending access request. The document's owner or a console admin only.
     /// - Stability: production
     @available(*, deprecated, message: "The documents family is deprecated: build on db3 (client.db3). It keeps answering until a later removal project. (api-surface-stability)")
     public func denyAccessRequest(

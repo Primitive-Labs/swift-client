@@ -250,6 +250,16 @@ final class OutboundUnsyncedFlagRaceTests: XCTestCase {
 
     // MARK: - #2105: overlapping flushes over a drained-but-unsent batch
 
+    /// Waits for no flush to own the document. Each edit schedules a flush of its
+    /// own, so with several queued a late one can take ownership of the already
+    /// drained queue just after an earlier one cleared the flag, and release it a
+    /// moment later. A leaked owner never releases, so the wait still fails.
+    private func eventuallyFlushReleased(_ client: JsBaoClient, _ documentId: String) async throws {
+        try await eventually(timeout: 5, description: "flush ownership released for \(documentId)") {
+            !client.isOutboundFlushInProgressForTest(documentId)
+        }
+    }
+
     /// A client with the shipped 50 ms outbound debounce, for the
     /// "no permanently-stuck flag" check.
     private func makeDefaultDebounceClient() -> JsBaoClient {
@@ -335,8 +345,7 @@ final class OutboundUnsyncedFlagRaceTests: XCTestCase {
             [Data([1, 2, 3]).base64EncodedString(), Data([4, 5, 6]).base64EncodedString()],
             "each queued update must be transmitted exactly once, in order"
         )
-        XCTAssertFalse(client.isOutboundFlushInProgressForTest(documentId),
-                       "flush ownership must be released once the drain completes")
+        try await eventuallyFlushReleased(client, documentId)
 
         await client.destroy()
     }
@@ -535,8 +544,7 @@ final class OutboundUnsyncedFlagRaceTests: XCTestCase {
             }
             XCTAssertEqual(client.pendingOutboundUpdateCountForTest(documentId), 0,
                            "queue drained (\(label))")
-            XCTAssertFalse(client.isOutboundFlushInProgressForTest(documentId),
-                           "flush ownership released (\(label))")
+            try await eventuallyFlushReleased(client, documentId)
 
             await client.destroy()
         }
@@ -693,8 +701,7 @@ final class OutboundUnsyncedFlagRaceTests: XCTestCase {
         }
         XCTAssertEqual(sends.value, [Data([1, 2, 3]).base64EncodedString()],
                        "the retained update must reach the socket exactly once after the retry")
-        XCTAssertFalse(client.isOutboundFlushInProgressForTest(documentId),
-                       "flush ownership must be released once the batch drains")
+        try await eventuallyFlushReleased(client, documentId)
 
         await client.destroy()
     }

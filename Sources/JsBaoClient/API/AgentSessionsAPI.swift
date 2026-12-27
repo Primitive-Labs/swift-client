@@ -29,8 +29,8 @@ public final class AgentsAPI: @unchecked Sendable {
 /// A session is created by a server function (`ctx.agents.createSession`);
 /// from a client you list the sessions you own or belong to, open one as a
 /// live view, send messages, answer calls, record events, cancel a turn and
-/// mark a session read, and — as its owner — rename it, delete it and manage its members. App
-/// owners and admins may also list any user's sessions and get or delete any
+/// mark a session read, and — as its owner — rename it, delete it and manage its members. Console
+/// admins may also list any user's sessions and get or delete any
 /// session.
 ///
 /// A refusal throws `HttpError` whose `serverCode` is the server's code
@@ -76,8 +76,8 @@ public final class AgentSessionsAPI: @unchecked Sendable {
         return envelope.page
     }
 
-    /// Get one session. Members, the owner, app owners and admins may; anyone
-    /// else is answered `AGENT_SESSION_NOT_FOUND`. App owners and admins also
+    /// Get one session. The owner, members and console admins may; anyone
+    /// else is answered `AGENT_SESSION_NOT_FOUND`. Console admins also
     /// receive `object`, `turnContexts` and `lastTurn`.
     /// - Stability: beta
     public func get(sessionId: String) async throws -> AgentSessionInfo {
@@ -98,8 +98,8 @@ public final class AgentSessionsAPI: @unchecked Sendable {
         }
     }
 
-    /// Delete a session with its conversation and files (the owner, an app
-    /// owner or an admin). A repeated delete finishes one that was
+    /// Delete a session with its conversation and files (the owner or a console
+    /// admin). A repeated delete finishes one that was
     /// interrupted and answers as the first did; once the session is gone it
     /// is refused `AGENT_SESSION_NOT_FOUND`.
     /// Once it returns, this client's queued uploads to the session, and the
@@ -208,7 +208,7 @@ public final class AgentSessionsAPI: @unchecked Sendable {
     /// or a viewer): its `hasUnread` is `false` in `list` and `get`, on every
     /// device, until the next activity. Call it when the user opens the
     /// session; an open view's `markRead()` does the same and updates its
-    /// `info`. An app owner or admin who is not in the session is refused
+    /// `info`. A console admin is refused
     /// with `AGENT_SESSION_MEMBER_ONLY`.
     /// - Stability: beta
     @discardableResult
@@ -262,7 +262,7 @@ public final class AgentSessionsAPI: @unchecked Sendable {
         }
     }
 
-    /// Download a session's file (members, the owner, app owners and admins).
+    /// Download a session's file (the owner, members and console admins).
     /// A refusal throws `HttpError` with the server's code:
     /// `AGENT_SESSION_ATTACHMENT_NOT_FOUND` for an id the session does not
     /// hold, `AGENT_SESSION_NOT_FOUND` without standing.

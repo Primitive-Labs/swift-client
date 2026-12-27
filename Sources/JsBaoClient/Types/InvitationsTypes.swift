@@ -41,7 +41,7 @@ public struct AppInvitationInfo: Decodable, Sendable, Equatable {
     public let status: InvitationStatus?
 }
 
-/// The caller's invitation quota. Admins/owners always get `unlimited: true`.
+/// The caller's invitation quota. Console admins always get `unlimited: true`.
 /// Mirrors JS `InvitationQuota`.
 public struct InvitationQuota: Decodable, Sendable, Equatable {
     public let used: Int

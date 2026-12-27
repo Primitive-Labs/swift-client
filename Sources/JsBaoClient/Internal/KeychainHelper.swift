@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import Security
 
 /// Where the auth controller keeps the offline grant. `KeychainHelper` in
@@ -8,6 +9,9 @@ protocol OfflineGrantKeychain: Sendable {
     func load(key: String) throws -> Data?
     func delete(key: String) throws
     func exists(key: String) -> Bool
+    /// Whether a grant saved with `requireBiometric` could be opened on this
+    /// device. Shows no prompt.
+    var biometricsUsable: Bool { get }
 }
 
 /// Thin wrapper around the iOS/macOS Keychain for storing offline access grants.
@@ -54,6 +58,15 @@ final class KeychainHelper: OfflineGrantKeychain, @unchecked Sendable {
         guard status == errSecSuccess else {
             throw KeychainError.saveFailed(status)
         }
+    }
+
+    /// False with no biometric hardware, none enrolled, or the app refused the
+    /// use of it. A lockout after failed attempts ends with the passcode, so
+    /// biometrics still count as usable.
+    var biometricsUsable: Bool {
+        var error: NSError?
+        if LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) { return true }
+        return error?.domain == LAError.errorDomain && error?.code == LAError.Code.biometryLockout.rawValue
     }
 
     /// Load data from the Keychain. If the item requires biometric authentication,

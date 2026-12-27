@@ -171,6 +171,10 @@ final class ThrowawayGrantKeychain: OfflineGrantKeychain, @unchecked Sendable {
         ]
     }
 
+    /// A file keychain asks for no biometric; a grant that prefers one is
+    /// stored as on a device that has it.
+    var biometricsUsable: Bool { true }
+
     func save(key: String, data: Data, requireBiometric: Bool) throws {
         try? delete(key: key)
         let item: [String: Any] = [

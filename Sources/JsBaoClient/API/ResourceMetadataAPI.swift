@@ -12,11 +12,11 @@ import Foundation
 /// `ResourceMetadataAPI` (`src/client/api/resourceMetadataApi.ts`)
 /// method-for-method over the same REST endpoints.
 ///
-/// Metadata is grouped into named **categories** defined by an app admin.
+/// Metadata is grouped into named **categories** defined by a console admin.
 /// This namespace covers **values only**.
 ///
 /// Reads are gated per category by its `readRule` and writes by its
-/// `writeRule`, with an app-level owner/admin bypass; a resource-level
+/// `writeRule`; a console admin bypasses both, and a resource-level
 /// permission never bypasses. A denial surfaces as an `HttpError` with status
 /// 403.
 ///
@@ -198,7 +198,7 @@ public final class ResourceMetadataAPI: @unchecked Sendable {
     /// List every stored metadata category on one resource.
     ///
     /// Only categories the caller may read are returned (each gated by its
-    /// `readRule`, with the app-level owner/admin bypass); a resource with no
+    /// `readRule`, which a console admin bypasses); a resource with no
     /// metadata comes back with an empty `categories` array rather than an
     /// error.
     /// - Stability: experimental

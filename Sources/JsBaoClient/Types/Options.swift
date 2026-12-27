@@ -700,8 +700,10 @@ public struct SyncMetadataOptions: Sendable {
 /// Retention policy for a stored offline grant. Mirrors the JS
 /// `EnableOfflineAccessOptions.retention` bag (`{ preserveOnSignOut? }`).
 public struct OfflineRetentionOptions: Sendable {
-    /// When `true`, the stored grant survives a sign-out so the user can
-    /// unlock offline without re-authenticating online first.
+    /// `false`: every `logout()` removes the grant. `true` or `nil`: a plain
+    /// `logout()` keeps it, so the user can unlock offline without
+    /// re-authenticating online first. `logout()` with `revokeOffline`
+    /// removes it either way.
     public var preserveOnSignOut: Bool?
 
     public init(preserveOnSignOut: Bool? = nil) {
@@ -719,20 +721,25 @@ public struct OfflineRetentionOptions: Sendable {
 /// protected by the user's PIN, which `unlockOffline(pinProvider:)` unlocks.
 public struct EnableOfflineAccessOptions: Sendable {
     /// Opt in to a biometric-protected (Face ID / Touch ID) grant. Defaults to
-    /// `false` — matching JS, where the default grant is `"signed"`.
+    /// `false` — matching JS, where the default grant is `"signed"`. With no
+    /// usable biometrics on the device, the grant is protected by the PIN when
+    /// `allowPinFallback` is `true`; otherwise nothing is stored and the result
+    /// is `enabled: false` with reason `"biometric_unavailable"`.
     public var preferBiometric: Bool
-    /// Protect the grant with the user's PIN (when `preferBiometric` is
-    /// `false`): `pinProvider` is asked once, before the grant is requested,
-    /// and the grant is stored sealed under a key derived from the PIN. With
-    /// no `pinProvider`, or one that answers an empty PIN, nothing is stored
-    /// and the result is `enabled: false` with reason `"pin_required"`.
+    /// Protect the grant with the user's PIN when `preferBiometric` is `false`
+    /// or the device has no usable biometrics: `pinProvider` is asked once,
+    /// before the grant is requested, and the grant is stored sealed under a
+    /// key derived from the PIN. When the PIN is needed and there is no
+    /// `pinProvider`, or it answers an empty PIN, nothing is stored and the
+    /// result is `enabled: false` with reason `"pin_required"`.
     public var allowPinFallback: Bool
     /// Grant time-to-live in days (server-enforced). Defaults to 14.
     public var ttlDays: Int
-    /// Retention policy for the stored grant (e.g. preserve on sign-out).
+    /// Whether the grant survives a sign-out. Stored with the grant; a renewal
+    /// that states none keeps the stored grant's.
     public var retention: OfflineRetentionOptions?
     /// Async provider that supplies the user's PIN when `allowPinFallback` is
-    /// set, asked once per call. Mirrors JS `pinProvider: () => Promise<string>`.
+    /// set and a PIN will protect the grant, asked once per call. Mirrors JS `pinProvider: () => Promise<string>`.
     public var pinProvider: (@Sendable () async -> String)?
 
     public init(

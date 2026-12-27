@@ -34,7 +34,7 @@ public final class CollectionsAPI: @unchecked Sendable {
         return PaginatedResult(items: page.items, nextCursor: page.nextCursor, hasMore: page.hasMore)
     }
 
-    /// List every collection in the app (admin-only). Non-admin callers
+    /// List every collection in the app (console admins only). Other callers
     /// receive a 403. Unlike `list()`, returned items do not carry the
     /// caller's `role`. Mirrors js-bao's `collections.listAll(options)`.
     /// - Stability: production
@@ -64,7 +64,7 @@ public final class CollectionsAPI: @unchecked Sendable {
         try await transport.request(method: .patch, path: "/collections/\(collectionId)", body: params)
     }
 
-    /// Delete a collection. Only the owner, or an app owner or admin, may
+    /// Delete a collection. Only the owner, or a console admin, may
     /// delete.
     /// - Stability: production
     public func delete(collectionId: String) async throws -> SuccessResult {
@@ -149,8 +149,8 @@ public final class CollectionsAPI: @unchecked Sendable {
         return PaginatedResult(items: page.items, nextCursor: page.nextCursor, hasMore: page.hasMore)
     }
 
-    /// List collections that contain a specific document. For non-admin
-    /// callers this returns only collections the caller is a direct member of.
+    /// List collections that contain a specific document. For a caller who is
+    /// not a console admin this returns only collections the caller is a direct member of.
     /// - Stability: production
     @available(*, deprecated, message: "GET documents/{documentId}/collections is deprecated with the documents family: build on db3 (client.db3); for a db3, call client.db3.listCollections(_:options:). It keeps answering until a later removal project. (api-surface-stability)")
     public func listCollectionsForDocument(documentId: String, options: PaginationOptions? = nil) async throws -> PaginatedResult<DocumentCollectionInfo> {
@@ -304,7 +304,7 @@ public final class CollectionsAPI: @unchecked Sendable {
     /// Revoke one pending invitation's grants on a collection: the
     /// `invitationId` that `listPendingInvitations(collectionId:)` lists. The
     /// invitation and its grants on other resources stay. The grant's adder,
-    /// an app owner or admin, or a caller the collection's role table lets
+    /// a console admin, or a caller the collection's role table lets
     /// manage its members may revoke it; a refusal is thrown as an
     /// `HttpError`. Mirrors js-bao's
     /// `collections.revokePendingInvitation(collectionId, invitationId)`.

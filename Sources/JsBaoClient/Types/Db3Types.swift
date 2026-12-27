@@ -67,7 +67,7 @@ struct Db3RowFields: Decodable, Equatable {
 ///
 /// One type for every route that answers a db3: a field a route does not send
 /// decodes to its default (`tags` to `[]`; `metadata`, `permission`,
-/// `accessSource`, `grantedAt` and `grantedBy` to `nil`), and a null `title`
+/// `accessSource`, `accessSourceId`, `grantedAt` and `grantedBy` to `nil`), and a null `title`
 /// to `""`. `via` is set only on a `listMine(_:)` row.
 ///
 /// ```swift
@@ -97,10 +97,15 @@ public struct Db3Info: Decodable, Sendable, Equatable {
     /// holder, each `listMine` row); `nil` otherwise. A level this client
     /// does not know is `.unknown`.
     public let permission: DocumentAccessLevel?
-    /// How the caller holds it, when `get` answers it (`.app` for an app
-    /// grant, `.resource` for a member of the resource that holds it); `nil`
-    /// when absent or a value this client does not know.
+    /// How the caller holds it, when `get` answers it (`.collection` for a
+    /// member of a collection that holds it, `.group` for a member of a group
+    /// that holds it, `.app` for an app grant, `.resource` for a member of the
+    /// resource that holds it); `nil` when absent or a value this client does
+    /// not know.
     public let accessSource: DocumentAccessSource?
+    /// With `accessSource` `.collection`, the collection's id; with `.group`,
+    /// the group's id; `nil` otherwise.
+    public internal(set) var accessSourceId: String? = nil
     public let grantedAt: String?
     /// Who made the grant, on a `listMine` row of the `shared` listing; `nil` otherwise.
     public let grantedBy: String?
@@ -109,7 +114,7 @@ public struct Db3Info: Decodable, Sendable, Equatable {
     /// `true` for a db3 that lives only on this device (`create(title:localOnly: true)`).
     public let localOnly: Bool
     /// `.reader` while the db3 is public, when `get` answers it: only to a
-    /// caller who manages its sharing (an app owner or admin, a function, its
+    /// caller who manages its sharing (a console admin, a function, its
     /// owner or a read-write grantee); `nil` otherwise.
     /// - Stability: beta
     public let publicAccess: Db3PublicAccessLevel?
@@ -154,7 +159,7 @@ public struct Db3Info: Decodable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case tags, metadata, permission, accessSource, grantedAt
+        case tags, metadata, permission, accessSource, accessSourceId, grantedAt
         case grantedBy
         case publicAccess, publicAccessUpdatedBy, publicAccessUpdatedAt
     }
@@ -174,6 +179,7 @@ public struct Db3Info: Decodable, Sendable, Equatable {
         metadata = try c.decodeIfPresent(JSONValue.self, forKey: .metadata)
         permission = try c.decodeIfPresent(DocumentAccessLevel.self, forKey: .permission)
         accessSource = DocumentAccessSource.lenient(c, forKey: .accessSource)
+        accessSourceId = (try? c.decodeIfPresent(String.self, forKey: .accessSourceId)) ?? nil
         grantedAt = try c.decodeIfPresent(String.self, forKey: .grantedAt)
         grantedBy = try c.decodeIfPresent(String.self, forKey: .grantedBy)
         via = nil
@@ -185,12 +191,14 @@ public struct Db3Info: Decodable, Sendable, Equatable {
 
     /// This row as the `via` listing answered it.
     func listed(via: Db3Via) -> Db3Info {
-        Db3Info(
+        var row = Db3Info(
             id: id, title: title, createdBy: createdBy, createdAt: createdAt, modifiedAt: modifiedAt, custodian: custodian,
             sync: sync, type: type, tags: tags, metadata: metadata, permission: permission, accessSource: accessSource,
             grantedAt: grantedAt, grantedBy: grantedBy, via: via, publicAccess: publicAccess,
             publicAccessUpdatedBy: publicAccessUpdatedBy, publicAccessUpdatedAt: publicAccessUpdatedAt
         )
+        row.accessSourceId = accessSourceId
+        return row
     }
 }
 

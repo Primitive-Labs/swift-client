@@ -243,8 +243,8 @@ public struct ResourceMetadataListEntry: Decodable, Sendable, Equatable {
 /// Result of `resourceMetadata.list`.
 ///
 /// Only categories the caller may read are returned: each is gated by its
-/// `readRule` with the app-level owner/admin bypass, so an admin sees every
-/// category while a plain member sees only the ones their rule permits. A
+/// `readRule`, which a console admin bypasses: they see every
+/// category, while a member sees only the ones their rule permits. A
 /// resource with no metadata returns an empty list.
 public struct ResourceMetadataListResult: Decodable, Sendable, Equatable {
     public let resourceType: String

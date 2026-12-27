@@ -660,6 +660,8 @@ extension JsBaoClient {
         )
         await session.attach()
         recordLogState.set(binding, session, for: documentId)
+        // A level listed before the store was bound found nothing to take it.
+        applyListedPermission(documentId)
         // A fill under way when the store was last closed goes on; a training mark's lapse is armed (#5230).
         binding.vectorsChanged(.open)
         // The store's view indexes come from the room's list, read by an open
@@ -678,6 +680,27 @@ extension JsBaoClient {
             try binding.applyPermissionChange(.reader)
         } catch {
             logger.warn("[record-log]", documentId, "— marking the store read-only at live failed:", error.localizedDescription)
+        }
+    }
+
+    /// Give a bound db3's store the level a listing brought (#7757), then
+    /// report it as a level heard on the socket is. Not bound yet, the level
+    /// waits for the bind.
+    func applyListedPermission(_ documentId: String) {
+        guard let binding = recordLogState.binding(documentId), !binding.isClosed else { return }
+        do {
+            // Taken under the store's own lock, as the level is known now: a
+            // newer one heard meanwhile is this one, or is applied after it.
+            let applied = try binding.withOperation { () -> DocumentPermission? in
+                guard let permission = documentManager.takeListedPermission(documentId) else { return nil }
+                try binding.applyPermissionChange(permission)
+                return permission
+            }
+            guard let applied else { return }
+            _db3Lifecycle?.permissionChanged(documentId)
+            eventEmitter.emit(PermissionEvent(documentId: documentId, permission: applied))
+        } catch {
+            logger.warn("[record-log]", documentId, "— applying the listed permission failed:", error.localizedDescription)
         }
     }
 
