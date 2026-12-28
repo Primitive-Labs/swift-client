@@ -104,6 +104,8 @@ final class AuthCodeServerParityHermeticTests: XCTestCase {
         // Super-admin sign-in
         "SUPER_ADMIN_NOT_ALLOWED", "SUPER_ADMIN_GOOGLE_DOMAIN_MISMATCH",
         "SIGN_IN_RATE_LIMITED",
+        // The name a first sign-in gives (#7821)
+        "ADMIN_NAME_REQUIRED",
     ]
 
     /// The values of the server's `AUTH_CODES` object, read from the source.

@@ -1035,6 +1035,28 @@ extension OfflineGrant {
     }
 }
 
+/// What the clear part of a stored grant says of it: whose it is, its method
+/// and when it expires. Both the Keychain record and the offline store's copy
+/// hold it.
+struct StoredGrantSummary: Sendable {
+    let userId: String
+    let appId: String
+    let expiresAt: String?
+    let method: String
+    /// A `pin` grant an earlier build stored with its claims in clear, which
+    /// is never unlocked. A PIN-protected one has only its header in clear.
+    let isUnprotectedPin: Bool
+
+    init(_ grant: OfflineGrant) {
+        userId = grant.userId
+        appId = grant.appId
+        expiresAt = grant.expiresAt
+        method = grant.method ?? "signed"
+        isUnprotectedPin = method == "pin"
+            && (grant.token != nil || grant.email != nil || grant.name != nil || grant.rootDocId != nil)
+    }
+}
+
 /// What a read of the stored offline grant found.
 enum OfflineGrantLookup: Sendable {
     case found(OfflineGrant)

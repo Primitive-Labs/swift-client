@@ -30,6 +30,7 @@ final class ActorizedWebSocketManagerTests: XCTestCase {
     final class RecordingDelegate: WebSocketManagerDelegate, @unchecked Sendable {
         let url: URL
         let shouldReconnect: Bool
+        let isForAnotherUser: Bool
 
         private let lock = NSLock()
         private var _calls: [String] = []
@@ -50,9 +51,11 @@ final class ActorizedWebSocketManagerTests: XCTestCase {
         init(
             url: URL,
             shouldReconnect: Bool = false,
+            isForAnotherUser: Bool = false,
             onDisconnectInitiated: (@Sendable () -> Void)? = nil
         ) {
             self.url = url
+            self.isForAnotherUser = isForAnotherUser
             self.shouldReconnect = shouldReconnect
             self.onDisconnectInitiated = onDisconnectInitiated
         }
@@ -87,6 +90,7 @@ final class ActorizedWebSocketManagerTests: XCTestCase {
         }
         func webSocketManagerOnDisconnectResolved() { record("disconnectResolved") }
         func webSocketManagerShouldReconnect(code: Int?, reason: String?) -> Bool { shouldReconnect }
+        func webSocketManagerIsForAnotherUser(requestURL: URL, token: String) -> Bool { isForAnotherUser }
     }
 
     /// Thread-safe collector for the pump's handling order.
@@ -531,6 +535,32 @@ final class ActorizedWebSocketManagerTests: XCTestCase {
 
         let released = await eventuallyTrue(timeout: 10) { weakManager.isReleased }
         XCTAssertTrue(released, "the manager was still alive — the pump is retaining it")
+    }
+
+    /// The same for a handshake dropped with no connect to replace it: its
+    /// `URLSession` retains the manager until it is invalidated, and the
+    /// dropped task's own close is stale by the time it arrives.
+    func testReleasingTheManagerAfterADroppedHandshakeRunsDeinit() async throws {
+        let server = try LoopbackWebSocketServer(completesHandshake: false)
+        let url = try server.start()
+        defer { server.stop() }
+        let delegate = RecordingDelegate(url: url, isForAnotherUser: true)
+
+        let weakManager: WeakBox<WebSocketManager>
+        do {
+            let manager = makeManager(url: url, delegate: delegate)
+            weakManager = WeakBox(manager)
+            let connecting = Task { try? await manager.connect() }
+            let pending = await eventuallyTrue(timeout: 10) { server.acceptedCount == 1 }
+            XCTAssertTrue(pending)
+            guard case .settled = await manager.applyToken("another-user") else {
+                return XCTFail("the pending handshake was not dropped")
+            }
+            await connecting.value
+        }
+
+        let released = await eventuallyTrue(timeout: 10) { weakManager.isReleased }
+        XCTAssertTrue(released, "the dropped handshake's session still retains the manager")
     }
 
     /// The structural half: the pump and both timers capture `self` weakly.

@@ -26,6 +26,11 @@ public struct JsBaoClientOptions: Sendable {
     public let auth: AuthConfig
     public let sync: SyncConfig
     public let commitRetryBackoff: CommitRetryBackoff
+    /// Whether the client connects by itself: once a user is signed in, and
+    /// again when the device's network returns. `true` by default. With
+    /// `false` it follows no network changes and connects when the app calls
+    /// `connect()` or `setShouldConnect(true)`; the latter, called while no
+    /// token is held, connects when a sign-in or a refresh brings one.
     public let autoNetwork: Bool
     /// Per-feature gating for the analytics auto-events the client emits
     /// without explicit app calls. Mirrors js-bao's

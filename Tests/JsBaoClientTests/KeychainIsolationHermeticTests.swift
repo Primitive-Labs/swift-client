@@ -44,7 +44,7 @@ final class KeychainIsolationHermeticTests: XCTestCase {
     func testAControllerBuiltWithNoKeychainReadsItsGrantFromTheThrowawayKeychain() throws {
         let appId = uniqueAppId()
         _ = try seededStore(appId: appId)
-        XCTAssertTrue(makeController(appId: appId).isOfflineGrantAvailable(), "the grant is read from the throwaway keychain")
+        XCTAssertTrue(makeController(appId: appId).hasOfflineGrantStored(), "the grant is read from the throwaway keychain")
     }
 
     func testRevokingAGrantRemovesItFromTheThrowawayKeychain() async throws {
@@ -66,7 +66,7 @@ final class KeychainIsolationHermeticTests: XCTestCase {
         let appId = uniqueAppId()
         let store = try seededStore(appId: appId)
         let controller = makeController(appId: appId)
-        XCTAssertTrue(controller.isOfflineGrantAvailable(), "the grant is read from the throwaway keychain")
+        XCTAssertTrue(controller.hasOfflineGrantStored(), "the grant is read from the throwaway keychain")
         try await controller.revokeOfflineGrant()
         XCTAssertFalse(store.exists(key: "grant"), "revoking deletes the throwaway keychain's item")
         let after = ThrowawayKeychain.loginKeychainServices(prefix: "com.primitive.")

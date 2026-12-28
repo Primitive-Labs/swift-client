@@ -245,6 +245,12 @@ public final class JsBaoClient: @unchecked Sendable {
     /// `CONNECTION_DISABLED` error rather than guessed (#6953). Guarded by
     /// `lock`; nil while the client wants a connection.
     private var connectionOffReason: ConnectionOffReason?
+    /// The app's last word on the connection was `setShouldConnect(true)`.
+    /// With `autoNetwork` off this is what lets an applied token open the
+    /// socket (`connectForAppliedToken`). Only the app ends it
+    /// (`setShouldConnect(false)`, `disconnect()`, `logout()`); a connection
+    /// the client turns off on its own account leaves it. Guarded by `lock`.
+    private var appAskedForConnection = false
     /// The `auth-failed` reason the WebSocket auth recovery emitted last, so
     /// the stop that follows it can name it. Guarded by `lock`.
     private var lastWsAuthFailureReason: String?
@@ -1220,14 +1226,28 @@ public final class JsBaoClient: @unchecked Sendable {
 
     /// Disconnect and record why, so a later `CONNECTION_DISABLED` names it.
     private func disconnect(reason: ConnectionOffReason) async {
-        lock.withLock { connectionOffReason = reason }
+        lock.withLock {
+            connectionOffReason = reason
+            switch reason {
+            case .turnedOffByApp, .signedOut: appAskedForConnection = false
+            case .offline, .authFailed: break
+            }
+        }
         await wsManager.disconnect()
     }
 
-    /// Set whether the client should maintain a WebSocket connection
+    /// Set whether the client should maintain a WebSocket connection.
+    ///
+    /// `true` connects now, or, while no token is held (signed out, or after
+    /// an offline launch), as soon as a sign-in or a refresh brings one, also
+    /// with `autoNetwork: false`. It stands until `setShouldConnect(false)`,
+    /// `disconnect()` or `logout()`.
     /// - Stability: production
     public func setShouldConnect(_ shouldConnect: Bool) async {
-        lock.withLock { connectionOffReason = shouldConnect ? nil : .turnedOffByApp }
+        lock.withLock {
+            connectionOffReason = shouldConnect ? nil : .turnedOffByApp
+            appAskedForConnection = shouldConnect
+        }
         await wsManager.setDesiredConnection(shouldConnect: shouldConnect, origin: .caller)
     }
 
@@ -3929,13 +3949,19 @@ public final class JsBaoClient: @unchecked Sendable {
         applyNetworkMode(mode, options: SetNetworkModeOptions(reason: reason))
     }
 
-    /// Check if an offline access grant is available.
+    /// Whether the signed-in user has an offline grant they can use:
+    /// `offlineGrantStatus.available`. `auth.hasOfflineGrantStored()` says
+    /// whether any grant is stored on this device.
     /// - Stability: production
     public func isOfflineGrantAvailable() -> Bool {
         authController.isOfflineGrantAvailable()
     }
 
-    /// The status of the offline access grant.
+    /// The status of the offline grant stored for the signed-in user, online
+    /// or offline, with no Face ID / Touch ID or PIN prompt: when it expires,
+    /// the whole days left and its method. Known once `waitForStorageReady()`
+    /// returns. `available` is `false`, and the rest `nil`, when no user is
+    /// signed in or their grant is missing or past its expiry.
     public var offlineGrantStatus: OfflineGrantStatus {
         authController.getOfflineGrantStatus()
     }
@@ -6554,10 +6580,13 @@ public final class JsBaoClient: @unchecked Sendable {
     /// Bring the connection in line with a token that was just applied — the
     /// Swift equivalent of the JS client's `applyTokenEffects` tail.
     ///
-    /// Two cases, split on whether a socket is open:
+    /// Three cases, split on the socket there is:
     ///
+    ///  - **Another user's**, open or still connecting. End it and connect as
+    ///    this user (`WebSocketManager.applyToken`), whatever
+    ///    `autoNetwork` says: it is a connection the app already has under way.
     ///  - **Open.** Re-authenticate it with the new token rather than tearing
-    ///    it down (`reauthenticateSocket`).
+    ///    it down (`reauthenticate`).
     ///  - **Closed.** Connect. Every no-token→token transition connects in JS,
     ///    whatever produced the token — magic link, OTP, passkey, OAuth, a
     ///    manual `setToken`, a successful HTTP refresh. Before #2657 only the
@@ -6595,11 +6624,13 @@ public final class JsBaoClient: @unchecked Sendable {
             // back before connecting. An app's own pin is not touched.
             self.restoreModeBeforeUnlock(reason: "token_applied")
             // Open counts from the socket's open, not from the server's
-            // `ready` (#5578): a token for another user that lands while the
-            // socket waits for it must rebuild the socket too.
-            if await self.wsManager.isTransportOpenAsync {
-                await self.reauthenticateSocket(with: token, previous: previous)
-            } else {
+            // `ready` (#5578): the server holds a token pushed before it.
+            switch await self.wsManager.applyToken(token) {
+            case .settled:
+                break
+            case .authenticate(let socket):
+                await self.reauthenticate(socket, with: token)
+            case .notOpen:
                 await self.connectForAppliedToken(token: token, previous: previous)
             }
         }
@@ -6623,8 +6654,10 @@ public final class JsBaoClient: @unchecked Sendable {
     /// Gated on a live client — a token arriving after `destroy()` (a late
     /// refresh, or an app that kept the reference) must not reopen a socket
     /// over closed storage — and the automatic connect is gated the same way
-    /// the init auto-connect is (`autoNetwork` + `networkingAllowed()`): an app
-    /// that opted out of automatic networking drives its own connect.
+    /// the init auto-connect is (`autoNetwork` + `networkingAllowed()`), except
+    /// that an app that opted out of automatic networking and called
+    /// `setShouldConnect(true)` has asked for this connect: its own attempt
+    /// stopped for want of a token, and nothing else would make another.
     ///
     /// A token where there was none also re-arms `shouldConnect`, which a
     /// `logout()` (or an explicit `disconnect()`) left false; since
@@ -6661,7 +6694,10 @@ public final class JsBaoClient: @unchecked Sendable {
             }
         }
 
-        guard options.autoNetwork, networkingAllowed() else { return }
+        // Read after the token was applied: a `setShouldConnect(true)` that is
+        // not seen here finds the token and connects itself.
+        guard options.autoNetwork || lock.withLock({ appAskedForConnection }),
+              networkingAllowed() else { return }
         guard !wsManager.isConnected else { return }
 
         // A connect already in flight lands on its own — stacking a second one
@@ -7325,7 +7361,7 @@ public final class JsBaoClient: @unchecked Sendable {
                 try await self.authController.revokeOfflineGrant(options: options)
             },
             hasOfflineGrantStored: { [weak self] in
-                self?.authController.isOfflineGrantAvailable() ?? false
+                self?.authController.hasOfflineGrantStored() ?? false
             },
             passkeyAuthStartWithRpId: { [weak self] rpId in
                 guard let self = self else { throw JsBaoError(code: .unavailable) }
@@ -7558,6 +7594,7 @@ public final class JsBaoClient: @unchecked Sendable {
             try? await offlineStore.ensureMetadataDb(appId: options.appId, userId: userId)
             await documentManager.loadLocalMetadata()
         }
+        await authController.readStoredGrant()
         // The record-log store is one per user: bind the signed-in user's.
         await checkRecordLogOwnerAtSignIn()
         releaseHeldOutboundClassifications()
@@ -7755,6 +7792,7 @@ public final class JsBaoClient: @unchecked Sendable {
         lock.withLock { userScopeBinds += 1 }
         await kvCache.setUserId(newUserId)
         try? await offlineStore.ensureMetadataDb(appId: options.appId, userId: newUserId)
+        await authController.readStoredGrant()
         await documentManager.loadLocalMetadata()
         releaseHeldOutboundClassifications()
         // The new user's stored analytics events, kept at their last logout
@@ -8751,47 +8789,26 @@ public final class JsBaoClient: @unchecked Sendable {
         }
     }
 
-    /// Re-authenticate the open socket with a token that has just been applied.
-    /// Installed as `AuthController`'s applied-token handler, so it runs for
-    /// every path that applies a token — bootstrap, an interactive sign-in, a
-    /// background refresh, a `token_refresh` frame.
+    /// Re-authenticate the open socket with a token that has just been applied
+    /// for the user it was opened as (a rotation). The token goes out in band
+    /// as `{type:"auth", token}`; the server re-validates it on the existing
+    /// connection and answers `auth_success` or `auth_failed`
+    /// (`ConnectionWorker.handleTokenRefresh`). Nothing is torn down, so no
+    /// document re-syncs.
     ///
-    /// Two cases, and the previous token is what separates them:
+    /// The server refuses another user's token *without* closing the
+    /// connection, so an account switch never comes here: `handleTokenApplied`
+    /// replaces the socket first. A user that cannot be read, on either side,
+    /// is not a known change, and the server decides on the push.
     ///
-    ///  - **Same user (a rotation).** The token goes out in band as
-    ///    `{type:"auth", token}`; the server re-validates it on the existing
-    ///    connection and answers `auth_success` or `auth_failed`
-    ///    (`ConnectionWorker.handleTokenRefresh`). Nothing is torn down, so no
-    ///    document re-syncs.
-    ///  - **Different user (an account switch).** The server compares the
-    ///    pushed token's user against the one the socket was opened as and
-    ///    refuses a mismatch — *without* closing the connection. Pushing would
-    ///    therefore leave the socket authenticated as the previous user while
-    ///    the app believes it is signed in as the new one, so the connection is
-    ///    rebuilt instead. This is where the Swift client deliberately does more
-    ///    than the JS one, which pushes either way.
-    ///
-    /// A no-op when no socket is open: the next connect carries the token in
-    /// its handshake anyway, so there is nothing to queue.
-    private func reauthenticateSocket(with token: String, previous: String?) async {
-        guard await wsManager.isTransportOpenAsync else { return }
-
-        // Both users have to be readable for this to be a *known* change of
-        // identity. An unreadable claim on either side falls through to the
-        // push, which the server accepts or refuses on its own terms.
-        if let previousUser = previous.flatMap(Self.userId(ofToken:)),
-           let newUser = Self.userId(ofToken: token),
-           previousUser != newUser {
-            logger.log("Signed-in user changed; rebuilding the WebSocket connection")
-            await wsManager.forceReconnect()
-            return
-        }
-
+    /// Only `socket`, the one judged to be this token's user's, is sent it. If
+    /// it is gone the next connect carries the current token in its handshake.
+    private func reauthenticate(_ socket: URLSessionWebSocketTask, with token: String) async {
         let frame = ["type": "auth", "token": token]
         guard let data = try? JSONSerialization.data(withJSONObject: frame),
               let text = String(data: data, encoding: .utf8) else { return }
         do {
-            try await wsManager.sendOnOpenSocket(text)
+            try await wsManager.send(text, onOpenSocket: socket)
             // #7028 — the socket now carries `token`: its operations belong
             // to that token's session when it is still the one in force, and
             // are never reported otherwise.
@@ -9742,6 +9759,18 @@ extension JsBaoClient: WebSocketManagerDelegate {
 
     func webSocketManagerAutomaticConnectHeld() -> Bool {
         appVersionController.isRefused
+    }
+
+    func webSocketManagerIsCurrentToken(_ token: String) -> Bool {
+        authController.getToken() == token
+    }
+
+    func webSocketManagerIsForAnotherUser(requestURL: URL, token: String) -> Bool {
+        let socketToken = URLComponents(url: requestURL, resolvingAgainstBaseURL: false)?
+            .queryItems?.first { $0.name == "token" }?.value
+        guard let socketUser = socketToken.flatMap(Self.userId(ofToken:)),
+              let tokenUser = Self.userId(ofToken: token) else { return false }
+        return socketUser != tokenUser
     }
 }
 

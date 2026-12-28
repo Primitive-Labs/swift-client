@@ -18,6 +18,13 @@ import Foundation
 /// Another process (two running copies of a Mac app) shares the Keychain
 /// item but not this.
 final class OfflineGrantCoordinator: @unchecked Sendable {
+    /// What the Keychain holds, as a change left it or a read found it.
+    enum KnownGrant: Sendable {
+        case grant(StoredGrantSummary)
+        /// No grant, or one no unlock can open.
+        case nothingUsable
+    }
+
     private static let registryLock = NSLock()
     nonisolated(unsafe) private static var registry: [String: OfflineGrantCoordinator] = [:]
 
@@ -31,18 +38,48 @@ final class OfflineGrantCoordinator: @unchecked Sendable {
         }
     }
 
+    #if DEBUG
+    /// The next client made for `service` starts as in a new process, knowing
+    /// nothing of the stored grant.
+    static func forgetForTesting(service: String) {
+        registryLock.withLock { registry[service] = nil }
+    }
+    #endif
+
     private init() {}
 
     private let revisionLock = NSLock()
     private var currentRevision: UInt64 = 0
+    private var knownGrant: KnownGrant?
 
     /// Advanced by every change of the stored grant.
     var revision: UInt64 { revisionLock.withLock { currentRevision } }
 
-    /// Run `body` with the revision held still; a body that changes the
-    /// stored grant advances it.
-    func withRevision<T>(_ body: (inout UInt64) throws -> T) rethrows -> T {
-        try revisionLock.withLock { try body(&currentRevision) }
+    /// What the last change, or a later read of the Keychain, showed it to
+    /// hold; `nil` until a client here changed or read the grant. It outranks
+    /// any offline store's copy: clients of the app may keep different stores,
+    /// and a change writes only one of them.
+    var known: KnownGrant? { revisionLock.withLock { knownGrant } }
+
+    /// Record what a read of the Keychain begun at `revision` found, or an
+    /// unlock found out about it, unless the grant changed since.
+    func noteRead(_ grant: KnownGrant, at revision: UInt64) {
+        revisionLock.withLock {
+            if currentRevision == revision { knownGrant = grant }
+        }
+    }
+
+    /// Run `body` with the revision held still. A body that changes the
+    /// stored grant returns what it left, which advances the revision; one that
+    /// changed nothing returns `nil`. Answers whether it changed.
+    @discardableResult
+    func withRevision(_ body: (_ revision: UInt64) throws -> KnownGrant?) rethrows -> Bool {
+        try revisionLock.withLock {
+            guard let change = try body(currentRevision) else { return false }
+            currentRevision &+= 1
+            knownGrant = change
+            return true
+        }
     }
 
     private let turnLock = NSLock()

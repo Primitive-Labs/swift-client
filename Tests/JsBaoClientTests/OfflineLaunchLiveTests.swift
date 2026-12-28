@@ -98,6 +98,8 @@ final class OfflineLaunchLiveTests: XCTestCase {
     final class Events: @unchecked Sendable {
         let states = LockedBox<[AuthStateEvent]>([])
         let successes = LockedBox(0)
+        /// The expiry the grant status gave as each sign-in was reported.
+        let grantExpiryAtSuccess = LockedBox<[String?]>([])
         let failed = LockedBox(0)
         let unlocked = LockedBox(0)
         let unlockFailures = LockedBox<[String]>([])
@@ -108,7 +110,11 @@ final class OfflineLaunchLiveTests: XCTestCase {
             let emitter = client.eventEmitter
             subscriptions = [
                 emitter.subscribe(AuthStateEvent.self) { [states] e in states.withValue { $0.append(e) } },
-                emitter.subscribe(AuthSuccessEvent.self) { [successes] _ in successes.withValue { $0 += 1 } },
+                emitter.subscribe(AuthSuccessEvent.self) { [successes, grantExpiryAtSuccess, weak client] _ in
+                    successes.withValue { $0 += 1 }
+                    let expiry = client?.offlineGrantStatus.expiresAt
+                    grantExpiryAtSuccess.withValue { $0.append(expiry) }
+                },
                 emitter.subscribe(AuthFailedEvent.self) { [failed] _ in failed.withValue { $0 += 1 } },
                 emitter.subscribe(OfflineAuthUnlockedEvent.self) { [unlocked] _ in unlocked.withValue { $0 += 1 } },
                 emitter.subscribe(OfflineAuthFailedEvent.self) { [unlockFailures] e in unlockFailures.withValue { $0.append(e.reason) } },
@@ -131,7 +137,8 @@ final class OfflineLaunchLiveTests: XCTestCase {
     /// Launch a client with no token on the test's file, its auth requests
     /// behind the gate from the first one, and wait until the launch settled.
     private func launch(
-        open: Bool, persist: Bool = false, autoUnlock: Bool = true, fastRetry: Bool = false
+        open: Bool, persist: Bool = false, autoUnlock: Bool = true, fastRetry: Bool = false,
+        autoNetwork: Bool = true
     ) async -> Launch {
         let hold = LaunchHold()
         let client = JsBaoClient(
@@ -145,10 +152,10 @@ final class OfflineLaunchLiveTests: XCTestCase {
                 logLevel: .warn,
                 storageConfig: .sqlite(directory: dbPath),
                 auth: AuthConfig(persistJwtInStorage: persist, storageKeyPrefix: app.appId),
-                autoNetwork: true,
+                autoNetwork: autoNetwork,
                 autoUnlockOfflineOnInit: autoUnlock
             ),
-            connectivityMonitor: FakeConnectivityMonitor(initialValue: true),
+            connectivityMonitor: autoNetwork ? FakeConnectivityMonitor(initialValue: true) : nil,
             storageSetupHoldForTest: { await hold.wait() }
         )
         client.registerModels([Self.note])
@@ -189,9 +196,11 @@ final class OfflineLaunchLiveTests: XCTestCase {
     }
 
     /// Sign the test's user in from a real cookie, with the gate open.
-    private func signIn(persist: Bool = false, userId: String? = nil) async throws -> Launch {
+    private func signIn(
+        persist: Bool = false, userId: String? = nil, autoNetwork: Bool = true
+    ) async throws -> Launch {
         try await installRefreshCookie(userId: userId)
-        let signedIn = await launch(open: true, persist: persist)
+        let signedIn = await launch(open: true, persist: persist, autoNetwork: autoNetwork)
         XCTAssertNotNil(signedIn.client.authController.getToken(), "the launch signed in from the cookie")
         return signedIn
     }
@@ -247,6 +256,23 @@ final class OfflineLaunchLiveTests: XCTestCase {
         XCTAssertEqual(rejected, .invalid, "with the cookie removed the server answers 401")
     }
 
+    // MARK: - The grant status (#7754)
+
+    /// A launch that signs its user in from the refresh cookie knows the
+    /// stored grant by the time it says who signed in.
+    func testTheGrantStatusIsKnownWhenARestoredSessionIsReported() async throws {
+        let first = try await signIn()
+        _ = try await first.client.enableOfflineAccess()
+        let expiresAt = try XCTUnwrap(first.client.offlineGrantStatus.expiresAt)
+        await shutDown(first)
+        // As in a new process, which knows only what is stored.
+        OfflineGrantCoordinator.forgetForTesting(service: "com.primitive.\(app.appId).offline")
+
+        let again = await launch(open: true)
+        XCTAssertEqual(again.client.userId, user.userId)
+        XCTAssertEqual(again.events.grantExpiryAtSuccess.value, [expiresAt])
+    }
+
     // MARK: - Behaviors 28, 31, 33
 
     func testAnUnreachableLaunchResumesTheUserAndReconnectsAsThemWhenTheGateOpens() async throws {
@@ -287,6 +313,72 @@ final class OfflineLaunchLiveTests: XCTestCase {
             try await self.roomRows(id)["offline-1"] != nil
         }
         handle.dispose()
+    }
+
+    // MARK: - #7774: the same launch with `autoNetwork: false`
+
+    func testWithoutAutoNetworkAConnectionAskedForOfflineOpensWhenTheSessionReturns() async throws {
+        let first = try await signIn(persist: true)
+        let id = try await residentDb3(on: first.client)
+        _ = try await first.client.enableOfflineAccess(options: EnableOfflineAccessOptions(ttlDays: 14))
+        await first.client.authController.awaitPendingPersistence()
+        await shutDown(first)
+        // The stored session is gone, so the launch needs the refresh.
+        let provider = SQLiteStorageProvider(path: dbPath)
+        let store = OfflineStore()
+        await store.setAuthStorageProvider(provider)
+        try await store.clearPersistedJwt(appId: app.appId, namespace: app.appId)
+        await provider.close()
+
+        let offline = await launch(open: false, persist: true, fastRetry: true, autoNetwork: false)
+        let client = offline.client
+        XCTAssertTrue(client.authState.offline, "the launch resumed the user with no token")
+        let asked = Task { await client.setShouldConnect(true) }
+        let handle = try client.db3.subscribe(id)
+        try await handle.available()
+        _ = try rl.member(client, id, "Note").save(id: "offline-1", values: ["title": .string("written offline")])
+        await asked.value
+        XCTAssertFalse(client.isConnected)
+        XCTAssertEqual(try rl.pending(client, id).count, 1)
+
+        // No further call from the app: the refresh alone brings it back.
+        offline.open()
+        try await eventually(timeout: 20, description: "the session to return") {
+            client.authController.getToken() != nil
+        }
+        try await eventually(timeout: 15, description: "the socket to open") { client.isConnected }
+        try await eventually(timeout: 20, description: "the db3 to be live") { handle.state.phase == .live }
+        try await eventually(timeout: 20, description: "the offline write on the server") {
+            try await self.roomRows(id)["offline-1"] != nil
+        }
+        XCTAssertEqual(client.networkMode, .auto, "the mode is untouched")
+        handle.dispose()
+    }
+
+    /// Nobody to resume: the launch is signed out until a refresh of the
+    /// device's real cookie reaches the server.
+    func testWithoutAutoNetworkAConnectionAskedForSignedOutOpensWhenARefreshSignsIn() async throws {
+        try await installRefreshCookie()
+        let signedOut = await launch(open: false, fastRetry: true, autoNetwork: false)
+        let client = signedOut.client
+        XCTAssertFalse(client.isAuthenticated(), "the device has no last user")
+        await client.setShouldConnect(true)
+        XCTAssertFalse(client.isConnected)
+
+        signedOut.open()
+        try await eventually(timeout: 20, description: "the refresh to sign in") {
+            client.authController.getToken() != nil
+        }
+        XCTAssertEqual(client.userId, user.userId)
+        try await eventually(timeout: 15, description: "the socket to open") { client.isConnected }
+    }
+
+    /// The same refresh opens no socket the app did not ask for.
+    func testWithoutAutoNetworkARefreshAloneOpensNoSocket() async throws {
+        let signedIn = try await signIn(autoNetwork: false)
+        try await delay(1)
+        XCTAssertFalse(signedIn.client.isConnected)
+        XCTAssertFalse(signedIn.client.wsManager.isConnecting)
     }
 
     // MARK: - Behaviors 29 and 35

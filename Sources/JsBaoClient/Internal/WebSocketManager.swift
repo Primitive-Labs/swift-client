@@ -61,12 +61,24 @@ protocol WebSocketManagerDelegate: AnyObject, Sendable {
     /// Defaulted to `false`, so a delegate with no version policy — every test
     /// double — is unaffected.
     func webSocketManagerAutomaticConnectHeld() -> Bool
+    /// Whether `token` is the one signed in with now.
+    ///
+    /// Defaulted to `true`, for a delegate with no sessions.
+    func webSocketManagerIsCurrentToken(_ token: String) -> Bool
+    /// Whether the socket opened with `requestURL` authenticates a known user
+    /// other than `token`'s. Read from the request itself, so the answer is
+    /// always about the socket it is asked of.
+    ///
+    /// Defaulted to `false`, for a delegate with no users.
+    func webSocketManagerIsForAnotherUser(requestURL: URL, token: String) -> Bool
 }
 
 extension WebSocketManagerDelegate {
     func webSocketManagerWillDeliverDeliberateClose() {}
     func webSocketManagerOnSocketOpened() {}
     func webSocketManagerAutomaticConnectHeld() -> Bool { false }
+    func webSocketManagerIsCurrentToken(_ token: String) -> Bool { true }
+    func webSocketManagerIsForAnotherUser(requestURL: URL, token: String) -> Bool { false }
 }
 
 /// Who asked for a connect. `.caller` is the app itself, through the client's
@@ -181,6 +193,9 @@ actor WebSocketManager: NSObject, URLSessionWebSocketDelegate {
     /// Who asked for the pending manual reconnect; the connect that follows its
     /// close carries it.
     private var manualReconnectOrigin: ConnectOrigin = .automatic
+    /// The pending manual reconnect replaces another user's socket: it is
+    /// dropped if networking is no longer allowed once that socket has closed.
+    private var manualReconnectNeedsNetworking = false
     private var reconnectAttempts = 0
     private var lastCloseInitiator: String?
     private var reconnectTask: Task<Void, Never>?
@@ -354,8 +369,6 @@ actor WebSocketManager: NSObject, URLSessionWebSocketDelegate {
     var connectionStatusAsync: ConnectionStatus { snapshot.status }
 
     var isSocketOpenAsync: Bool { snapshot.socketIsOpen }
-
-    var isTransportOpenAsync: Bool { snapshot.transportIsOpen }
 
     /// Whether the manager is currently trying to hold a connection open — the
     /// `shouldConnect` intent, not the live transport state. The WS auth
@@ -907,7 +920,10 @@ actor WebSocketManager: NSObject, URLSessionWebSocketDelegate {
         if manualPending {
             logger.debug("[WSM][debug] manual reconnect trigger fired")
             let origin = manualReconnectOrigin
-            Task { [weak self] in try? await self?.connect(origin: origin) }
+            let needsNetworking = manualReconnectNeedsNetworking
+            Task { [weak self] in
+                await self?.connectAfterManualClose(origin: origin, needsNetworking: needsNetworking)
+            }
             return
         }
 
@@ -1135,12 +1151,17 @@ actor WebSocketManager: NSObject, URLSessionWebSocketDelegate {
     // MARK: - Force Reconnect
 
     func forceReconnect(origin: ConnectOrigin = .automatic) {
+        rebuildSocket(origin: origin, needsNetworking: false)
+    }
+
+    private func rebuildSocket(origin: ConnectOrigin, needsNetworking: Bool) {
         shouldConnect = true
         reconnectAttempts = 0
 
         if task != nil {
             manualReconnectPending = true
             manualReconnectOrigin = origin
+            manualReconnectNeedsNetworking = needsNetworking
             closeSocketNow(initiator: "forceReconnect")
             // The close lands as a channel event (`didCloseWith` /
             // `didCompleteWithError`, or the receive loop's failure), and the
@@ -1152,6 +1173,86 @@ actor WebSocketManager: NSObject, URLSessionWebSocketDelegate {
         // No socket, so no close is coming to spend a pending flag on: setting
         // it here would make the next unrelated close reconnect as this one.
         Task { [weak self] in try? await self?.connect(origin: origin) }
+    }
+
+    /// The app can pin the client offline between the close a rebuild asked
+    /// for and its arrival, so permission is read again here, in the same
+    /// isolated step as the connect decision. `shouldConnect` stays set: what
+    /// brings the client back online connects it.
+    private func connectAfterManualClose(origin: ConnectOrigin, needsNetworking: Bool) async {
+        if needsNetworking, delegate?.webSocketManagerShouldReconnect(code: nil, reason: nil) != true {
+            logger.debug("[WSM][debug] manual reconnect held: networking not allowed")
+            return
+        }
+        try? await connect(origin: origin)
+    }
+
+    // MARK: - An applied token
+
+    /// What is left to do for a token after `applyToken(_:)`.
+    enum AppliedTokenOutcome {
+        /// Nothing: a newer token took its place, or another user's socket was
+        /// ended for it.
+        case settled
+        /// Send it on this socket, which is open as the token's user.
+        case authenticate(URLSessionWebSocketTask)
+        /// No socket is open to send it on.
+        case notOpen
+    }
+
+    /// Settle the current socket against a token that was just applied.
+    ///
+    /// Whether the token is still the current one, whose the socket is and
+    /// what happens to it are one isolated step, so a replaced token acts on
+    /// nothing and the socket handed back is the one that was judged.
+    func applyToken(_ token: String) async -> AppliedTokenOutcome {
+        guard let delegate, delegate.webSocketManagerIsCurrentToken(token) else { return .settled }
+        if await replaceSocketOfAnotherUser(token: token) { return .settled }
+        guard snapshot.transportIsOpen, let task else { return .notOpen }
+        return .authenticate(task)
+    }
+
+    /// End the current socket if it authenticates somebody other than
+    /// `token`'s user, and open one for that user when the client wants a
+    /// connection and may make one now. Otherwise the client stays down until
+    /// whatever holds it (the network mode, a version refusal) lets go.
+    ///
+    /// A handshake that has not opened is let go here: its own close is stale
+    /// when it arrives, and its callers get an error. This returns once the
+    /// connect that replaces it has finished. An open socket is rebuilt as
+    /// `forceReconnect()` rebuilds one.
+    ///
+    /// - Returns: whether there was such a socket.
+    private func replaceSocketOfAnotherUser(token: String) async -> Bool {
+        guard !isDisconnecting, let delegate, let url = task?.originalRequest?.url,
+              delegate.webSocketManagerIsForAnotherUser(requestURL: url, token: token) else { return false }
+        logger.log("Signed-in user changed; ending the previous user's WebSocket connection")
+        let reconnects = shouldConnect && delegate.webSocketManagerShouldReconnect(code: nil, reason: nil)
+        if !reconnects {
+            manualReconnectPending = false
+            reconnectTask?.cancel()
+            reconnectTask = nil
+        }
+
+        if snapshot.opened {
+            if reconnects {
+                rebuildSocket(origin: .automatic, needsNetworking: true)
+            } else {
+                closeSocketNow(initiator: "userChanged")
+            }
+            return true
+        }
+
+        closeSocketNow(initiator: "userChanged")
+        task = nil
+        session?.invalidateAndCancel()
+        session = nil
+        lastCloseInitiator = nil
+        manualReconnectPending = false
+        setTransportState(connected: false, connecting: false)
+        delegate.webSocketManagerOnStatusChange(.disconnected)
+        if reconnects { try? await connect() }
+        return true
     }
 
     // MARK: - Send
@@ -1175,11 +1276,11 @@ actor WebSocketManager: NSObject, URLSessionWebSocketDelegate {
         try await currentTask.send(.data(data))
     }
 
-    /// Send on the open socket, before the server's `ready` too. Only
-    /// the in-band token refresh uses it: the server holds a frame that early
-    /// until the handshake's session is stored, then answers it.
-    nonisolated func sendOnOpenSocket(_ text: String) async throws {
-        guard let currentTask = snapshot.openTask else {
+    /// Send on `task` if it is still the open socket, before the server's
+    /// `ready` too. Only the in-band token refresh uses it: the server holds a
+    /// frame that early until the handshake's session is stored, then answers.
+    nonisolated func send(_ text: String, onOpenSocket task: URLSessionWebSocketTask) async throws {
+        guard let currentTask = snapshot.openTask, currentTask === task else {
             throw WebSocketError.notConnected
         }
         snapshot.sentForTest?(text)

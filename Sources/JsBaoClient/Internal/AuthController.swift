@@ -229,6 +229,11 @@ public final class AuthController: @unchecked Sendable {
     /// while it ran, by this client or another.
     private let grantCoordinator: OfflineGrantCoordinator
 
+    /// This client's offline store's copy of the grant, as the launch read it.
+    /// It counts only while `grantCoordinator` knows nothing of the Keychain's
+    /// own. Guarded by `lock`.
+    private var grantCopySummary: StoredGrantSummary?
+
     /// Advanced as every `logout()` begins, before its first `await`: a grant
     /// being enabled or renewed then is not stored. Guarded by `lock`.
     private var signOutGeneration: UInt64 = 0
@@ -2390,6 +2395,8 @@ public final class AuthController: @unchecked Sendable {
         let namespace = persistConfig.storageKeyPrefix ?? "default"
 
         if await honorSignedOutRecord(namespace: namespace) { return }
+        // Before anything reports who is signed in.
+        await readStoredGrant()
 
         var unusablePersisted: PersistedJwtRecord?
         if persistConfig.persistJwtInStorage,
@@ -2606,6 +2613,7 @@ public final class AuthController: @unchecked Sendable {
     /// is reported; any failed read is `.failed`, which leaves the launch
     /// signed out.
     private func readKeychainGrantAtLaunch() -> KeychainGrantRead {
+        let revision = grantCoordinator.revision
         let data: Data?
         do {
             data = try keychainHelper.load(key: "grant")
@@ -2617,7 +2625,9 @@ public final class AuthController: @unchecked Sendable {
             return .failed
         }
         guard let data else { return .read(nil) }
-        if let grant = try? JSONDecoder().decode(OfflineGrant.self, from: data) { return .read(grant) }
+        let grant = try? JSONDecoder().decode(OfflineGrant.self, from: data)
+        noteKeychainGrant(grant, revision: revision)
+        if let grant { return .read(grant) }
         let stored = OfflineGrant.storedMethod(of: data)
         if stored.method == "pin" { return .malformedPin(userId: stored.userId) }
         return .read(nil)
@@ -2977,17 +2987,16 @@ public final class AuthController: @unchecked Sendable {
         let data = try JSONEncoder().encode(record)
         return try lock.withLock {
             let before = knownUserIdLocked()
-            let saved = try grantCoordinator.withRevision { revision -> Bool in
+            let saved = try grantCoordinator.withRevision { revision in
                 guard isCurrentLocked(session, method: method, revision: revision), (before ?? "") == claims.userId
-                else { return false }
+                else { return nil }
                 // The policy is never missing beside a grant to be removed.
                 if preserveOnSignOut == false {
                     try _keychain.save(key: Self.removeAtSignOutKey, data: Data([1]), requireBiometric: false)
                 }
                 try _keychain.save(key: "grant", data: data, requireBiometric: method == "largeBlob")
                 if preserveOnSignOut != false { try? _keychain.delete(key: Self.removeAtSignOutKey) }
-                revision &+= 1
-                return true
+                return .grant(StoredGrantSummary(record))
             }
             guard saved else { return false }
             offlineIdentity = OfflineIdentity(
@@ -3056,11 +3065,13 @@ public final class AuthController: @unchecked Sendable {
             do {
                 grant = try JSONDecoder().decode(OfflineGrant.self, from: grantData)
             } catch {
+                noteKeychainGrant(nil, revision: beforePrompt.revision)
                 // A record that says `pin` is refused however the rest of it
                 // is formed; any other is a failure as before.
                 if OfflineGrant.storedMethod(of: grantData).method == "pin" { return refusePinGrant() }
                 throw error
             }
+            noteKeychainGrant(grant, revision: beforePrompt.revision)
             guard !grant.userId.isEmpty else {
                 // Stored by `enableOfflineAccess` while nobody was signed in.
                 logger.debug("The offline grant names no user; nothing to unlock")
@@ -3068,9 +3079,13 @@ public final class AuthController: @unchecked Sendable {
             }
             var copySaysPin = false
             if case .found(let copy) = await offlineStore.lookupGrant(), copy.method == "pin" { copySaysPin = true }
-            if (copySaysPin || grant.method == "pin") && !grant.isPinWrapped { return refusePinGrant() }
+            if (copySaysPin || grant.method == "pin") && !grant.isPinWrapped {
+                noteKeychainGrant(nil, revision: beforePrompt.revision)
+                return refusePinGrant()
+            }
             if grant.isPinWrapped {
-                return await unlockPinGrant(grant, data: grantData, pinProvider: pinProvider)
+                return await unlockPinGrant(
+                    grant, data: grantData, readAt: beforePrompt.revision, pinProvider: pinProvider)
             }
 
             // Check expiry
@@ -3151,9 +3166,10 @@ public final class AuthController: @unchecked Sendable {
     }
 
     /// Unlock a PIN-protected grant: every check that needs no PIN first,
-    /// then the provider, then the claims the PIN opens.
+    /// then the provider, then the claims the PIN opens. `readAt` is the
+    /// shared revision `grant` was read at.
     private func unlockPinGrant(
-        _ grant: OfflineGrant, data grantData: Data, pinProvider: (@Sendable () async -> String)?
+        _ grant: OfflineGrant, data grantData: Data, readAt: UInt64, pinProvider: (@Sendable () async -> String)?
     ) async -> Bool {
         guard let sealed = grant.pinSealed, Self.isWellFormed(sealed) else {
             logger.warn("Not unlocking the offline grant: its PIN wrapping does not decode")
@@ -3181,6 +3197,7 @@ public final class AuthController: @unchecked Sendable {
               claims.userId == grant.userId, claims.appId == grant.appId, claims.expiresAt == grant.expiresAt
         else {
             logger.warn("Not unlocking the offline grant: its sealed claims disagree with its clear part")
+            noteKeychainGrant(nil, revision: readAt)
             return refuseUnlock("invalid_grant")
         }
         let identity = OfflineIdentity(
@@ -3211,36 +3228,64 @@ public final class AuthController: @unchecked Sendable {
         return false
     }
 
-    /// Check if an offline grant exists in the Keychain.
-    public func isOfflineGrantAvailable() -> Bool {
+    /// Whether a grant is in the Keychain, whoever's it is and whether or not
+    /// it can still be used.
+    func hasOfflineGrantStored() -> Bool {
         keychainHelper.exists(key: "grant")
     }
 
-    /// Get the status of the offline grant (availability, expiry, method).
+    /// Whether the signed-in user has a usable grant stored, as
+    /// `getOfflineGrantStatus()` says.
+    public func isOfflineGrantAvailable() -> Bool {
+        getOfflineGrantStatus().available
+    }
+
+    /// Read the offline store's copy of the grant for
+    /// `getOfflineGrantStatus()`, which cannot wait. The Keychain item is not
+    /// read: a biometric one would prompt. In a turn of its own, so the copy
+    /// is never one a change in progress is about to replace. A copy that is
+    /// missing or cannot be read says nothing, and none is read once a client
+    /// here changed or read the Keychain's own grant: the copy may be older.
+    func readStoredGrant() async {
+        await grantCoordinator.exclusively {
+            guard grantCoordinator.known == nil, lock.withLock({ grantCopySummary == nil }),
+                  case .found(let copy) = await offlineStore.lookupGrant() else { return }
+            lock.withLock { grantCopySummary = StoredGrantSummary(copy) }
+        }
+    }
+
+    /// Record the Keychain's grant as read at `revision`: `nil` for a record
+    /// no unlock can open, which is how a PIN grant whose wrapping is missing
+    /// or does not decode counts too.
+    private func noteKeychainGrant(_ grant: OfflineGrant?, revision: UInt64) {
+        guard let grant, grant.method != "pin" || grant.pinSealed.map(Self.isWellFormed) == true else {
+            return grantCoordinator.noteRead(.nothingUsable, at: revision)
+        }
+        grantCoordinator.noteRead(.grant(StoredGrantSummary(grant)), at: revision)
+    }
+
+    /// The status of the known user's stored grant, with no prompt. Not
+    /// available with no user, no grant, another user's, one past its expiry
+    /// or with none, or one that is never unlocked.
     public func getOfflineGrantStatus() -> OfflineGrantStatus {
-        let identity = lock.withLock { offlineIdentity }
-
-        // A resumed last user is not a grant.
-        guard let identity = identity, identity.method != "lastUser" else {
-            return OfflineGrantStatus(
-                available: keychainHelper.exists(key: "grant"),
-                expiresAt: nil,
-                daysLeft: nil,
-                method: nil
-            )
+        let (userId, copy) = lock.withLock { (knownUserIdLocked(), grantCopySummary) }
+        let stored: StoredGrantSummary?
+        switch grantCoordinator.known {
+        case .grant(let grant)?: stored = grant
+        case .nothingUsable?: stored = nil
+        case nil: stored = copy
         }
-
-        var daysLeft: Int?
-        if let expiresAt = identity.expiresAt,
-           let date = Self.parseIsoDate(expiresAt) {
-            daysLeft = max(0, Calendar.current.dateComponents([.day], from: Date(), to: date).day ?? 0)
+        guard let stored, stored.userId == userId, stored.appId == appId, !stored.isUnprotectedPin,
+              let expiresAt = stored.expiresAt, let expiry = Self.parseIsoDate(expiresAt), expiry > Date(),
+              hasOfflineGrantStored()
+        else {
+            return OfflineGrantStatus(available: false, expiresAt: nil, daysLeft: nil, method: nil)
         }
-
         return OfflineGrantStatus(
             available: true,
-            expiresAt: identity.expiresAt,
-            daysLeft: daysLeft,
-            method: identity.method
+            expiresAt: expiresAt,
+            daysLeft: Int(expiry.timeIntervalSinceNow / (24 * 3600)),
+            method: stored.method
         )
     }
 
@@ -3324,13 +3369,13 @@ public final class AuthController: @unchecked Sendable {
         // The grant and its copy go in one turn, as they are stored in one.
         try await grantCoordinator.exclusively {
             try lock.withLock {
-                try grantCoordinator.withRevision { revision in
+                try grantCoordinator.withRevision { _ in
                     try _keychain.delete(key: "grant")
                     try? _keychain.delete(key: Self.removeAtSignOutKey)
                     // An unlock or a renewal, by any client of the app, that
                     // read the record before the delete above does not commit
                     // after this.
-                    revision &+= 1
+                    return .nothingUsable
                 }
                 let before = knownUserIdLocked()
                 offlineIdentity = nil

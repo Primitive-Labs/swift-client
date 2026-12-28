@@ -308,7 +308,7 @@ final class WsAuthFramesTests: XCTestCase {
     /// already-open socket, explicitly because there was no in-band refresh.
     /// That cost a re-sync of every open document on a sign-in that happened
     /// while connected, including signing in again as the same user. The
-    /// decision now belongs to `reauthenticateSocket(with:previous:)`, which
+    /// decision now belongs to `WebSocketManager.applyToken(_:)`, which
     /// reconnects only for an actual change of user (see the test above), so
     /// neither callback should reach for the transport itself. A source-level
     /// check because the alternative is standing up an OAuth token exchange;

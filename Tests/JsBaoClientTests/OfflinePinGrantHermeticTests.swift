@@ -523,6 +523,68 @@ final class OfflinePinGrantHermeticTests: XCTestCase {
         }
     }
 
+    // MARK: - The status of a grant an unlock refused (#7754)
+
+    /// A grant an unlock refused as one that can never be opened is not
+    /// available to its signed-in user, until another is read; a wrong PIN or
+    /// none refuses only that unlock.
+    func testAGrantRefusedAsInvalidStopsBeingAvailable() async throws {
+        let service = "com.primitive.\(Self.appId).offline"
+        defer { OfflineGrantCoordinator.forgetForTesting(service: service) }
+        let user = "u-7754"
+        let good = try wrapped(user)
+        var salt = good, expiry = good, unwrapped = good
+        salt.pin?.saltB64 = "!!not base64!!"
+        expiry.expiresAt = Self.iso(30 * 86_400)
+        unwrapped.pin = nil
+        let encoder = JSONEncoder()
+        var forms: [(name: String, data: Data, reason: String)] = [
+            ("a salt that does not decode", try encoder.encode(salt), "invalid_grant"),
+            ("an expiry edited after sealing", try encoder.encode(expiry), "invalid_grant"),
+            ("no wrapping", try encoder.encode(unwrapped), "pin_unverified"),
+            ("a signed grant under a copy that says pin", try encoder.encode(with(claims(user)) { $0.method = "signed" }), "pin_unverified"),
+        ]
+        forms += malformedPinRecords(user).map { ($0.0, Data($0.1.utf8), "pin_unverified") }
+
+        for (name, data, reason) in forms {
+            OfflineGrantCoordinator.forgetForTesting(service: service)
+            let store = await makeStore()
+            let keychain = MemoryGrantKeychain()
+            try await storeWrapped(good, keychain: keychain, store: store)
+            let (controller, events, _) = makeController(store: store, keychain: keychain)
+            controller.updateToken(OfflineLaunchHermeticTests.token(user))
+            await controller.readStoredGrant()
+            for answer in ["0000", ""] {
+                let unlocked = try await controller.unlockOffline(pinProvider: provider(answer, asked: LockedBox(0)))
+                XCTAssertFalse(unlocked, name)
+                XCTAssertTrue(controller.getOfflineGrantStatus().available, "\(name): after a wrong PIN")
+            }
+
+            try keychain.save(key: "grant", data: data, requireBiometric: false)
+            let refused = try await controller.unlockOffline(pinProvider: provider(Self.pin, asked: LockedBox(0)))
+            XCTAssertFalse(refused, name)
+            XCTAssertEqual(events.failed.value, ["pin_incorrect", "pin_incorrect", reason], name)
+            XCTAssertFalse(controller.getOfflineGrantStatus().available, name)
+            XCTAssertNil(controller.getOfflineGrantStatus().expiresAt, name)
+            XCTAssertFalse(controller.isOfflineGrantAvailable(), name)
+            XCTAssertTrue(controller.hasOfflineGrantStored(), name)
+            // A launch's read of the copy does not bring it back.
+            await controller.readStoredGrant()
+            XCTAssertFalse(controller.isOfflineGrantAvailable(), name)
+
+            try await storeWrapped(good, keychain: keychain, store: store)
+            let unlocked = try await controller.unlockOffline(pinProvider: provider(Self.pin, asked: LockedBox(0)))
+            XCTAssertTrue(unlocked, name)
+            XCTAssertEqual(controller.getOfflineGrantStatus().expiresAt, good.expiresAt, name)
+        }
+    }
+
+    private func with(_ grant: OfflineGrant, _ edit: (inout OfflineGrant) -> Void) -> OfflineGrant {
+        var edited = grant
+        edit(&edited)
+        return edited
+    }
+
     // MARK: - Edge case 10
 
     func testAnEmptyPinIsIncorrectWithNoDerivation() async throws {
@@ -571,6 +633,7 @@ final class OfflinePinGrantHermeticTests: XCTestCase {
         let (controller, _, _) = makeController(store: store, keychain: keychain)
         try await controller.revokeOfflineGrant()
         XCTAssertFalse(keychain.exists(key: "grant"))
+        XCTAssertFalse(controller.hasOfflineGrantStored())
         XCTAssertFalse(controller.isOfflineGrantAvailable())
         guard case .absent = await store.lookupGrant() else { return XCTFail("the store's copy is removed") }
     }

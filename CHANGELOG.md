@@ -20,6 +20,48 @@ true: the mirror has no tags. Corrected in #2367.)
 
 ## Unreleased
 
+### Fixed: `setShouldConnect(true)` with `autoNetwork: false` connects when a session arrives
+
+A client built with `autoNetwork: false` that called `setShouldConnect(true)`
+while it held no token (after an offline launch, or signed out) connects as soon
+as a refresh or a sign-in brings one. It stayed disconnected until the app
+called `setShouldConnect(true)` or `goOnline()` again. The request stands until
+`setShouldConnect(false)`, `disconnect()` or `logout()`; a client that never
+made it still opens no socket by itself.
+
+### Fixed: another user signing in gets their own connection
+
+A token for a different user applied before the WebSocket handshake finished
+joined that handshake, so the client was connected as the previous user. The
+pending handshake is now dropped and one is made with the new token; a
+`connect()` waiting on the dropped one throws. The same holds for a socket that
+stayed up after `updateToken(nil)`: the next user's token replaces it, where it
+was sent on the previous user's socket and refused. While the network mode is
+`.offline` the previous user's socket is closed and the new one waits for the
+app to leave that mode.
+
+### Fixed: `offlineGrantStatus` answers for the signed-in user's stored grant
+
+After a relaunch while online, `offlineGrantStatus` (on the client and on
+`auth`) gives the stored grant's `expiresAt`, `daysLeft` and `method`, with no
+Face ID, Touch ID or PIN prompt. It gave only `available: true` until the grant
+was unlocked. Read it once `waitForStorageReady()` returns.
+
+What an app will notice:
+
+- **`available` is `false` for a grant the signed-in user cannot use:** one
+  past its expiry, one that belongs to another user, any grant after a sign-out
+  that kept it, a PIN grant an earlier version stored without PIN
+  protection, and a damaged one, once `unlockOffline` has refused it. It was `true` whenever the Keychain held a grant.
+- **`isOfflineGrantAvailable()` answers the same as
+  `offlineGrantStatus.available`.** To ask only whether a grant is stored on
+  the device, also after a sign-out, call `auth.hasOfflineGrantStored()`, which
+  answers as before.
+- **A grant that outlived the app's data answers `available: false` until it is
+  unlocked.** Deleting and reinstalling the app keeps the Keychain grant but
+  not the record of whose it is. Enabling offline access again also restores
+  the status.
+
 ### Fixed: a db3 you hold follows an access change made while the device was away
 
 When a member's access to a db3 changes while their device is disconnected,
@@ -287,8 +329,7 @@ used `authenticated` to mean "holds a token" should read
 (the blob upload queue included) and stored db3s before it returns, and the
 `.offline` mode it sets lasts only until reachability returns or a refresh
 succeeds, when the mode it replaced is put back. `offlineGrantStatus` reports
-a user resumed from the last-user record alone as no grant (`available` is
-whether a grant is stored, as `isOfflineGrantAvailable()` says), and
+a user resumed from the last-user record alone as no grant, and
 `updateToken(nil)` ends an offline identity whatever `cause` it names.
 
 ### Changed: `unlockOffline()` refuses a PIN-fallback grant and another user's grant

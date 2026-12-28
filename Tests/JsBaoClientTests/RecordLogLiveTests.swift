@@ -110,7 +110,11 @@ final class RecordLogLiveTests: XCTestCase {
         try await eventually(timeout: 20, description: "the room to acknowledge every entry") {
             try unacknowledged(author, documentId) == 0
         }
-        XCTAssertEqual(binding.syncState(model: "Note", id: "n1", lastSeq: nil), .confirmed)
+        // The store commits the acknowledgement before the binding clears its own
+        // mark of the entry, so the state may still read pending for a moment.
+        try await eventually(timeout: 5, description: "the record to read confirmed") {
+            binding.syncState(model: "Note", id: "n1", lastSeq: nil) == .confirmed
+        }
 
         XCTAssertEqual(notes.find(id: "n1")?["title"], .string("patched"))
         XCTAssertEqual(notes.find(id: "n1")?["tags"], .stringset(["a", "b"]))

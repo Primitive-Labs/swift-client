@@ -438,8 +438,11 @@ public final class AuthAPI: @unchecked Sendable {
         return try await unlock(pinProvider)
     }
 
-    /// Status of the stored offline grant (availability, expiry, method).
-    /// Mirrors JS `auth.getOfflineGrantStatus()`.
+    /// The status of the offline grant stored for the signed-in user, online
+    /// or offline, with no Face ID / Touch ID or PIN prompt. `available` is
+    /// `false` when no user is signed in or their grant is missing or past its
+    /// expiry. Known once `client.waitForStorageReady()` returns. Mirrors JS
+    /// `auth.getOfflineGrantStatus()`.
     public var offlineGrantStatus: OfflineGrantStatus {
         _getOfflineGrantStatus()
     }
@@ -465,9 +468,9 @@ public final class AuthAPI: @unchecked Sendable {
         try await _revokeOfflineGrant(options)
     }
 
-    /// Whether an offline grant is currently stored on this device. Mirrors
-    /// JS `auth.hasOfflineGrantStored()` — backed by the Swift controller's
-    /// `isOfflineGrantAvailable()` (Keychain presence check).
+    /// Whether an offline grant is stored on this device, whoever's it is and
+    /// also after a sign-out that kept it. For a grant the signed-in user can
+    /// use, read `offlineGrantStatus`. Mirrors JS `auth.hasOfflineGrantStored()`.
     /// - Stability: production
     public func hasOfflineGrantStored() -> Bool {
         _hasOfflineGrantStored()
