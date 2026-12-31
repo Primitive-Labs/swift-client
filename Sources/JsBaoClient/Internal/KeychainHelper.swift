@@ -5,13 +5,26 @@ import Security
 /// Where the auth controller keeps the offline grant. `KeychainHelper` in
 /// the app; tests hand in another store.
 protocol OfflineGrantKeychain: Sendable {
-    func save(key: String, data: Data, requireBiometric: Bool) throws
+    /// `owner`, the user the item is for, is kept beside its data, in the
+    /// same item: `owner(key:)` reads it with no prompt (#7833).
+    func save(key: String, data: Data, requireBiometric: Bool, owner: String?) throws
     func load(key: String) throws -> Data?
+    /// `load`, throwing where it would have prompted.
+    func loadWithoutPrompt(key: String) throws -> Data?
+    /// The user the stored item was saved for; `nil` when there is no item or
+    /// it was saved without one, as earlier builds did.
+    func owner(key: String) throws -> String?
     func delete(key: String) throws
     func exists(key: String) -> Bool
     /// Whether a grant saved with `requireBiometric` could be opened on this
     /// device. Shows no prompt.
     var biometricsUsable: Bool { get }
+}
+
+extension OfflineGrantKeychain {
+    func save(key: String, data: Data, requireBiometric: Bool) throws {
+        try save(key: key, data: data, requireBiometric: requireBiometric, owner: nil)
+    }
 }
 
 /// Thin wrapper around the iOS/macOS Keychain for storing offline access grants.
@@ -22,23 +35,30 @@ final class KeychainHelper: OfflineGrantKeychain, @unchecked Sendable {
         self.service = service
     }
 
+    /// The query that names the item stored under `key`.
+    private func item(_ key: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: key,
+        ]
+    }
+
     /// Save data to the Keychain.
     ///
     /// - Parameters:
     ///   - key: The account/key name.
     ///   - data: The data to store.
     ///   - requireBiometric: If true, reading the item will require Face ID / Touch ID.
-    func save(key: String, data: Data, requireBiometric: Bool = false) throws {
+    ///   - owner: The user the item is for, readable without it.
+    func save(key: String, data: Data, requireBiometric: Bool = false, owner: String?) throws {
         // Delete any existing item first
         try? delete(key: key)
 
-        var query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-        ]
+        var query = item(key)
+        query[kSecValueData as String] = data
+        query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        if let owner { query[kSecAttrGeneric as String] = Data(owner.utf8) }
 
         if requireBiometric {
             var error: Unmanaged<CFError>?
@@ -72,20 +92,34 @@ final class KeychainHelper: OfflineGrantKeychain, @unchecked Sendable {
     /// Load data from the Keychain. If the item requires biometric authentication,
     /// the system will prompt the user automatically.
     func load(key: String) throws -> Data? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
+        try read(key: key, returning: kSecReturnData, prompting: true) as? Data
+    }
+
+    func loadWithoutPrompt(key: String) throws -> Data? {
+        try read(key: key, returning: kSecReturnData, prompting: false) as? Data
+    }
+
+    func owner(key: String) throws -> String? {
+        let attributes = try read(key: key, returning: kSecReturnAttributes, prompting: false) as? [String: Any]
+        return (attributes?[kSecAttrGeneric as String] as? Data).flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    private func read(key: String, returning: CFString, prompting: Bool) throws -> AnyObject? {
+        var query = item(key)
+        query[returning as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        if !prompting {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            query[kSecUseAuthenticationContext as String] = context
+        }
 
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
 
         switch status {
         case errSecSuccess:
-            return result as? Data
+            return result
         case errSecItemNotFound:
             return nil
         case errSecUserCanceled, errSecAuthFailed:
@@ -97,13 +131,7 @@ final class KeychainHelper: OfflineGrantKeychain, @unchecked Sendable {
 
     /// Delete an item from the Keychain.
     func delete(key: String) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
-        ]
-
-        let status = SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(item(key) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainError.deleteFailed(status)
         }
@@ -111,12 +139,8 @@ final class KeychainHelper: OfflineGrantKeychain, @unchecked Sendable {
 
     /// Check if an item exists in the Keychain (without reading it).
     func exists(key: String) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
-            kSecReturnData as String: false,
-        ]
+        var query = item(key)
+        query[kSecReturnData as String] = false
 
         let status = SecItemCopyMatching(query as CFDictionary, nil)
         return status == errSecSuccess

@@ -42,6 +42,11 @@ final class RecordLogStores: @unchecked Sendable {
     /// The stores a switch took out of use while they were held: each closes
     /// when its last hold is released.
     private var _closeAfterLease: [ObjectIdentifier: SQLiteStorageProvider] = [:]
+    /// The close in progress of each user's store: an open of that user's
+    /// file waits for it (`closeStoreLocked`).
+    private var _closing: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    /// Set by `closeAll()`, for good: no store is opened for a client that is gone.
+    private var _closedForGood = false
 
     // MARK: - Who
 
@@ -88,33 +93,56 @@ final class RecordLogStores: @unchecked Sendable {
 
     /// `userId` is active: every open store of another user is closed.
     private func activate(_ userId: String) async {
-        let closing = lock.withLock { () -> [SQLiteStorageProvider] in
+        let closing = lock.withLock { () -> [Task<Void, Never>] in
             _activeUser = userId
             let others = _stores.filter { $0.key != userId }
             for key in others.keys { _stores.removeValue(forKey: key) }
             // A store still held (a wipe purging it) closes when the hold
             // ends, not under the holder.
-            var now: [SQLiteStorageProvider] = []
-            for provider in others.values {
+            var now: [Task<Void, Never>] = []
+            for (user, provider) in others {
                 let key = ObjectIdentifier(provider)
-                if _leases[key, default: 0] > 0 { _closeAfterLease[key] = provider } else { now.append(provider) }
+                if _leases[key, default: 0] > 0 { _closeAfterLease[key] = provider } else { now.append(closeStoreLocked(provider, of: user)) }
             }
             return now
         }
-        for provider in closing { await provider.close() }
+        for close in closing { await close.value }
+    }
+
+    /// Start closing `provider`, `userId`'s store taken out of use in the same
+    /// critical section, and with `delete` remove its file once closed. Until
+    /// that is done an open of the file waits: SQLite refuses a connection
+    /// opened while another one's close holds the file's lock ("database is
+    /// locked"), and a file about to be deleted must not be opened. The
+    /// caller holds `lock`.
+    private func closeStoreLocked(_ provider: SQLiteStorageProvider, of userId: String, delete: Bool = false) -> Task<Void, Never> {
+        let before = _closing[userId]?.task
+        let token = UUID()
+        let task = Task {
+            await before?.value
+            let path = provider.databaseFilePath
+            await provider.close()
+            if delete, let path { Self.removeDatabaseFiles(path) }
+            self.lock.withLock { if self._closing[userId]?.token == token { self._closing.removeValue(forKey: userId) } }
+        }
+        _closing[userId] = (token, task)
+        return task
     }
 
     // MARK: - Stores
 
     /// `userId`'s store, opened on first use. With `create` false, `nil`
-    /// when the user has none on this device yet, and nothing is created.
+    /// when the user has none on this device yet (or its deletion is in
+    /// progress), and nothing is created.
     ///
     /// - Throws: `FORMAT2_STORAGE_UNAVAILABLE` when the app file has no path
-    ///   a store can sit beside; the open's failure when the user's file
-    ///   cannot be opened or its owner names another user; the move's failure
-    ///   when an older build's shared store could not become its owner's.
+    ///   a store can sit beside, or once `closeAll()` ran; the open's failure
+    ///   when the user's file cannot be opened or its owner names another
+    ///   user; the move's failure when an older build's shared store could
+    ///   not become its owner's.
     func store(for userId: String, create: Bool = true) async throws -> (any Format2SqlHost)? {
-        let (app, open) = lock.withLock { (_appHost, _stores[userId]) }
+        let (app, open, closed) = lock.withLock { (_appHost, _stores[userId], _closedForGood) }
+        guard !closed else { throw Format2Storage.clientDestroyed() }
         guard let app else { throw Format2Storage.unavailable(reason: .notPersistent) }
         if let open { return open }
         guard let appPath = (app as? SQLiteStorageProvider)?.databaseFilePath else {
@@ -122,8 +150,7 @@ final class RecordLogStores: @unchecked Sendable {
         }
         try checkSharedStore(app: app, appPath: appPath, fallbackOwner: userId)
         let path = Self.storePath(appPath: appPath, userId: userId)
-        if !create, !FileManager.default.fileExists(atPath: path) { return nil }
-        return try await openStore(userId, path: path)
+        return try await openStore(userId, path: path, create: create)
     }
 
     /// Move an older build's shared store to its owner's file, once per
@@ -162,19 +189,18 @@ final class RecordLogStores: @unchecked Sendable {
             }
             guard held else { continue }
             return (host, { [self] delete in
-                let (closing, deleting) = lock.withLock { () -> (SQLiteStorageProvider?, Bool) in
+                let closing = lock.withLock { () -> Task<Void, Never>? in
                     let left = _leases[key, default: 1] - 1
-                    if left > 0 { _leases[key] = left; return (nil, false) }
+                    if left > 0 { _leases[key] = left; return nil }
                     _leases.removeValue(forKey: key)
-                    if let parked = _closeAfterLease.removeValue(forKey: key) { return (parked, delete) }
-                    guard delete, _stores[userId] === provider else { return (nil, false) }
+                    if let parked = _closeAfterLease.removeValue(forKey: key) {
+                        return closeStoreLocked(parked, of: userId, delete: delete)
+                    }
+                    guard delete, _stores[userId] === provider else { return nil }
                     _stores.removeValue(forKey: userId)
-                    return (provider, true)
+                    return closeStoreLocked(provider, of: userId, delete: true)
                 }
-                guard let closing else { return }
-                let path = closing.databaseFilePath
-                await closing.close()
-                if deleting, let path { Self.removeDatabaseFiles(path) }
+                await closing?.value
             })
         }
     }
@@ -184,13 +210,20 @@ final class RecordLogStores: @unchecked Sendable {
         lock.withLock { _stores[userId] }
     }
 
-    /// Close every open store, for `destroy()`.
+    /// Close every store, for `destroy()`: the open ones, the ones still being
+    /// opened, and the ones a switch or a wipe is already closing are all
+    /// closed when this returns. Nothing opens after it: a lookup waiting for
+    /// a close, and any later one, throws. Only a store a wipe holds after a
+    /// switch took it out of use closes later, when the wipe releases it.
     func closeAll() async {
-        let closing = lock.withLock { () -> [SQLiteStorageProvider] in
+        let (opening, closing) = lock.withLock { () -> ([Task<SQLiteStorageProvider, Error>], [Task<Void, Never>]) in
+            _closedForGood = true
+            for (user, provider) in _stores { _ = closeStoreLocked(provider, of: user) }
             defer { _stores = [:]; _opening = [:] }
-            return Array(_stores.values)
+            return (_opening.values.map(\.task), _closing.values.map(\.task))
         }
-        for provider in closing { await provider.close() }
+        for task in opening { if let provider = try? await task.value { await provider.close() } }
+        for task in closing { await task.value }
     }
 
     /// The file `userId`'s store lives in beside the app file at `appPath`.
@@ -211,32 +244,48 @@ final class RecordLogStores: @unchecked Sendable {
 
     /// `userId`'s store: the one open now, else the open in flight, else a
     /// new open, chosen in one critical section, so two first binds of one
-    /// user share one provider (a read spanning db3s needs one host).
-    private func openStore(_ userId: String, path: String) async throws -> SQLiteStorageProvider {
+    /// user share one provider (a read spanning db3s needs one host). While
+    /// the store's close is in progress this waits, then chooses again: the
+    /// close may delete the file, so with `create` false whether there is one
+    /// to open (`nil` when not) is only known once it is done. Once
+    /// `closeAll()` ran this throws, however far it had got.
+    private func openStore(_ userId: String, path: String, create: Bool) async throws -> SQLiteStorageProvider? {
         await openMissForTest?(userId)
-        enum Claim { case open(SQLiteStorageProvider), opening(UUID, Task<SQLiteStorageProvider, Error>) }
-        let claim = lock.withLock { () -> Claim in
-            if let open = _stores[userId] { return .open(open) }
-            if let running = _opening[userId] { return .opening(running.token, running.task) }
-            let token = UUID()
-            let task = Task { try await Self.open(path, userId: userId) }
-            _opening[userId] = (token, task)
-            return .opening(token, task)
-        }
+        enum Claim { case open(SQLiteStorageProvider), opening(UUID, Task<SQLiteStorageProvider, Error>), closing(Task<Void, Never>), none, closedForGood }
         let token: UUID, task: Task<SQLiteStorageProvider, Error>
-        switch claim {
-        case .open(let open): return open
-        case .opening(let claimed, let running): (token, task) = (claimed, running)
+        choosing: while true {
+            let claim = lock.withLock { () -> Claim in
+                if _closedForGood { return .closedForGood }
+                if let open = _stores[userId] { return .open(open) }
+                if let running = _opening[userId] { return .opening(running.token, running.task) }
+                if let closing = _closing[userId]?.task { return .closing(closing) }
+                if !create, !FileManager.default.fileExists(atPath: path) { return .none }
+                let token = UUID()
+                let task = Task { try await Self.open(path, userId: userId) }
+                _opening[userId] = (token, task)
+                return .opening(token, task)
+            }
+            switch claim {
+            case .open(let open): return open
+            case .none: return nil
+            case .closedForGood: throw Format2Storage.clientDestroyed()
+            case .closing(let closing): await closing.value
+            case .opening(let claimed, let running):
+                (token, task) = (claimed, running)
+                break choosing
+            }
         }
         do {
             let provider = try await task.value
-            lock.withLock {
+            return try lock.withLock {
+                // `closeAll()` closes the provider it found being opened.
+                if _closedForGood { throw Format2Storage.clientDestroyed() }
                 if _opening[userId]?.token == token {
                     _opening.removeValue(forKey: userId)
                     _stores[userId] = provider
                 }
+                return _stores[userId] ?? provider
             }
-            return lock.withLock { _stores[userId] } ?? provider
         } catch {
             lock.withLock { if _opening[userId]?.token == token { _opening.removeValue(forKey: userId) } }
             throw error

@@ -143,6 +143,7 @@ final class DocumentPermissionsTests: XCTestCase {
     /// The owner asks about somebody else (#3658): the answer is the
     /// SUBJECT's, and it carries where the level came from and the subject's
     /// role in the app.
+    @available(*, deprecated)
     func testValidateAccessForANamedSubject() async throws {
         let ownerClient = createTestClient(appId: testApp.appId, token: testApp.ownerJWT)
         defer { Task { await ownerClient.destroy() } }

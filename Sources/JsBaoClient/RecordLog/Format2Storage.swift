@@ -40,6 +40,16 @@ public enum Format2Storage {
         )
     }
 
+    /// The refusal of a record-log store asked for once the client was
+    /// destroyed, whose stores are closed and stay closed.
+    static func clientDestroyed() -> JsBaoError {
+        JsBaoError(
+            code: .format2StorageUnavailable,
+            message: "The client was destroyed; its record-log stores are closed.",
+            details: ["reason": "client-destroyed"]
+        )
+    }
+
     /// The record-store host for a provider, or the typed refusal.
     ///
     /// The capability is a CONFORMANCE, not a probe: a provider that cannot

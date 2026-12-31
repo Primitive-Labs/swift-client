@@ -21,10 +21,11 @@ final class BucketBlobImageLiveTests: XCTestCase {
         let live = try RecordLogLiveApp(ctx: ctx, app: try await ctx.createTestApp(name: "swift-bucket-image-6247"))
         do {
             let owner = try await live.client("owner", models: [])
-            // The console manages the buckets, and alone writes to the admin-only one (#6968).
+            // The buckets are made through the admin API, and only the console writes to the admin-only one (#6968).
             let console = try await live.console()
+            let appId = live.app.appId
             func bucket(_ preset: BlobBucketPreset) async throws -> BlobBucketInfo {
-                try await console.blobBuckets.createBucket(params: CreateBlobBucketParams(
+                try await ctx.createBlobBucket(appId: appId, params: CreateBlobBucketParams(
                     bucketKey: "swift6247i-\(ULID.generate().lowercased())", name: "Pictures", ttlTier: .permanent, preset: preset
                 ))
             }

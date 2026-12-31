@@ -47,11 +47,13 @@ final class Db3WriteDeadlineHermeticTests: XCTestCase {
         try await super.tearDown()
     }
 
-    private func harness() async throws -> H.Fixture {
+    private func harness(
+        provider make: (String) throws -> SQLiteStorageProvider = { SQLiteStorageProvider(path: $0) }
+    ) async throws -> H.Fixture {
         let directory = NSTemporaryDirectory() + "/write-deadline-\(UUID().uuidString)"
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         directories.append(directory)
-        let provider = SQLiteStorageProvider(path: directory + "/store.sqlite")
+        let provider = try make(directory + "/store.sqlite")
         try await provider.initialize(namespace: "test")
         return try await H.Fixture(provider: provider, clientId: "client-a", fetches: false, timings: H.timings)
     }
@@ -74,8 +76,11 @@ final class Db3WriteDeadlineHermeticTests: XCTestCase {
     }
 
     /// A store at cursor `cursor` and open epoch `epoch`, no entry pending.
-    private func caughtUp(_ cursor: Int, epoch: Int = 1) async throws -> (h: H.Fixture, store: RecordLogStore, writer: String) {
-        let h = try await harness()
+    private func caughtUp(
+        _ cursor: Int, epoch: Int = 1,
+        provider make: (String) throws -> SQLiteStorageProvider = { SQLiteStorageProvider(path: $0) }
+    ) async throws -> (h: H.Fixture, store: RecordLogStore, writer: String) {
+        let h = try await harness(provider: make)
         let store = h.binding.store
         let writer = h.binding.writer
         try store.setState(writer: writer, notice: (current: epoch, next: nil, entries: nil))
@@ -739,9 +744,21 @@ final class Db3WriteDeadlineHermeticTests: XCTestCase {
         _ = try await lifecycle.state(Self.db3)
         try await waitUntil("expired") { self.deadlines(world).contains { $0.phase == .expired } }
         XCTAssertEqual(deadlines(world).map(\.phase), [.expired], "past it when first told: expired only")
+        // The event reaches the client before the subscription.
+        try await waitUntil("expired on the stream") { heard.value.count == 1 }
+        // A read the subscribe started may still hold this deadline, and would
+        // tell it after the new one. The lifecycle re-reads a db3 one read at a
+        // time, so once a state with no deadline is told, each read before it
+        // is done; that state itself announces nothing.
+        world.with { $0.stored?.writeUntil = nil }
+        lifecycle.statusChanged(Self.db3, RecordLogSessionStatus(phase: .idle))
+        try await waitUntil("the reads holding the first deadline to finish") {
+            world.states(Self.db3).last.map { $0.offlineWrites == nil } ?? false
+        }
         let later = Self.nowMs() + 3 * Self.hour
         world.with { $0.stored?.writeUntil = later }
         _ = try await lifecycle.state(Self.db3)
+        try await waitUntil("approaching") { self.deadlines(world).count >= 2 }
         XCTAssertEqual(deadlines(world).map(\.phase), [.expired, .approaching])
         XCTAssertEqual(deadlines(world).last?.deadline, Self.date(later))
         try await waitUntil("the stream") { heard.value.count == 2 }
@@ -767,8 +784,10 @@ final class Db3WriteDeadlineHermeticTests: XCTestCase {
     // MARK: - Behaviors 28 and 30: enforcing the deadline on the device
 
     /// A harness whose copy's deadline passed an hour ago; its session never opened, so it is not live.
-    private func pastDeadline() async throws -> (h: H.Fixture, until: Int64) {
-        let (h, store, writer) = try await caughtUp(3)
+    private func pastDeadline(
+        provider make: (String) throws -> SQLiteStorageProvider = { SQLiteStorageProvider(path: $0) }
+    ) async throws -> (h: H.Fixture, until: Int64) {
+        let (h, store, writer) = try await caughtUp(3, provider: make)
         let sentAt = Self.nowMs() - Self.week - Self.hour
         try store.setState(writer: writer, writeWindow: Self.offer(Self.claim(now: 0, lsn: 0), sentAt: sentAt))
         _ = try h.binding.refreshMarks()
@@ -816,6 +835,23 @@ final class Db3WriteDeadlineHermeticTests: XCTestCase {
         _ = try h.binding.commit([Self.create("live")])
         try h.binding.store.flush()
         XCTAssertEqual(h.marks.pending, 1)
+    }
+
+    /// #7805: a store freed with its session still marked open leaves nothing to a later store at its address.
+    func testAStoreAtAFreedStoresAddressRefusesAWritePastItsDeadline() async throws {
+        let (h, until) = try await pastDeadline { path in
+            FreedHost.successor(path: path) { RecordLogLiveness.set($0, H.documentId, true) }
+        }
+        XCTAssertFalse(h.binding.isLive)
+        let before = h.marks
+        let refused = refusal { try h.binding.commit([Self.create("late")]) }
+        XCTAssertEqual(refused?.code, .documentOfflineWindowExpired)
+        XCTAssertEqual(refused?.details?["scope"], "local")
+        XCTAssertEqual(refused?.details?["deadline"], .number(Double(until)))
+        try h.binding.store.flush()
+        XCTAssertEqual(h.marks.pending, 0)
+        XCTAssertEqual(h.marks.nextSeq, before.nextSeq)
+        XCTAssertNil(try h.read("late"))
     }
 
     func testWithReportAWritePastTheDeadlineAppliesAndStaysPendingAndTheStateStillReportsExpired() async throws {

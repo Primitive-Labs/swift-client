@@ -23,9 +23,9 @@ final class BucketBlobQueueLiveTests: XCTestCase {
         await ctx?.cleanup()
     }
 
-    /// A bucket the console creates: no app user manages buckets (#6968).
+    /// A bucket made through the admin API: no app user manages buckets (#6968).
     private func bucket() async throws -> BlobBucketInfo {
-        try await live.console().blobBuckets.createBucket(params: CreateBlobBucketParams(
+        try await ctx.createBlobBucket(appId: live.app.appId, params: CreateBlobBucketParams(
             bucketKey: "swift6247q-\(ULID.generate().lowercased())", name: "Swift 6247 queue", ttlTier: .permanent,
             preset: .authenticated
         ))

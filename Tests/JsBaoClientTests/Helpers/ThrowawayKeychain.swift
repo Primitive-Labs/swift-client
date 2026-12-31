@@ -175,27 +175,38 @@ final class ThrowawayGrantKeychain: OfflineGrantKeychain, @unchecked Sendable {
     /// stored as on a device that has it.
     var biometricsUsable: Bool { true }
 
-    func save(key: String, data: Data, requireBiometric: Bool) throws {
+    func save(key: String, data: Data, requireBiometric: Bool, owner user: String?) throws {
         try? delete(key: key)
-        let item: [String: Any] = [
+        var item: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: key,
             kSecValueData as String: data,
             kSecUseKeychain as String: keychain,
         ]
+        if let user { item[kSecAttrGeneric as String] = Data(user.utf8) }
         let status = SecItemAdd(item as CFDictionary, nil)
         guard status == errSecSuccess else { throw KeychainError.saveFailed(status) }
     }
 
-    func load(key: String) throws -> Data? {
+    func load(key: String) throws -> Data? { try read(key, returning: kSecReturnData) as? Data }
+
+    /// The process's keychain never prompts.
+    func loadWithoutPrompt(key: String) throws -> Data? { try load(key: key) }
+
+    func owner(key: String) throws -> String? {
+        let attributes = try read(key, returning: kSecReturnAttributes) as? [String: Any]
+        return (attributes?[kSecAttrGeneric as String] as? Data).flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    private func read(_ key: String, returning: CFString) throws -> AnyObject? {
         var lookup = query(key)
-        lookup[kSecReturnData as String] = true
+        lookup[returning as String] = true
         lookup[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
         let status = SecItemCopyMatching(lookup as CFDictionary, &result)
         switch status {
-        case errSecSuccess: return result as? Data
+        case errSecSuccess: return result
         case errSecItemNotFound: return nil
         default: throw KeychainError.loadFailed(status)
         }

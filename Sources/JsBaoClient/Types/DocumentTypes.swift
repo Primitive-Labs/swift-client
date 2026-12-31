@@ -836,11 +836,11 @@ public struct DocumentAccessResult: Decodable, Sendable {
     /// `"group"`, the group's id; `nil` otherwise. Only
     /// `client.db3.validateAccess(_:userId:)` answers it.
     public let accessSourceId: String?
-    /// The SUBJECT's role in the app, `"member"` for every app user; present
-    /// only when a `userId` was named.
-    ///
-    /// Reported beside `permission`, never folded into it: decide on
-    /// `permission` alone.
+    /// The SUBJECT's role in the app, always `"member"`; present only when a
+    /// `userId` was named, `nil` otherwise. Decide on `permission` alone.
+    /// - Serves: POST /app/{appId}/api/documents/{documentId}/validate-access#appRole
+    /// - Serves: POST /app/{appId}/api/db3/{db3Id}/validate-access#appRole
+    @available(*, deprecated, message: "Always \"member\": app users have no app roles. Removed by #7034.")
     public let appRole: String?
     public let error: String?
 }

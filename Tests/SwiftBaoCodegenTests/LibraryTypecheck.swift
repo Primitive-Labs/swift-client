@@ -46,18 +46,30 @@ enum LibraryTypecheck {
 
     /// The sorted, distinct lines of `file` an error falls on.
     static func errorLines(_ output: String, file: String) -> [Int] {
+        diagnosticLines(": error:", output, file: file)
+    }
+
+    /// The sorted, distinct lines of `file` a warning falls on.
+    static func warningLines(_ output: String, file: String) -> [Int] {
+        diagnosticLines(": warning:", output, file: file)
+    }
+
+    private static func diagnosticLines(_ marker: String, _ output: String, file: String) -> [Int] {
         var lines = Set<Int>()
         for line in output.split(separator: "\n") {
-            guard line.contains(": error:"), let range = line.range(of: "/\(file):") else { continue }
+            guard line.contains(marker), let range = line.range(of: "/\(file):") else { continue }
             if let number = Int(line[range.upperBound...].prefix { $0.isNumber }) { lines.insert(number) }
         }
         return lines.sorted()
     }
 
     /// The 1-based lines of `source` marked `// REFUSE`.
-    static func refuseLines(_ source: String) -> [Int] {
+    static func refuseLines(_ source: String) -> [Int] { lines(of: source, marked: "// REFUSE") }
+
+    /// The 1-based lines of `source` that end with `mark`.
+    static func lines(of source: String, marked mark: String) -> [Int] {
         source.split(separator: "\n", omittingEmptySubsequences: false).enumerated()
-            .filter { $0.element.hasSuffix("// REFUSE") }.map { $0.offset + 1 }
+            .filter { $0.element.hasSuffix(mark) }.map { $0.offset + 1 }
     }
 
     /// The C module maps the package's modules were built with.

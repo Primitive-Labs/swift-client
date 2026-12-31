@@ -193,6 +193,7 @@ final class ApiParityTests: XCTestCase {
     // MARK: - BlobBucketsAPI (JSON paths only — raw upload/download
     // require the raw closure which is tested at the integration level)
 
+    @available(*, deprecated)
     func test_blobBuckets_createBucket_POST() async throws {
         let r = CallRecorder()
         let api = BlobBucketsAPI(transport: r)
@@ -214,6 +215,7 @@ final class ApiParityTests: XCTestCase {
         XCTAssertNil(body?["accessPolicy"])
     }
 
+    @available(*, deprecated)
     func test_blobBuckets_listBuckets_unwrapsItems() async throws {
         let r = CallRecorder()
         let api = BlobBucketsAPI(transport: r)
@@ -231,6 +233,7 @@ final class ApiParityTests: XCTestCase {
         XCTAssertEqual(buckets.first?.bucketId, "b1")
     }
 
+    @available(*, deprecated)
     func test_blobBuckets_updateBucket_PATCH() async throws {
         let r = CallRecorder()
         let api = BlobBucketsAPI(transport: r)

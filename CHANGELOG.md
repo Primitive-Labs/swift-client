@@ -20,6 +20,93 @@ true: the mirror has no tags. Corrected in #2367.)
 
 ## Unreleased
 
+### Added: `AuthCode.authUserDeletionPending`
+
+A sign-in to an account that is waiting to be deleted is refused `401` with
+`AUTH_USER_DELETION_PENDING`, and `HttpError.authCode` returns the new case. An
+exhaustive `switch` over `AuthCode` must handle it.
+### Deprecated: `appRole`
+
+`appRole` on `UserProfile`, `BasicUserInfo` and `DocumentAccessResult` is
+deprecated. It is always `"member"`: app users have no app roles. It will be
+removed together with the other deprecated API; until then its type, the inits
+and what decodes are unchanged. Use groups to tell users apart.
+
+The `role` of a user row in a server function (`ctx.users` and
+`ctx.api.users`) is deprecated too. It is always `"member"` for an app user,
+and will be removed together with the other deprecated API.
+
+### Fixed: a wipe with nobody signed in removes the user's data
+
+After a launch whose session was refused, `logout` and `revokeOfflineGrant`
+with `wipeLocal: true` left what the user had stored on the device.
+
+What an app will notice:
+
+- **`logout(wipeLocal: true)` with nobody signed in** deletes the documents and
+  db3s of the last user signed in on the device, their local-only db3s
+  included. With no record of who that was, it deletes nobody's.
+- **`revokeOfflineGrant` with `wipeLocal: true` and nobody signed in** deletes
+  the same for the user whose grant it removes. With no grant stored it deletes
+  nothing. When the device does not say whose grant it is, it throws and
+  removes nothing: call it again. A damaged grant, and one behind Face ID or
+  Touch ID that an earlier version of the client stored, never say it: call it
+  without `wipeLocal` to remove only the grant, or sign the user in first.
+- **The call is for the user signed in, or the grant stored, when it is made.**
+  When another user's grant is stored while it runs, it throws and removes
+  nothing.
+- **While the user is signed in, `revokeOfflineGrant` with `wipeLocal: true`
+  also deletes the db3s that live only on this device and those the app is
+  subscribed to.** Both were kept. Each subscription ends as evicted, with one
+  `Db3EvictedEvent` per db3. In a session unlocked offline, which ends with the
+  grant, subscriptions end with `DB3_DISPOSED`.
+- **`client.auth.revokeOfflineGrant` honours `wipeLocal`.** It removed the
+  grant and ignored the option.
+- **A user who signs in while either call runs keeps what they stored.** A
+  wiping logout could delete the incoming user's documents. The read cache,
+  which the users of a device share, is still emptied. A wiping
+  `revokeOfflineGrant` right after a change of user deletes the new user's
+  data, never the previous user's.
+
+### Deprecated: the calls on buckets themselves on `client.blobBuckets`
+
+The server answers `createBucket`, `updateBucket`, `deleteBucket`,
+`listBuckets` and `getBucket` `403` for every app user: only a console admin
+or a server function manages buckets or reads their settings. The five calls
+still compile and send the same requests, with a warning. Declare the bucket in
+`primitive/<env>/blob-buckets/<key>.toml` and run `primitive config push`
+(`--prune` to delete one whose file you removed), or call
+`ctx.api.blobBuckets.createBucket`, `updateBucket` or `deleteBucket` from a
+server function. Read a bucket's settings with
+`ctx.api.blobBuckets.listBuckets` or `getBucket` from a server function, or
+with `primitive blob-buckets list` or `get`. `blobs(_:)` and
+`uploadSigned(url:data:contentType:)` are unchanged.
+
+### Fixed: a db3 copy with no open session could read as live and take a write past its offline write deadline
+
+After a user switch or sign-out in the same process, a db3 copy could rarely be
+taken for one whose session was open. It then accepted a write past its offline
+write deadline, and a device read could report `drift.live` as `true`. Such a
+copy now refuses the write with `.documentOfflineWindowExpired` and reads as
+not live. No code changes are needed.
+
+### Fixed: `logout(wipeLocal: true)` deletes the user's db3s when another user signs in meanwhile
+
+When another user signed in while `logout(wipeLocal: true)` was still running,
+the wipe could find the first user's db3 store locked and leave it on the
+device. It now waits for the store to close and deletes it. `destroy()` also
+waits for a store that is still being opened or closed, and none is opened
+after it. No code changes are needed.
+### Added: `client.mcp` lists and revokes a member's MCP connections (beta)
+
+`client.mcp.listConnections()` answers the signed-in member's own connections,
+the outside assistants that may use the app's agents as them, newest first, as
+`[McpConnectionInfo]`: the client's name and id, the agent, the scopes and
+variables granted, when it was made, last used and expires.
+`client.mcp.revokeConnection(connectionId:)` ends one, and its client is
+refused from its next request. An `origin` this client does not know reads
+`.unknown`.
+
 ### Fixed: `setShouldConnect(true)` with `autoNetwork: false` connects when a session arrives
 
 A client built with `autoNetwork: false` that called `setShouldConnect(true)`
@@ -548,10 +635,11 @@ object `client.blobBuckets.blobs(_:)` returns. The seven flat funcs on
 
 `BlobSignedUrlResult`, which only `getSignedUrl` returned, is removed.
 `BucketBlobInfo`, `BucketBlobListResult`, `BatchBlobDeleteResult` and
-`BlobDeletedResult` stay. Bucket administration (`createBucket`,
-`listBuckets`, `getBucket`, `updateBucket`, `deleteBucket`),
-`BlobBucketsAPI(transport:)` and `uploadSigned(url:data:contentType:)` are
-unchanged.
+`BlobDeletedResult` stay. `BlobBucketsAPI(transport:)` and
+`uploadSigned(url:data:contentType:)` are unchanged. The calls on buckets
+themselves (`createBucket`, `listBuckets`, `getBucket`, `updateBucket`,
+`deleteBucket`) stay but are deprecated, as "the calls on buckets themselves on
+`client.blobBuckets`" above says.
 
 What changes in the answers:
 

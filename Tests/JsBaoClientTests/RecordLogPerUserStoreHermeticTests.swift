@@ -647,6 +647,196 @@ final class RecordLogPerUserStoreHermeticTests: XCTestCase {
         await app.close()
     }
 
+    /// A wipe of a user's store that begins while a switch to another user is
+    /// still closing that store waits for the close, then deletes the file: it
+    /// never opens the file against the closing connection, whose lock would
+    /// refuse it and leave the signed-out user's writes on the device.
+    func testAStoreAskedForWhileItIsClosingOpensOnceTheCloseIsDone() async throws {
+        let path = newDatabasePath()
+        let app = SQLiteStorageProvider(path: path)
+        try await app.initialize(namespace: "test")
+        let stores = RecordLogStores()
+        stores.attach(app)
+        await stores.switchTo("user-b") { _ in }
+        let opened = try await stores.store(for: "user-b")
+        let host = try XCTUnwrap(opened)
+
+        // The store's connection holds the file's exclusive lock, as a closing
+        // connection's last checkpoint does; the close queues behind it.
+        let locked = LockedBox(false)
+        let letGo = DispatchSemaphore(value: 0)
+        defer { letGo.signal() }
+        let holding = Task.detached {
+            try host.withConnection { connection in
+                try connection.executeScript("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
+                locked.withValue { $0 = true }
+                letGo.wait()
+                try connection.executeScript("COMMIT; PRAGMA journal_mode=WAL")
+            }
+        }
+        try await waitUntil("the store's connection to lock the file") { locked.value }
+        let switching = Task { await stores.switchTo("user-a") { _ in } }
+        try await waitUntil("the switch to take B's store out of use") { stores.openStore(for: "user-b") == nil }
+
+        let answered = LockedBox(false)
+        let leasing = Task {
+            defer { answered.withValue { $0 = true } }
+            return try await stores.leaseStore(for: "user-b")
+        }
+        // Long enough for an open that does not wait to meet the lock.
+        let deadline = Date().addingTimeInterval(0.5)
+        while !answered.value, Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        letGo.signal()
+        try await holding.value
+        await switching.value
+
+        let answer = try await leasing.value
+        let lease = try XCTUnwrap(answer)
+        XCTAssertFalse(lease.host === host, "the closed connection is not answered again")
+        XCTAssertEqual(try RecordLogStore.owner(host: lease.host), "user-b")
+        await lease.release(true)
+        XCTAssertFalse(exists(storePath(path, "user-b")), "the wipe deletes B's store")
+        await stores.closeAll()
+        await app.close()
+    }
+
+    /// A lookup that creates nothing, begun while a wipe is deleting the
+    /// user's store, finds no store once the deletion is done: it never makes
+    /// the signed-out user's file again.
+    func testALookupDuringAStoresDeletionFindsNoneAndDoesNotMakeTheFileAgain() async throws {
+        let path = newDatabasePath()
+        let app = SQLiteStorageProvider(path: path)
+        try await app.initialize(namespace: "test")
+        let stores = RecordLogStores()
+        stores.attach(app)
+        await stores.switchTo("user-b") { _ in }
+        _ = try await stores.store(for: "user-b")
+        let leased = try await stores.leaseStore(for: "user-b")
+        let lease = try XCTUnwrap(leased)
+
+        // The store's connection is busy, so the deleting close waits behind it
+        // with the file still there.
+        let busy = LockedBox(false)
+        let letGo = DispatchSemaphore(value: 0)
+        defer { letGo.signal() }
+        let holding = Task.detached {
+            try lease.host.withConnection { _ in
+                busy.withValue { $0 = true }
+                letGo.wait()
+            }
+        }
+        try await waitUntil("the store's connection to be busy") { busy.value }
+        let deleting = Task { await lease.release(true) }
+        try await waitUntil("the wipe to take B's store out of use") { stores.openStore(for: "user-b") == nil }
+        XCTAssertTrue(exists(storePath(path, "user-b")), "the deletion has not run yet")
+
+        let answered = LockedBox(false)
+        let looking = Task {
+            defer { answered.withValue { $0 = true } }
+            return try await stores.store(for: "user-b", create: false)
+        }
+        // Long enough for the lookup to see the file that is about to go.
+        let deadline = Date().addingTimeInterval(0.5)
+        while !answered.value, Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertFalse(answered.value, "the lookup waits for the deletion")
+        letGo.signal()
+        try await holding.value
+        await deleting.value
+
+        let found = try await looking.value
+        XCTAssertNil(found, "the deleted store is not answered")
+        XCTAssertFalse(exists(storePath(path, "user-b")), "the file stays deleted")
+        // A bind, which may create, still gets a store of the user's own.
+        let bound = try await stores.store(for: "user-b")
+        XCTAssertEqual(try RecordLogStore.owner(host: XCTUnwrap(bound)), "user-b")
+        await stores.closeAll()
+        await app.close()
+    }
+
+    /// `destroy()` closing the stores while a switch is still closing one and a
+    /// lookup waits for that close: teardown waits for the close, and the
+    /// lookup is refused rather than opening the file for a client that is gone.
+    func testALookupWaitingForACloseIsRefusedOnceEveryStoreIsClosed() async throws {
+        let path = newDatabasePath()
+        let app = SQLiteStorageProvider(path: path)
+        try await app.initialize(namespace: "test")
+        let stores = RecordLogStores()
+        stores.attach(app)
+        await stores.switchTo("user-b") { _ in }
+        let opened = try await stores.store(for: "user-b")
+        let host = try XCTUnwrap(opened)
+
+        // The store's connection is busy, so its close waits behind it.
+        let busy = LockedBox(false)
+        let letGo = DispatchSemaphore(value: 0)
+        defer { letGo.signal() }
+        let holding = Task.detached {
+            try host.withConnection { _ in
+                busy.withValue { $0 = true }
+                letGo.wait()
+            }
+        }
+        try await waitUntil("the store's connection to be busy") { busy.value }
+        let switching = Task { await stores.switchTo("user-a") { _ in } }
+        try await waitUntil("the switch to take B's store out of use") { stores.openStore(for: "user-b") == nil }
+
+        let looked = LockedBox(false)
+        stores.openMissForTest = { _ in looked.withValue { $0 = true } }
+        let looking = Task { try await stores.store(for: "user-b") }
+        try await waitUntil("the lookup to begin") { looked.value }
+        let tornDown = LockedBox(false)
+        let closing = Task {
+            await stores.closeAll()
+            tornDown.withValue { $0 = true }
+        }
+        // Long enough for a teardown that does not wait to finish.
+        let deadline = Date().addingTimeInterval(0.5)
+        while !tornDown.value, Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertFalse(tornDown.value, "the teardown waits for the close in progress")
+        letGo.signal()
+        try await holding.value
+        await switching.value
+        await closing.value
+
+        await assertRefused(looking, "the waiting lookup")
+        XCTAssertNil(stores.openStore(for: "user-b"), "nothing is opened again")
+        await assertRefused(Task { try await stores.store(for: "user-b") }, "a later lookup")
+        XCTAssertNil(stores.openStore(for: "user-b"))
+        await app.close()
+    }
+
+    /// A store still being opened when every store is closed is closed too,
+    /// wherever the two meet.
+    func testAStoreBeingOpenedWhenEveryStoreIsClosedIsLeftClosed() async throws {
+        for round in 0..<40 {
+            let path = newDatabasePath()
+            let app = SQLiteStorageProvider(path: path)
+            try await app.initialize(namespace: "test")
+            let stores = RecordLogStores()
+            stores.attach(app)
+            let looking = Task { try await stores.store(for: "user-a") }
+            try await Task.sleep(nanoseconds: UInt64(round) * 50_000)
+            await stores.closeAll()
+            // Refused, or answered before the teardown and closed by it.
+            if let host = (try? await looking.value) ?? nil {
+                XCTAssertThrowsError(try host.withConnection { _ in }, "round \(round): the store is closed")
+            }
+            XCTAssertNil(stores.openStore(for: "user-a"), "round \(round)")
+            await app.close()
+        }
+    }
+
+    private func assertRefused(
+        _ lookup: Task<(any Format2SqlHost)?, Error>, _ what: String, line: UInt = #line
+    ) async {
+        do {
+            _ = try await lookup.value
+            XCTFail("\(what) was answered", line: line)
+        } catch {
+            XCTAssertEqual((error as? JsBaoError)?.code, .format2StorageUnavailable, what, line: line)
+        }
+    }
+
     func testAnOwnerWhoAlreadyHasAStoreKeepsItAndTheAppFilesTablesAreLeftUnread() async throws {
         let path = newDatabasePath()
         let client = await makeClient(user: "user-a", path: path)

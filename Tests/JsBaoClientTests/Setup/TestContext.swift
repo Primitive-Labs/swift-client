@@ -662,6 +662,34 @@ final class TestContext: @unchecked Sendable {
         return try JSONDecoder().decode(GroupInfo.self, from: data)
     }
 
+    /// Create a blob bucket through the admin API
+    /// (`POST /admin/api/apps/{appId}/blob-buckets`, #6973), as the
+    /// super-admin: no app user manages buckets (#6968), and the client's own
+    /// bucket calls are deprecated (#7704).
+    func createBlobBucket(appId: String, params: CreateBlobBucketParams) async throws -> BlobBucketInfo {
+        try await blobBucketRequest(method: "POST", appId: appId, path: "", params: params)
+    }
+
+    /// Change a bucket through the admin API
+    /// (`PATCH /admin/api/apps/{appId}/blob-buckets/{bucketId}`), as the super-admin.
+    func updateBlobBucket(appId: String, bucketIdOrKey: String, params: UpdateBlobBucketParams) async throws -> BlobBucketInfo {
+        try await blobBucketRequest(method: "PATCH", appId: appId, path: "/\(bucketIdOrKey)", params: params)
+    }
+
+    /// Delete a bucket and its blobs through the admin API
+    /// (`DELETE /admin/api/apps/{appId}/blob-buckets/{bucketId}`), as the
+    /// super-admin. The answer is `{ deleted }`, not the bucket.
+    func deleteBlobBucket(appId: String, bucketIdOrKey: String) async throws -> BlobDeletedResult {
+        let data = try await adminData(method: "DELETE", path: "/admin/api/apps/\(appId)/blob-buckets/\(bucketIdOrKey)", body: nil)
+        return try JSONDecoder().decode(BlobDeletedResult.self, from: data)
+    }
+
+    private func blobBucketRequest<P: Encodable>(method: String, appId: String, path: String, params: P) async throws -> BlobBucketInfo {
+        let body = try JSONSerialization.jsonObject(with: JSONEncoder().encode(params)) as? [String: Any]
+        let data = try await adminData(method: method, path: "/admin/api/apps/\(appId)/blob-buckets\(path)", body: body)
+        return try JSONDecoder().decode(BlobBucketInfo.self, from: data)
+    }
+
     /// Publish `toml` as the app's `user-properties.toml` through the admin
     /// API (`PUT /admin/api/apps/{appId}/users/properties`), as the
     /// super-admin (#5387).

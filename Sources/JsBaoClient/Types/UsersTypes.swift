@@ -17,7 +17,14 @@ public struct BasicUserInfo: Decodable, Sendable, Equatable {
     /// (JS types it `string` but the server never guarantees it).
     public let name: String?
     public let avatarUrl: String?
-    public let appRole: String
+    // DEPRECATED(#7034): held under another name so the decoder and the inits read no deprecated member.
+    let appRoleSent: String
+    /// The user's app role, always `"member"`.
+    /// - Serves: GET /app/{appId}/api/users/{userId}/basic#appRole
+    @available(*, deprecated, message: "Always \"member\": app users have no app roles. Removed by #7034.")
+    public var appRole: String {
+        appRoleSent
+    }
     public let appId: String
     public let addedAt: String?
     /// The user's properties a client may read: on another user, the fields
@@ -41,14 +48,16 @@ public struct BasicUserInfo: Decodable, Sendable, Equatable {
         self.email = email
         self.name = name
         self.avatarUrl = avatarUrl
-        self.appRole = appRole
+        self.appRoleSent = appRole
         self.appId = appId
         self.addedAt = addedAt
         self.properties = properties
     }
 
     private enum CodingKeys: String, CodingKey {
-        case userId, email, name, avatarUrl, appRole, appId, addedAt, properties
+        case userId, email, name, avatarUrl
+        case appRoleSent = "appRole"
+        case appId, addedAt, properties
     }
 
     public init(from decoder: Decoder) throws {
@@ -57,7 +66,7 @@ public struct BasicUserInfo: Decodable, Sendable, Equatable {
         email = try c.decode(String.self, forKey: .email)
         name = try c.decodeIfPresent(String.self, forKey: .name)
         avatarUrl = try c.decodeIfPresent(String.self, forKey: .avatarUrl)
-        appRole = try c.decode(String.self, forKey: .appRole)
+        appRoleSent = try c.decode(String.self, forKey: .appRoleSent)
         appId = try c.decode(String.self, forKey: .appId)
         addedAt = try c.decodeIfPresent(String.self, forKey: .addedAt)
         properties = try c.decodeIfPresent([String: JSONValue].self, forKey: .properties) ?? [:]

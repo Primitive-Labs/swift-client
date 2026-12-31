@@ -27,9 +27,9 @@ final class BlobCacheRulesLiveTests: XCTestCase {
         await ctx?.cleanup()
     }
 
-    /// A bucket the console creates: no app user manages buckets (#6968).
+    /// A bucket made through the admin API: no app user manages buckets (#6968).
     private func bucket(_ preset: BlobBucketPreset) async throws -> BlobBucketInfo {
-        try await live.console().blobBuckets.createBucket(params: CreateBlobBucketParams(
+        try await ctx.createBlobBucket(appId: live.app.appId, params: CreateBlobBucketParams(
             bucketKey: "swift6247c-\(ULID.generate().lowercased())", name: "Swift 6247 cache", ttlTier: .permanent, preset: preset
         ))
     }
@@ -79,7 +79,7 @@ final class BlobCacheRulesLiveTests: XCTestCase {
         XCTAssertEqual(notFound.0, 404)
 
         // The bucket switched to admin-only: 403 removes the copy.
-        _ = try await live.console().blobBuckets.updateBucket(bucketIdOrKey: info.bucketId, params: UpdateBlobBucketParams(preset: .adminOnly))
+        _ = try await ctx.updateBlobBucket(appId: live.app.appId, bucketIdOrKey: info.bucketId, params: UpdateBlobBucketParams(preset: .adminOnly))
         let refused = await db3BlobRefusal { _ = try await blobs.read(blobId: revoked.blobId) }
         XCTAssertEqual(refused.0, 403)
 

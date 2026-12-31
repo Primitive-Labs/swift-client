@@ -87,7 +87,7 @@ final class Db3BlobLargeLiveTests: XCTestCase {
 
     func testUploadSignedStores12MiBThroughASlotOfEitherKind() async throws {
         let data = Self.bytes(12 * Self.mib, seed: 3)
-        let bucketId = try await live.console().blobBuckets.createBucket(params: CreateBlobBucketParams(
+        let bucketId = try await ctx.createBlobBucket(appId: live.app.appId, params: CreateBlobBucketParams(
             bucketKey: "swift6253-\(ULID.generate().lowercased())", name: "Swift 6253", ttlTier: .permanent, preset: .authenticated
         )).bucketId
         let db3Id = try await appHeldDb3()

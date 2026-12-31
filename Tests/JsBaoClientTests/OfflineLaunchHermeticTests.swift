@@ -808,7 +808,7 @@ final class OfflineLaunchHermeticTests: XCTestCase {
 /// every read throw it, as a cancelled Face ID prompt does.
 final class MemoryGrantKeychain: OfflineGrantKeychain, @unchecked Sendable {
     private let lock = NSLock()
-    private var items: [String: Data] = [:]
+    private var items: [String: (data: Data, biometric: Bool, owner: String?)] = [:]
     private var _loadError: Error?
 
     var loadError: Error? {
@@ -836,10 +836,10 @@ final class MemoryGrantKeychain: OfflineGrantKeychain, @unchecked Sendable {
         set { lock.withLock { _saveError = newValue } }
     }
 
-    func save(key: String, data: Data, requireBiometric: Bool) throws {
+    func save(key: String, data: Data, requireBiometric: Bool, owner: String?) throws {
         try lock.withLock {
             if let error = _saveError { throw error }
-            items[key] = data
+            items[key] = (data, requireBiometric, owner)
             _savedRequiringBiometric = requireBiometric
         }
     }
@@ -862,10 +862,22 @@ final class MemoryGrantKeychain: OfflineGrantKeychain, @unchecked Sendable {
         let (data, number, hook): (Data?, Int, (@Sendable (Int) -> Void)?) = try lock.withLock {
             if let error = _loadError { throw error }
             loads += 1
-            return (items[key], loads, _afterLoad)
+            return (items[key]?.data, loads, _afterLoad)
         }
         hook?(number)
         return data
+    }
+
+    func loadWithoutPrompt(key: String) throws -> Data? {
+        if lock.withLock({ items[key]?.biometric == true }) { throw KeychainError.loadFailed(errSecInteractionNotAllowed) }
+        return try load(key: key)
+    }
+
+    func owner(key: String) throws -> String? {
+        try lock.withLock {
+            if let error = _loadError { throw error }
+            return items[key]?.owner
+        }
     }
 
     func delete(key: String) throws {

@@ -219,7 +219,7 @@ public actor OfflineStore {
     /// every id in `keeping` (a sweep that keeps some documents). A kept row
     /// is never deleted, so an interruption cannot lose it.
     func clearAllDocumentData(appId: String, userId: String, keeping: Set<String>) async throws {
-        try await ensureMetadataDb(appId: appId, userId: userId)
+        try await ensureBoundDb(appId: appId, userId: userId)
         guard let provider = storageProvider else { return }
         let ownStore = Self.metadataStore(appId: appId, userId: userId)
         // The content goes first: until the metadata stores are cleared they
@@ -323,7 +323,7 @@ public actor OfflineStore {
     /// calls this so none of the signed-out user's unsent events stay on the
     /// device.
     public func clearAnalyticsQueue(appId: String, userId: String) async throws {
-        try await ensureMetadataDb(appId: appId, userId: userId)
+        try await ensureBoundDb(appId: appId, userId: userId)
         guard let provider = storageProvider else { return }
         try await provider.delete(store: Self.storeAnalytics, key: Self.analyticsQueueKey(userId: userId))
     }
@@ -384,13 +384,14 @@ public actor OfflineStore {
         "\(documentId)::\(blobId)"
     }
 
-    /// Bind the database for an upload write or read without re-binding it.
+    /// Bind the database for work on stores that name their app and user (an
+    /// upload's, a wiped user's) without re-binding it.
     ///
-    /// The stores name their app and user, so a write for an upload's owner
-    /// does not need the database bound to that owner, and it must not move
-    /// it: `MemoryStorageProvider.initialize` empties every store, so a
-    /// re-bind for another user would take the signed-in user's rows with it.
-    private func ensureBlobUploadDb(appId: String, userId: String) async throws {
+    /// That work does not need the database bound to the user it is for, and
+    /// it must not move it: `MemoryStorageProvider.initialize` empties every
+    /// store, so a re-bind for another user would take the signed-in user's
+    /// rows with it.
+    private func ensureBoundDb(appId: String, userId: String) async throws {
         if isInitialized { return }
         try await ensureMetadataDb(appId: appId, userId: userId)
     }
@@ -398,7 +399,7 @@ public actor OfflineStore {
     /// Write an upload's record, and its bytes when given. The bytes go
     /// first, so a record is never stored without them.
     func putBlobUpload(appId: String, userId: String, record: PersistedUploadRecord, bytes: Data?) async throws {
-        try await ensureBlobUploadDb(appId: appId, userId: userId)
+        try await ensureBoundDb(appId: appId, userId: userId)
         guard let provider = storageProvider else { return }
         if let bytes {
             try await provider.put(
@@ -415,7 +416,7 @@ public actor OfflineStore {
 
     /// Delete an upload's record, then its bytes.
     func deleteBlobUpload(appId: String, userId: String, queueId: String, documentId: String, blobId: String) async throws {
-        try await ensureBlobUploadDb(appId: appId, userId: userId)
+        try await ensureBoundDb(appId: appId, userId: userId)
         guard let provider = storageProvider else { return }
         try await provider.delete(store: Self.blobUploadsStore(appId: appId, userId: userId), key: queueId)
         try await provider.delete(
@@ -439,7 +440,7 @@ public actor OfflineStore {
     func loadBlobUploadsReportingUnread(
         appId: String, userId: String
     ) async throws -> (records: [PersistedUploadRecord], unreadKeys: [String]) {
-        try await ensureBlobUploadDb(appId: appId, userId: userId)
+        try await ensureBoundDb(appId: appId, userId: userId)
         guard let provider = storageProvider else { return ([], []) }
         let store = Self.blobUploadsStore(appId: appId, userId: userId)
         var records: [PersistedUploadRecord] = []
@@ -460,7 +461,7 @@ public actor OfflineStore {
     }
 
     func loadBlobUploadBytes(appId: String, userId: String, documentId: String, blobId: String) async throws -> Data? {
-        try await ensureBlobUploadDb(appId: appId, userId: userId)
+        try await ensureBoundDb(appId: appId, userId: userId)
         guard let provider = storageProvider else { return nil }
         let row: StorageRecord<Data>? = try await provider.get(
             store: Self.blobUploadBytesStore(appId: appId, userId: userId),
@@ -623,15 +624,24 @@ public actor OfflineStore {
         }
     }
 
-    /// Replace the slot's content.
+    /// Replace the slot's content. An ended marker written with nobody
+    /// signed in keeps the name the slot has: it is what still says who was
+    /// last signed in on the device (`logout(wipeLocal: true)`).
     func persistLastUser(appId: String, namespace: String, record: LastUserRecord) async throws {
         let key = Self.lastUserKey(appId: appId, namespace: namespace)
+        var record = record
+        let namesNobody = record.ended == true && record.userId?.isEmpty != false
+        if namesNobody { record.userId = deferredLastUser[key]?.userId }
         guard authStorageProvider ?? storageProvider != nil else {
             deferredLastUser[key] = record
             return
         }
         deferredLastUser[key] = nil
         guard let provider = try await readyRecordProvider(appId: appId, namespace: namespace) else { return }
+        if namesNobody, record.userId == nil {
+            let row: StorageRecord<LastUserRecord>? = try? await provider.get(store: Self.storeAuth, key: key)
+            if let row, let userId = LastUserSlot(row.value).userId { record.userId = userId }
+        }
         try await provider.put(store: Self.storeAuth, key: key, value: record, metadata: nil)
     }
 
@@ -1108,6 +1118,14 @@ enum LastUserSlot: Sendable, Equatable {
             self = .active(record)
         } else {
             self = .unreadable
+        }
+    }
+
+    /// Who the slot says was last signed in; `nil` when it names nobody.
+    var userId: String? {
+        switch self {
+        case .active(let record), .ended(let record): return record.userId.flatMap { $0.isEmpty ? nil : $0 }
+        case .absent, .unreadable: return nil
         }
     }
 }

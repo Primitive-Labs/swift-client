@@ -32,7 +32,8 @@ final class BlobBucketsContractLiveTests: XCTestCase {
         let live = try RecordLogLiveApp(ctx: ctx, app: try await ctx.createTestApp(name: "swift-bucket-contract-6244"))
         do {
             let owner = try await live.client("owner", models: [])
-            let bucket = try await live.console().blobBuckets.createBucket(
+            let bucket = try await ctx.createBlobBucket(
+                appId: live.app.appId,
                 params: CreateBlobBucketParams(
                     bucketKey: "swift6244-\(ULID.generate().lowercased())",
                     name: "Swift contract",

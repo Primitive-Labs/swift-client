@@ -1,0 +1,21 @@
+{
+  "name": "me.update",
+  "removal": "#7034",
+  "recordedFrom": "local dev",
+  "method": "PATCH",
+  "path": "/app/<appId>/api/me",
+  "caller": "member",
+  "request": {
+    "avatarUrl": "https://example.com/avatar.png"
+  },
+  "status": 200,
+  "body": {
+    "userId": "<ulid>",
+    "email": "<email>",
+    "name": "<name>",
+    "avatarUrl": "https://example.com/avatar.png",
+    "appRole": "member",
+    "appId": "<appId>",
+    "properties": {}
+  }
+}

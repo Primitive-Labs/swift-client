@@ -459,8 +459,8 @@ public final class AuthAPI: @unchecked Sendable {
         try await _renewOfflineGrant(options)
     }
 
-    /// Revoke the stored offline grant. Mirrors JS
-    /// `auth.revokeOfflineGrant(options)`.
+    /// Revoke the stored offline grant, as `client.revokeOfflineGrant(options:)`
+    /// does, its `wipeLocal` included. Mirrors JS `auth.revokeOfflineGrant(options)`.
     /// - Stability: production
     public func revokeOfflineGrant(
         options: RevokeOfflineGrantOptions = RevokeOfflineGrantOptions()

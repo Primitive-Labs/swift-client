@@ -106,6 +106,10 @@ final class AuthCodeServerParityHermeticTests: XCTestCase {
         "SIGN_IN_RATE_LIMITED",
         // The name a first sign-in gives (#7821)
         "ADMIN_NAME_REQUIRED",
+        // The account check and an admin's own email change (#7823)
+        "ACCOUNT_CHECK_REFUSED", "ACCOUNT_CHECK_OTHER_ADMIN", "ACCOUNT_CHECK_SESSION_ENDED",
+        "ACCOUNT_CHECK_STALE", "ADMIN_EMAIL_UNCHANGED", "ADMIN_EMAIL_IN_USE",
+        "ADMIN_EMAIL_CHANGE_BOOTSTRAP", "ADMIN_EMAIL_CHANGE_REFUSED",
     ]
 
     /// The values of the server's `AUTH_CODES` object, read from the source.

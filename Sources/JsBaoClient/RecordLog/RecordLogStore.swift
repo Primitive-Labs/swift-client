@@ -16,41 +16,69 @@ import Foundation
 /// The client also says, per host, whether its room can reach it now: offline
 /// mode can leave the socket, and so the session, open, and a read then is
 /// not live, as `Db3State` is not.
+///
+/// Both are held with the host weakly: a host may be freed with a session
+/// still marked open, and a later host at its address starts with neither.
 enum RecordLogLiveness {
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var live: Set<String> = []
-    nonisolated(unsafe) private static var reachable: [ObjectIdentifier: Reachable] = [:]
+    nonisolated(unsafe) private static var hosts: [ObjectIdentifier: Host] = [:]
 
-    /// A host's predicate, held with the host weakly: a later host at the
-    /// same address is not taken for it.
-    private struct Reachable {
+    private struct Host {
         weak var host: AnyObject?
-        let now: @Sendable () -> Bool
+        /// The documents whose sessions are open.
+        var open: Set<String> = []
+        /// Whether the room can reach the host now; `nil` when no client connected it.
+        var reachable: (@Sendable () -> Bool)?
     }
 
-    private static func key(_ host: AnyObject, _ documentId: String) -> String {
-        "\(ObjectIdentifier(host).hashValue)\n\(documentId)"
+    /// Changes `host`'s entry, a new one when there is none or it is a freed
+    /// host's, and drops it when it then holds nothing. The entry is changed
+    /// where it is stored: a copy would copy every open document's id.
+    private static func update(_ host: AnyObject, _ change: (inout Host) -> Void) {
+        let id = ObjectIdentifier(host)
+        lock.withLock {
+            if hosts[id]?.host !== host { hosts[id] = Host(host: host) }
+            change(&hosts[id]!)
+            if hosts[id]!.open.isEmpty, hosts[id]!.reachable == nil { hosts[id] = nil }
+        }
     }
 
     static func set(_ host: AnyObject, _ documentId: String, _ isLive: Bool) {
-        let key = key(host, documentId)
-        lock.withLock {
-            if isLive { live.insert(key) } else { live.remove(key) }
+        update(host) { entry in
+            if isLive { entry.open.insert(documentId) } else { entry.open.remove(documentId) }
         }
     }
 
     /// Whether the room can keep `host`'s documents current now: the socket
     /// is up and networking is allowed. A host no client connected always can.
     static func connect(_ host: AnyObject, reachable isReachable: @escaping @Sendable () -> Bool) {
-        lock.withLock { reachable[ObjectIdentifier(host)] = Reachable(host: host, now: isReachable) }
+        update(host) { $0.reachable = isReachable }
     }
 
     static func isLive(_ host: AnyObject, _ documentId: String) -> Bool {
-        let key = key(host, documentId)
-        let (open, entry) = lock.withLock { (live.contains(key), reachable[ObjectIdentifier(host)]) }
-        guard open else { return false }
-        guard let entry, entry.host === host else { return true }
-        return entry.now()
+        // The predicate alone leaves the lock: a copy of the open ids held
+        // here would make a `set` meanwhile copy them all.
+        let (isOpen, reachable) = lock.withLock { () -> (Bool, (@Sendable () -> Bool)?) in
+            guard let entry = hosts[ObjectIdentifier(host)], entry.host === host else { return (false, nil) }
+            return (entry.open.contains(documentId), entry.reachable)
+        }
+        guard isOpen else { return false }
+        return reachable?() ?? true
+    }
+
+    /// Tests only. Moves what is recorded under a freed host's identity to
+    /// `host`'s, as the allocator does when it gives `host` the freed address.
+    /// Answers whether anything was recorded there.
+    @discardableResult
+    static func rekeyForTest(from freed: ObjectIdentifier, to host: AnyObject) -> Bool {
+        let id = ObjectIdentifier(host)
+        return lock.withLock {
+            guard let left = hosts[freed] else { return false }
+            guard freed != id else { return true }
+            hosts[freed] = nil
+            hosts[id] = left
+            return true
+        }
     }
 }
 

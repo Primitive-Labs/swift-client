@@ -1,0 +1,19 @@
+{
+  "name": "db3.validateAccess",
+  "removal": "#7034",
+  "recordedFrom": "local dev",
+  "method": "POST",
+  "path": "/app/<appId>/api/db3/<ulid>/validate-access",
+  "caller": "owner",
+  "request": {
+    "userId": "<ulid>"
+  },
+  "status": 200,
+  "body": {
+    "success": true,
+    "hasAccess": true,
+    "permission": "owner",
+    "accessSource": "owner",
+    "appRole": "member"
+  }
+}

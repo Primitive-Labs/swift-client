@@ -1,0 +1,20 @@
+{
+  "name": "users.getBasic",
+  "removal": "#7034",
+  "recordedFrom": "local dev",
+  "method": "GET",
+  "path": "/app/<appId>/api/users/<ulid>/basic",
+  "caller": "reader",
+  "request": null,
+  "status": 200,
+  "body": {
+    "userId": "<ulid>",
+    "email": "<email>",
+    "name": "<name>",
+    "avatarUrl": "https://example.com/avatar.png",
+    "appRole": "member",
+    "appId": "<appId>",
+    "addedAt": "<iso>",
+    "properties": {}
+  }
+}

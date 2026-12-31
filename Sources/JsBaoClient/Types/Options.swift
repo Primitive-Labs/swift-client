@@ -799,6 +799,8 @@ public struct ExchangeOAuthCodeParams: Sendable {
 }
 
 public struct RevokeOfflineGrantOptions: Sendable {
+    /// Also delete everything the signed-in user stored on this device, their
+    /// local-only db3s included; with nobody signed in, the grant's owner.
     public var wipeLocal: Bool
 
     public init(wipeLocal: Bool = false) {

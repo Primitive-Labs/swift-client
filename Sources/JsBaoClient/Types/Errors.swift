@@ -459,6 +459,8 @@ public enum AuthCode: String, Sendable {
     case reservedEmailForAdmin = "RESERVED_EMAIL_FOR_ADMIN"
     /// The user's account in this app is disabled.
     case authUserDisabled = "AUTH_USER_DISABLED"
+    /// The user's account is waiting to be deleted, so they cannot sign in.
+    case authUserDeletionPending = "AUTH_USER_DELETION_PENDING"
     /// The app's Google sign-in is misconfigured: its client secret does
     /// not resolve to a stored app secret. An operator fix, not a user one.
     case googleOAuthMisconfigured = "GOOGLE_OAUTH_MISCONFIGURED"

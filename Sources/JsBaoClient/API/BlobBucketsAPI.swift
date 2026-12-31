@@ -7,10 +7,12 @@ import Foundation
 /// per-document blobs on `client.document(id).blobs()`, which are tied
 /// to a single Y-CRDT document.
 ///
-/// Bucket administration (create, list, get, update, delete) goes through
-/// the typed JSON request path. A bucket's blobs are uploaded, read,
-/// listed, deleted and shared through the object `blobs(_:)` returns, and
-/// `uploadSigned(url:data:contentType:)` sends a file to a signed upload URL.
+/// A bucket's blobs are uploaded, read, listed, deleted and shared through
+/// the object `blobs(_:)` returns, and `uploadSigned(url:data:contentType:)`
+/// sends a file to a signed upload URL. Buckets themselves are declared in
+/// the app's config and pushed with `primitive config push`, or managed from
+/// a server function with `ctx.api.blobBuckets`; no app user can create,
+/// change or delete one, or read its settings.
 public final class BlobBucketsAPI: @unchecked Sendable {
     private let transport: any Transport
     private let blobManager: BlobManager
@@ -85,17 +87,19 @@ public final class BlobBucketsAPI: @unchecked Sendable {
 
     // MARK: - Bucket CRUD
 
-    /// Create a new blob bucket (console admins only).
+    /// Create a new blob bucket. The server answers 403 to every app user:
+    /// only a console admin or a server function manages buckets.
     /// - Stability: production
+    @available(*, deprecated, message: "No app user can create a bucket: the server answers 403. Declare the bucket in config and run `primitive config push`, or call ctx.api.blobBuckets.createBucket from a server function.")
     public func createBucket(params: CreateBlobBucketParams) async throws -> BlobBucketInfo {
         try await transport.request(method: .post, path: "/blob-buckets", body: params)
     }
 
-    /// List all blob buckets for the current app (console admins only).
-    /// The server returns `{ items: [...] }`; this method unwraps to the
-    /// items array to match the JS surface (which also returns the
-    /// list directly).
+    /// List all blob buckets for the current app. The server answers 403 to
+    /// every app user: only a console admin or a server function reads
+    /// buckets.
     /// - Stability: production
+    @available(*, deprecated, message: "No app user can list buckets: the server answers 403. Call ctx.api.blobBuckets.listBuckets from a server function, or run `primitive blob-buckets list`.")
     public func listBuckets() async throws -> [BlobBucketInfo] {
         let response: ItemsEnvelope<BlobBucketInfo> = try await transport.request(
             method: .get,
@@ -104,15 +108,21 @@ public final class BlobBucketsAPI: @unchecked Sendable {
         return response.items
     }
 
-    /// Get a single bucket by its `bucketId` or `bucketKey`.
+    /// Get a single bucket by its `bucketId` or `bucketKey`. The server
+    /// answers 403 to every app user: only a console admin or a server
+    /// function reads buckets.
     /// - Stability: production
+    @available(*, deprecated, message: "No app user can read a bucket's settings: the server answers 403. Call ctx.api.blobBuckets.getBucket from a server function, or run `primitive blob-buckets get`.")
     public func getBucket(bucketIdOrKey: String) async throws -> BlobBucketInfo {
         let escaped = URLEncoding.encodeComponent(bucketIdOrKey)
         return try await transport.request(method: .get, path: "/blob-buckets/\(escaped)")
     }
 
-    /// Update a bucket's preset/rule set or display metadata.
+    /// Update a bucket's preset or display metadata. The server answers 403
+    /// to every app user: only a console admin or a server function manages
+    /// buckets.
     /// - Stability: production
+    @available(*, deprecated, message: "No app user can change a bucket: the server answers 403. Change the bucket in config and run `primitive config push`, or call ctx.api.blobBuckets.updateBucket from a server function.")
     public func updateBucket(
         bucketIdOrKey: String,
         params: UpdateBlobBucketParams
@@ -125,8 +135,11 @@ public final class BlobBucketsAPI: @unchecked Sendable {
         )
     }
 
-    /// Delete a bucket and every blob inside it.
+    /// Delete a bucket and every blob inside it. The server answers 403 to
+    /// every app user: only a console admin or a server function manages
+    /// buckets.
     /// - Stability: production
+    @available(*, deprecated, message: "No app user can delete a bucket: the server answers 403. Remove the bucket's file from config and run `primitive config push --prune`, or call ctx.api.blobBuckets.deleteBucket from a server function.")
     public func deleteBucket(bucketIdOrKey: String) async throws -> BlobDeletedResult {
         let escaped = URLEncoding.encodeComponent(bucketIdOrKey)
         return try await transport.request(method: .delete, path: "/blob-buckets/\(escaped)")

@@ -1130,10 +1130,12 @@ extension JsBaoClient {
         await purgeRecordLogDocument(documentId, host: host, userId: userId)
     }
 
-    /// Purge `documentId` from `host`, the store of `userId` (or of nobody known).
+    /// Purge `documentId` from `host`, the store of `userId` (or of nobody
+    /// known). A binding of it to another store, the incoming user's, stays.
     private func purgeRecordLogDocument(_ documentId: String, host: any Format2SqlHost, userId: String?) async {
+        let boundElsewhere = recordLogBinding(documentId).map { $0.store.host !== host } ?? false
         guard (try? RecordLogStore.hasTables(host: host)) == true else {
-            await unbindRecordLogDocument(documentId)
+            if !boundElsewhere { await unbindRecordLogDocument(documentId) }
             return
         }
         // #5155 — another user's db3 that lives only on this device: its only copy stays.
@@ -1142,7 +1144,7 @@ extension JsBaoClient {
             logger.warn("[record-log]", documentId, "— kept: it lives only on this device, and is another user's")
             return
         }
-        await unbindRecordLogDocument(documentId)
+        if !boundElsewhere { await unbindRecordLogDocument(documentId) }
         let store = RecordLogStore(host: host, documentId: documentId, clientId: recordLogState.clientId, logger: logger)
         do {
             let reply = try store.purge(force: true)
@@ -1155,7 +1157,7 @@ extension JsBaoClient {
         }
     }
 
-    /// Delete `userId`'s record-log store, the user signing out (#7212):
+    /// Delete `userId`'s record-log store, the user a wipe is for (#7212):
     /// each of their db3s is purged as an eviction would (unsent writes are
     /// handed back with `.documentStorePurged`), then the store's file is
     /// deleted. Every other user's store is left alone, and with `nil` (no
@@ -1174,7 +1176,7 @@ extension JsBaoClient {
             lease = try await recordLogStores.leaseStore(for: target)
         } catch {
             logger.warn(
-                "[record-log] the wipe deleted no db3: the record-log store of the user signing out could not be opened (",
+                "[record-log] the wipe deleted no db3: the record-log store of the user it is for could not be opened (",
                 error.localizedDescription, ")"
             )
             return
@@ -1196,7 +1198,8 @@ extension JsBaoClient {
         }) ?? []
         // Another user's db3 that lives only on this device is theirs to remove (#5155).
         let visibleTo = target ?? (try? RecordLogStore.owner(host: host)) ?? nil
-        for documentId in Set(documents + recordLogState.bindings.map(\.0)) {
+        let bound = recordLogState.bindings.filter { $0.1.store.host === host }.map(\.0)
+        for documentId in Set(documents + bound) {
             if let visibleTo, (try? RecordLogStore.isVisible(host: host, documentId: documentId, userId: visibleTo)) == false { continue }
             await purgeRecordLogDocument(documentId, host: host, userId: visibleTo)
         }

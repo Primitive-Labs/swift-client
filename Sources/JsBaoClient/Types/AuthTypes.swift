@@ -397,7 +397,8 @@ public struct OAuthWaitlist: Sendable {
 public struct LogoutOptions: Sendable {
     /// Also revoke any stored offline grant.
     public var revokeOffline: Bool
-    /// Wipe locally-cached data on the way out.
+    /// Delete everything the user signing out stored on this device, their
+    /// local-only db3s included; with nobody signed in, the last user who was.
     public var wipeLocal: Bool
     /// Clear the in-memory offline identity (defaults to `true` in JS).
     public var clearOfflineIdentity: Bool

@@ -59,6 +59,10 @@ public final class JsBaoClient: @unchecked Sendable {
     public let functions: FunctionsAPI
     /// - Stability: production
     public let invitations: InvitationsAPI
+    /// The signed-in member's MCP connections: the outside assistants that may
+    /// use the app's agents as them. List them and revoke one. See ``McpAPI``.
+    /// - Stability: beta
+    public let mcp: McpAPI
     #if PRIMITIVE_EXPERIMENTAL_APIS
     /// Sub-API for the notification inbox and push-device registration
     /// (list / unreadCount / markRead / markAllRead / send / registerDevice /
@@ -539,9 +543,8 @@ public final class JsBaoClient: @unchecked Sendable {
     /// Internal; never set in production code.
     var userScopeRebindHoldForTest: (@Sendable (String) async -> Void)?
 
-    /// Test seam: awaited by a wiping logout just before it purges the
-    /// record-log store of the user signing out (#7212), so a test can land a
-    /// sign-in inside the logout's cleanup. Never set in production code.
+    /// Test seam: awaited as `wipeLocalData(of:)` begins (#7212), so a test
+    /// can land a sign-in inside the wipe. Never set in production code.
     var logoutRecordLogWipeHoldForTest: (@Sendable () async -> Void)?
     /// The identity changes in progress, and the db3s each is releasing.
     let db3IdentityRelease = Db3IdentityRelease()
@@ -1007,6 +1010,7 @@ public final class JsBaoClient: @unchecked Sendable {
         self.groups = GroupsAPI(transport: gatedTransport)
         self._ruleSets = RuleSetsAPI(transport: gatedTransport)
         self.invitations = InvitationsAPI(transport: gatedTransport)
+        self.mcp = McpAPI(transport: gatedTransport)
         #if PRIMITIVE_EXPERIMENTAL_APIS
         self.notifications = NotificationsAPI(transport: gatedTransport)
         self._resourceMetadata = ResourceMetadataAPI(transport: gatedTransport)
@@ -2840,8 +2844,12 @@ public final class JsBaoClient: @unchecked Sendable {
     ///
     /// Mirrors JS `logout(options)` (src/client/JsBaoClient.ts):
     ///  * `revokeOffline` — also revoke the stored offline access grant.
-    ///  * `wipeLocal` — delete all locally cached document data and the KV
-    ///    cache on the way out.
+    ///  * `wipeLocal` — delete everything the user signing out stored on this
+    ///    device, their local-only db3s included, and the read cache. With
+    ///    nobody signed in (a launch whose session was refused) it is the last
+    ///    user who was signed in here, and nobody's data when the device has
+    ///    no record of one. Someone who signs in while the call runs keeps
+    ///    what they stored.
     ///  * `clearOfflineIdentity` — drop the in-memory offline identity
     ///    (defaults to `true`, matching JS).
     ///  * `waitForDisconnect` — await WebSocket teardown before returning;
@@ -2892,8 +2900,8 @@ public final class JsBaoClient: @unchecked Sendable {
     /// JS client's `handleLogoutCleanup`.
     ///
     /// `signingOutUser` is the user the logout signs out, fixed by the auth
-    /// controller before the logout first suspended; a wipe purges that
-    /// user's record-log store and no other (#7212).
+    /// controller before the logout first suspended; a wipe deletes that
+    /// user's data and no other's (#7212).
     private func runLogoutCleanup(options: LogoutOptions, signingOutUser: String?) async {
         // The signed-out user's db3s are released from here: nothing is sent
         // for them, and a db3 open or bind waits until the cleanup settled.
@@ -2984,22 +2992,68 @@ public final class JsBaoClient: @unchecked Sendable {
         // shared stores — the whole fix a no-op for `logout(wipeLocal: true)`.
         // (JS gets away with its order because `evictLocalDocument` drops the
         // persistence handle, not the open-doc entry.)
-        if options.wipeLocal {
-            await documentManager.evictAllLocalData()
-            await kvCache.clearAll()
-            // And every document's own tables, including the ones this session
-            // never opened — the record-log stores, and whatever large
-            // documents a pre-removal build left on the device. Leaving a
-            // previous account's records behind is what the wipe exists to
-            // prevent.
-            await purgeLegacyLargeDocumentTables()
-            // The signing-out user's own store only (#7212): the user fixed
-            // when the logout began, not whoever is signed in by now. A
-            // sign-in overlapping this cleanup never makes it purge the
-            // incoming user's store.
-            if let hold = logoutRecordLogWipeHoldForTest { await hold() }
-            await purgeAllRecordLogDocuments(for: signingOutUser)
+        if options.wipeLocal { await wipeLocalData(of: signingOutUser) }
+    }
+
+    /// Delete everything `user` stored on this device, for a wipe with nobody
+    /// signed in as them any more: a wiping `logout`, and a wiping
+    /// `revokeOfflineGrant` outside their session. `user` is who the wipe was
+    /// for when it was asked (#7212), so someone who signs in while it runs
+    /// keeps what they stored. The read cache, which every user of the device
+    /// shares, is emptied. With `nil` no user's data is deleted.
+    private func wipeLocalData(of user: String?) async {
+        if let hold = logoutRecordLogWipeHoldForTest { await hold() }
+        await documentManager.wipeLocalData(of: user)
+        await clearSharedCaches()
+        await clearStoredAnalytics(of: user)
+        // And every document's own tables, including the ones this session
+        // never opened — the record-log stores, and whatever large documents a
+        // pre-removal build left on the device.
+        await purgeLegacyLargeDocumentTables()
+        await purgeAllRecordLogDocuments(for: user)
+    }
+
+    /// The read cache and the local copies of blobs, which no user's name is on.
+    private func clearSharedCaches() async {
+        await kvCache.clearAll()
+        await blobManager.clearCache()
+    }
+
+    /// The events `user`'s earlier sessions stored and did not send.
+    private func clearStoredAnalytics(of user: String?) async {
+        guard let user else { return }
+        do {
+            try await offlineStore.clearAnalyticsQueue(appId: options.appId, userId: user)
+        } catch {
+            logger.warn("[wipe] the user's stored analytics events were not removed:", error.localizedDescription)
         }
+    }
+
+    /// Delete everything the signed-in `user` stored on this device while
+    /// their session goes on, for a wiping `revokeOfflineGrant`: every db3
+    /// copy, subscribed or local-only ones too, then what `wipeLocalData(of:)`
+    /// deletes. A db3 taken up again meanwhile is kept. Answers `false` when
+    /// another user signed in while it ran.
+    private func wipeSession(of user: String) async -> Bool {
+        // Right after a change of user the storage is the previous user's
+        // until it is rebound.
+        await userScopeRebindsSettled()
+        let identity = _db3Lifecycle.currentIdentity
+        let ended: @Sendable () -> Bool = { [weak self] in
+            guard let self else { return true }
+            return self._db3Lifecycle.currentIdentity != identity || self.recordLogUser() != user
+        }
+        guard await _db3Lifecycle.wipeStored(of: user), !ended() else { return false }
+        guard await documentManager.evictAllLocalData(keeping: [], keepingOpenDb3s: true, of: user, sessionEnded: ended),
+              !ended() else { return false }
+        await clearSharedCaches()
+        await clearStoredAnalytics(of: user)
+        await purgeLegacyLargeDocumentTables()
+        if ended() { return false }
+        for documentId in lock.withLock({ Array(formatRefusedDocuments.keys) }) {
+            clearFormatRefusal(documentId, reason: "evicted (all)")
+        }
+        return true
     }
 
     // MARK: - OAuth
@@ -3978,13 +4032,44 @@ public final class JsBaoClient: @unchecked Sendable {
         try await authController.renewOfflineGrantOnline(options: options)
     }
 
-    /// Revoke the offline access grant.
+    /// Revoke the offline access grant stored on this device.
+    ///
+    /// `wipeLocal` also deletes everything the signed-in user stored here,
+    /// their local-only db3s included; subscriptions to their db3s end as
+    /// evicted. With nobody signed in (a launch whose session was refused) it
+    /// is the data of the grant's owner, and nobody's when no grant is
+    /// stored. Someone who signs in while the call runs keeps what they stored.
+    ///
+    /// - Throws: when the Keychain does not remove the grant; with
+    ///   `wipeLocal`, also when another user's grant was stored since the
+    ///   call, or, with nobody signed in, when the device does not say whose
+    ///   grant it is without a prompt (a biometric grant an earlier version
+    ///   stored, a damaged one). Nothing is removed then: call it again,
+    ///   without `wipeLocal` to remove a grant that names no owner.
     /// - Stability: production
     public func revokeOfflineGrant(options: RevokeOfflineGrantOptions = RevokeOfflineGrantOptions()) async throws {
-        try await authController.revokeOfflineGrant(options: options)
-        if options.wipeLocal {
-            await evictAllLocal()
+        guard options.wipeLocal else { return try await authController.revokeOfflineGrant(options: options) }
+        // Whom it is for is fixed now: someone may sign in from here on.
+        var target = authController.wipeTarget()
+        if !storageReadyLock.withLock({ storageReady }) {
+            // The stores a wipe deletes from are bound by then.
+            await awaitStorageReady()
+            target = authController.afterLaunch(target)
         }
+        guard let user = try await authController.revokeOfflineGrantForWipe(target, options: options) else {
+            logger.log("[wipe] nobody is signed in and no offline grant was stored: no local data was deleted")
+            return
+        }
+        if recordLogUser() == user, await wipeSession(of: user) { return }
+        if recordLogUser() == nil {
+            // A session unlocked offline stood on the grant: its db3s are
+            // released as at a sign-out.
+            let release = beginDb3IdentityRelease()
+            forgetDb3Identity()
+            await _db3Lifecycle.releaseAll(unbind: true)
+            db3IdentityRelease.end(release)
+        }
+        await wipeLocalData(of: user)
     }
 
     /// The offline identity, available after `unlockOffline` succeeds.
@@ -5960,8 +6045,9 @@ public final class JsBaoClient: @unchecked Sendable {
     /// subscribed to (or holds open) and, with `onlySynced`, one with unsent
     /// writes or still being created; each removed copy fires
     /// `Db3EvictedEvent` with `reason: .explicit`. A db3 that lives only on
-    /// this device is kept, in either form: only `client.db3.delete` and
-    /// `logout(wipeLocal: true)` remove it. The read cache and the local
+    /// this device is kept, in either form: only `client.db3.delete`,
+    /// `logout(wipeLocal: true)` and a `revokeOfflineGrant` with `wipeLocal`
+    /// remove it. The read cache and the local
     /// copies of blobs are cleared; queued uploads are not.
     /// - Stability: production
     public func evictAllLocal(options: EvictAllLocalOptions = EvictAllLocalOptions()) async {
@@ -6012,8 +6098,7 @@ public final class JsBaoClient: @unchecked Sendable {
             logger.log("[evict] evictAllLocal stopped: the signed-in user changed while it ran")
             return
         }
-        await kvCache.clearAll()
-        await blobManager.clearCache()
+        await clearSharedCaches()
         // #3764 — the same rule one level up: a wipe takes the rows every
         // refused belief was read from.
         for documentId in lock.withLock({ Array(formatRefusedDocuments.keys) }) where !keep.contains(documentId) {
@@ -7358,7 +7443,7 @@ public final class JsBaoClient: @unchecked Sendable {
             },
             revokeOfflineGrant: { [weak self] options in
                 guard let self = self else { throw JsBaoError(code: .unavailable) }
-                try await self.authController.revokeOfflineGrant(options: options)
+                try await self.revokeOfflineGrant(options: options)
             },
             hasOfflineGrantStored: { [weak self] in
                 self?.authController.hasOfflineGrantStored() ?? false

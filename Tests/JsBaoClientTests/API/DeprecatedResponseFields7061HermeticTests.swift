@@ -13,6 +13,10 @@ import XCTest
 /// declared paths (`items[].permission`, never a key of that name elsewhere)
 /// and decodes the result. The #6639 fallbacks supply the absent values.
 ///
+/// An `exemptTypes` entry with `properties` (#7868) names properties their
+/// type still requires: their fields stay in the body as recorded, and every
+/// other deprecated field of the type is removed as before.
+///
 /// Server-free: the bodies are the recorded fixtures, changed in memory.
 final class DeprecatedResponseFields7061HermeticTests: XCTestCase {
 
@@ -21,11 +25,24 @@ final class DeprecatedResponseFields7061HermeticTests: XCTestCase {
     private struct Table: Decodable {
         let fields: [Field]
         let fixtures: [Fixture]
+        let exemptTypes: [Exempt]
+    }
+
+    /// An exempt type; with `properties`, only those of its properties.
+    private struct Exempt: Decodable {
+        let type: String
+        let properties: [String]?
+    }
+
+    /// How a client reads a field: its `Type.property` names, or none.
+    private struct Reader: Decodable {
+        let reads: [String]?
     }
 
     private struct Field: Decodable {
         let field: String
         let status: String
+        let swift: Reader
 
         /// `<table> <METHOD> <pattern>`.
         var operation: String { String(field[..<field.lastIndex(of: "#")!]) }
@@ -67,6 +84,21 @@ final class DeprecatedResponseFields7061HermeticTests: XCTestCase {
     /// every table field of its operation at its status.
     private static func fieldNames(_ table: Table, _ fixture: Fixture, status: String) -> [String] {
         table.fields.filter { $0.operation == fixture.operation && $0.status == status }.map(\.name)
+    }
+
+    /// Whether a field stays in the body: every Swift property that reads it
+    /// is named by an exemption's `properties`.
+    private static func isExempt(_ field: Field, _ exempt: [Exempt]) -> Bool {
+        guard let reads = field.swift.reads, !reads.isEmpty else { return false }
+        let members = Set(exempt.flatMap { entry in (entry.properties ?? []).map { "\(entry.type).\($0)" } })
+        return reads.allSatisfy(members.contains)
+    }
+
+    /// The dotted names a fixture's body loses (`removed`) and the exempt ones
+    /// it keeps (`kept`), which together are its deprecated fields.
+    private static func splitNames(_ table: Table, _ fixture: Fixture, status: String) -> (removed: [String], kept: [String]) {
+        let fields = table.fields.filter { $0.operation == fixture.operation && $0.status == status }
+        return (fields.filter { !isExempt($0, table.exemptTypes) }.map(\.name), fields.filter { isExempt($0, table.exemptTypes) }.map(\.name))
     }
 
     // MARK: - Removing a field at its path
@@ -181,6 +213,10 @@ final class DeprecatedResponseFields7061HermeticTests: XCTestCase {
         "ItemsEnvelope<PendingCollectionInvitationEntry>": model(ItemsEnvelope<PendingCollectionInvitationEntry>.self) { $0.items },
         "GroupInfo": model(GroupInfo.self),
         "PaginatedResult<GroupInfo>": model(PaginatedResult<GroupInfo>.self) { $0.items },
+        "UserProfile": model(UserProfile.self),
+        "BasicUserInfo": model(BasicUserInfo.self),
+        // Not Equatable: compared by the description of every stored property.
+        "DocumentAccessResult": model(DocumentAccessResult.self) { String(describing: $0) },
     ] }
 
     /// How the table's Swift types and the decode list differ, one line each.
@@ -219,7 +255,33 @@ final class DeprecatedResponseFields7061HermeticTests: XCTestCase {
 
     // MARK: - Behavior 10 and E5: every fixture decodes without its deprecated fields
 
-    func testEveryFixtureDecodesWithItsDeprecatedFieldsRemoved() throws {
+    /// What is wrong with how a recorded body decodes: as recorded, with its
+    /// deprecated fields removed (less the exempt ones), and with them null,
+    /// which must read as removed (E3).
+    private static func decodeProblems(_ table: Table, _ fixture: Fixture, status: String, body: JSONValue, decode: Decode) -> [String] {
+        var out: [String] = []
+        let names = splitNames(table, fixture, status: status)
+        let (absent, removed) = replacing(names.removed, in: body, with: nil)
+        let (null, _) = replacing(names.removed, in: body, with: .null)
+        let (_, kept) = replacing(names.kept, in: absent, with: nil)
+        if removed + kept == 0 { out.append("\(fixture.name) carries none of \(names.removed + names.kept)") }
+        if kept < names.kept.count { out.append("\(fixture.name) does not carry every exempt field of \(names.kept)") }
+        func decoded(_ value: JSONValue, _ how: String) -> Decoded? {
+            do { return try decode(JSONEncoder().encode(value)) } catch {
+                out.append("\(fixture.name) does not decode \(how)")
+                return nil
+            }
+        }
+        _ = decoded(body, "as recorded")
+        let withoutFields = decoded(absent, "without \(names.removed)")
+        let withNulls = decoded(null, "with \(names.removed) null")
+        if let withoutFields, let withNulls, !withNulls.equals(withoutFields.value) {
+            out.append("\(fixture.name): a null deprecated field reads differently from an absent one")
+        }
+        return out
+    }
+
+    func testEveryFixtureDecodesWithItsDeprecatedFieldsRemovedOrNull() throws {
         let table = try Self.table()
         for fixture in table.fixtures {
             guard let type = fixture.swift, let decode = Self.decodes[type] else {
@@ -227,12 +289,47 @@ final class DeprecatedResponseFields7061HermeticTests: XCTestCase {
                 continue
             }
             let (status, body) = try Self.recorded(fixture.name)
-            let names = Self.fieldNames(table, fixture, status: status)
-            let (stripped, removed) = Self.replacing(names, in: body, with: nil)
-            XCTAssertGreaterThan(removed, 0, "\(fixture.name) carries none of \(names)")
-            XCTAssertNoThrow(try decode(JSONEncoder().encode(stripped)), "\(fixture.name) does not decode as \(type) without \(names)")
-            XCTAssertNoThrow(try decode(JSONEncoder().encode(body)), "\(fixture.name) does not decode as \(type) as recorded")
+            XCTAssertEqual(Self.decodeProblems(table, fixture, status: status, body: body, decode: decode), [], type)
         }
+    }
+
+    // MARK: - #7868: the exemption of appRole on the two profile types
+
+    func testTheTableExemptsAppRoleOnTheTwoProfileTypesOnly() throws {
+        let table = try Self.table()
+        let scoped = table.exemptTypes.flatMap { entry in (entry.properties ?? []).map { "\(entry.type).\($0)" } }
+        XCTAssertEqual(scoped, ["UserProfile.appRole", "BasicUserInfo.appRole"])
+        let kept = table.fields.filter { Self.isExempt($0, table.exemptTypes) }.map(\.field)
+        XCTAssertEqual(kept.sorted(), ["app GET me#appRole", "app GET users/:userId/basic#appRole", "app PATCH me#appRole"])
+        // The access result reads a missing or null appRole as nil, so it is held to the rule.
+        let access = try XCTUnwrap(table.fixtures.first { $0.swift == "DocumentAccessResult" })
+        XCTAssertEqual(Self.splitNames(table, access, status: "200").removed, ["appRole"])
+    }
+
+    func testAnExemptionCoversItsOwnPropertyOnly() throws {
+        let fixture = Fixture(name: "me", operation: "app GET me", swift: "UserProfile")
+        let decode = try XCTUnwrap(Self.decodes["UserProfile"])
+        let body = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"userId":"u1","email":"a@b.c","appRole":"member","appId":"app"}"#.utf8))
+        func field(_ name: String, _ reads: [String]) -> Field {
+            Field(field: "app GET me#\(name)", status: "200", swift: Reader(reads: reads))
+        }
+        func problems(_ fields: [Field], _ exempt: [Exempt]) -> [String] {
+            Self.decodeProblems(Table(fields: fields, fixtures: [fixture], exemptTypes: exempt), fixture, status: "200", body: body, decode: decode)
+        }
+        let appRole = field("appRole", ["UserProfile.appRole"])
+        let email = field("email", ["UserProfile.email"])
+        let exempt = [Exempt(type: "UserProfile", properties: ["appRole"])]
+        let appRoleFails = [#"me does not decode without ["appRole"]"#, #"me does not decode with ["appRole"] null"#]
+
+        XCTAssertEqual(problems([appRole], exempt), [])
+        // Without the exemption, or with one of the whole type, the required field still fails.
+        XCTAssertEqual(problems([appRole], []), appRoleFails)
+        XCTAssertEqual(problems([appRole], [Exempt(type: "UserProfile", properties: nil)]), appRoleFails)
+        XCTAssertEqual(problems([appRole], [Exempt(type: "BasicUserInfo", properties: ["appRole"])]), appRoleFails)
+        // Another required deprecated field of the same type still fails.
+        XCTAssertEqual(problems([appRole, email], exempt), [#"me does not decode without ["email"]"#, #"me does not decode with ["email"] null"#])
+        // A field an unexempt property reads too is removed.
+        XCTAssertEqual(problems([field("appRole", ["UserProfile.appRole", "Other.appRole"])], exempt), appRoleFails)
     }
 
     /// E5: each arm of the add result picks its case without the fields.
@@ -258,23 +355,6 @@ final class DeprecatedResponseFields7061HermeticTests: XCTestCase {
         XCTAssertEqual(pending.role, .viewer)
         XCTAssertEqual(try stripped("collections.addGroupMember", as: CollectionGroupMemberAdd.self).role, .viewer)
         XCTAssertEqual(try stripped("collections.addGroupMember.again", as: CollectionGroupMemberAdd.self).status, "already_member")
-    }
-
-    // MARK: - E3: a field sent as null reads as the field absent
-
-    func testEachFixtureWithItsDeprecatedFieldsNullReadsAsWithThemAbsent() throws {
-        let table = try Self.table()
-        for fixture in table.fixtures {
-            guard let type = fixture.swift, let decode = Self.decodes[type] else { continue }
-            let (status, body) = try Self.recorded(fixture.name)
-            let names = Self.fieldNames(table, fixture, status: status)
-            let (absent, _) = Self.replacing(names, in: body, with: nil)
-            let (null, nulled) = Self.replacing(names, in: body, with: .null)
-            XCTAssertGreaterThan(nulled, 0, fixture.name)
-            let withoutFields = try decode(JSONEncoder().encode(absent))
-            let withNulls = try decode(JSONEncoder().encode(null))
-            XCTAssertTrue(withNulls.equals(withoutFields.value), "\(fixture.name): a null deprecated field reads differently from an absent one")
-        }
     }
 
     // MARK: - Behavior 11: the calls return their models from the stripped answers

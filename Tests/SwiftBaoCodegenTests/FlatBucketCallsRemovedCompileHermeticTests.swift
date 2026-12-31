@@ -9,9 +9,9 @@ import XCTest
 ///   `getMetadata`, `download`, either `delete(bucketIdOrKey:…)` or
 ///   `getSignedUrl`, and a use of `BlobSignedUrlResult`, each fail on their
 ///   own line, and no other line does.
-/// - 13: bucket administration, `BlobBucketsAPI(transport:)`, `blobs(_:)`
-///   with its object's calls, `uploadSigned(url:data:)` and the result types
-///   the object and administration answer typecheck with no diagnostic.
+/// - 13: `BlobBucketsAPI(transport:)`, `blobs(_:)` with its object's calls, `uploadSigned(url:data:)` and the
+///   result types they answer typecheck with no diagnostic. The five
+///   deprecated bucket calls are `BucketAdminCallsDeprecatedCompileHermeticTests`' (#7704).
 final class FlatBucketCallsRemovedCompileHermeticTests: XCTestCase {
 
     private var directories: [URL] = []
@@ -60,17 +60,6 @@ final class FlatBucketCallsRemovedCompileHermeticTests: XCTestCase {
     private static let accepted = """
         import Foundation
         import JsBaoClient
-
-        func administration(_ api: BlobBucketsAPI) async throws {
-            let created: BlobBucketInfo = try await api.createBucket(
-                params: CreateBlobBucketParams(bucketKey: "avatars", name: "Avatars", ttlTier: .permanent, preset: .authenticated)
-            )
-            let all: [BlobBucketInfo] = try await api.listBuckets()
-            let one: BlobBucketInfo = try await api.getBucket(bucketIdOrKey: created.bucketId)
-            let updated: BlobBucketInfo = try await api.updateBucket(bucketIdOrKey: one.bucketId, params: UpdateBlobBucketParams(name: "A"))
-            let removed: BlobDeletedResult = try await api.deleteBucket(bucketIdOrKey: updated.bucketId)
-            _ = (all, removed.deleted)
-        }
 
         func object(_ api: BlobBucketsAPI, png: Data) async throws {
             let blobs: BucketBlobContext = api.blobs("avatars")

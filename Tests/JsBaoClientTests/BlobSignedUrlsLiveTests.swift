@@ -30,9 +30,9 @@ final class BlobSignedUrlsLiveTests: XCTestCase {
     private static let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")!
     private static let html = Data("<html><script>alert(1)</script></html>".utf8)
 
-    /// A bucket the console creates: no app user manages buckets (#6968).
+    /// A bucket made through the admin API: no app user manages buckets (#6968).
     private func bucket(_ preset: BlobBucketPreset) async throws -> BlobBucketInfo {
-        try await live.console().blobBuckets.createBucket(params: CreateBlobBucketParams(
+        try await ctx.createBlobBucket(appId: live.app.appId, params: CreateBlobBucketParams(
             bucketKey: "swift6250-\(ULID.generate().lowercased())", name: "Swift 6250", ttlTier: .permanent, preset: preset
         ))
     }

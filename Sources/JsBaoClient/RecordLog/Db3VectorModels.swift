@@ -148,9 +148,10 @@ final class Db3VectorModels: @unchecked Sendable {
         guard current(ticket) else { return }
         for want in wants {
             let key = Self.key(documentId, want.name)
-            enum Step { case skip, busy, start }
-            let (step, cancelled) = lock.withLock { () -> (Step, [any RecordLogIndexTimer]) in
+            let (token, cancelled) = lock.withLock { () -> (UUID?, [any RecordLogIndexTimer]) in
                 var cancelled: [any RecordLogIndexTimer] = []
+                // Unbound, signed out or destroyed since: the index's job, waits and kept bytes are another binding's.
+                guard holds(ticket) else { return (nil, cancelled) }
                 // The room lists a model now: bytes kept for an upload are not wanted.
                 if want.want == .fetch { retained[key] = nil }
                 // A wait on another device's claim, or a retry, is for the want it was armed for: a new want ends it.
@@ -162,14 +163,14 @@ final class Db3VectorModels: @unchecked Sendable {
                 if jobs[key] != nil {
                     // What the store wants may have moved past what the job does: asked again once it ends.
                     heardWhileBusy.insert(documentId)
-                    return (.busy, cancelled)
+                    return (nil, cancelled)
                 }
-                if waits[key] != nil || retries[key]?.timer != nil { return (.skip, cancelled) }
-                return (.start, cancelled)
+                if waits[key] != nil || retries[key]?.timer != nil { return (nil, cancelled) }
+                return (claim(key), cancelled)
             }
             for timer in cancelled { timer.cancel() }
-            guard step == .start else { continue }
-            track(key, ticket) {
+            guard let token else { continue }
+            track(key, ticket, token) {
                 switch want.want {
                 case .fetch: await self.fetch(ticket, want)
                 case .train where localOnly: await self.trainLocal(ticket, want)
@@ -178,22 +179,36 @@ final class Db3VectorModels: @unchecked Sendable {
             }
         }
         // Kept bytes are uploaded again whatever the store wants: it wants nothing of an index while its training is marked.
-        let kept = lock.withLock { retained.filter { $0.key.hasPrefix("\(documentId)\u{0}") && jobs[$0.key] == nil && retries[$0.key]?.timer == nil } }
-        for (key, bytes) in kept {
-            let name = String(key.dropFirst(documentId.count + 1))
-            if wants.contains(where: { $0.name == name }) { continue }
-            track(key, ticket) { _ = await self.upload(ticket, name, bytes) }
+        let prefix = Self.key(documentId, "")
+        let wanted = Set(wants.map { Self.key(documentId, $0.name) })
+        let kept = lock.withLock { () -> [(name: String, bytes: Retained, key: String, token: UUID)] in
+            guard holds(ticket) else { return [] }
+            return retained
+                .filter { $0.key.hasPrefix(prefix) && !wanted.contains($0.key) && jobs[$0.key] == nil && retries[$0.key]?.timer == nil }
+                .map { (String($0.key.dropFirst(prefix.count)), $0.value, $0.key, claim($0.key)) }
+        }
+        for (name, bytes, key, token) in kept {
+            track(key, ticket, token) { _ = await self.upload(ticket, name, bytes) }
         }
     }
 
-    /// Run `body` as `key`'s job under `ticket`; once it ends, the loop runs
-    /// again for its db3 when its wants were heard meanwhile and the ticket still holds.
-    private func track(_ key: String, _ ticket: Ticket, _ body: @escaping @Sendable () async -> Void) {
+    /// Record a job of `key`'s as begun, and answer its token. Asked under
+    /// `lock`, in the hold that found none under way: the loop runs in several
+    /// tasks at once, and of those that want a job at the same moment one starts it.
+    private func claim(_ key: String) -> UUID {
         let token = UUID()
+        jobs[key] = token
+        return token
+    }
+
+    /// Run `body` as `key`'s job, claimed as `token`, while `ticket` holds;
+    /// once it ends, the loop runs again for its db3 when its wants were heard
+    /// meanwhile and the ticket still holds.
+    private func track(_ key: String, _ ticket: Ticket, _ token: UUID, _ body: @escaping @Sendable () async -> Void) {
         let documentId = ticket.documentId
-        lock.withLock { jobs[key] = token }
         Task { [weak self] in
-            await body()
+            // Unbound, signed out or destroyed before the job began: it does nothing.
+            if self?.current(ticket) == true { await body() }
             guard let self else { return }
             let mine = self.current(ticket)
             let again = self.lock.withLock { () -> Bool in

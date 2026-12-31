@@ -52,6 +52,7 @@ final class Db3SchemaAccessEntryHermeticTests: XCTestCase {
         XCTAssertNotNil(viaDb3.schema.models["Note"]?["observed"])
     }
 
+    @available(*, deprecated)
     func testValidateAccessAsksTheDb3RouteWithTheSameBodies() async throws {
         let transport = RecordingTransport(json: Self.accessAnswer)
         let (_, db3, documents) = try await apis(transport)

@@ -23,11 +23,14 @@ final class RecordLogViewFixture {
         self.directory = directory
     }
 
-    /// A fresh provider on its own file. Remove it with ``remove()``.
-    static func make(_ label: String = "view") async throws -> RecordLogViewFixture {
+    /// A fresh provider on its own file, built by `make` for the file's path. Remove it with ``remove()``.
+    static func make(
+        _ label: String = "view",
+        provider make: (String) throws -> SQLiteStorageProvider = { SQLiteStorageProvider(path: $0) }
+    ) async throws -> RecordLogViewFixture {
         let directory = NSTemporaryDirectory() + "/record-log-\(label)-\(UUID().uuidString)"
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
-        let provider = SQLiteStorageProvider(path: directory + "/store.sqlite")
+        let provider = try make(directory + "/store.sqlite")
         try await provider.initialize(namespace: "test")
         return RecordLogViewFixture(provider: provider, directory: directory)
     }

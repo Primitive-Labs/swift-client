@@ -29,7 +29,15 @@ public struct UserProfile: Decodable, Sendable, Equatable {
     /// omits the key when unset (JS types it `string` but never enforces it).
     public let name: String?
     public let avatarUrl: String?
-    public let appRole: String
+    // DEPRECATED(#7034): held under another name so the decoder and the inits read no deprecated member.
+    let appRoleSent: String
+    /// The user's app role, always `"member"`.
+    /// - Serves: GET /app/{appId}/api/me#appRole
+    /// - Serves: PATCH /app/{appId}/api/me#appRole
+    @available(*, deprecated, message: "Always \"member\": app users have no app roles. Removed by #7034.")
+    public var appRole: String {
+        appRoleSent
+    }
     public let appId: String
     /// The user's own properties, as the app's `user-properties.toml` lets a
     /// client read its own row: every field whose `client` is not `none`,
@@ -38,7 +46,9 @@ public struct UserProfile: Decodable, Sendable, Equatable {
     public let properties: [String: JSONValue]
 
     private enum CodingKeys: String, CodingKey {
-        case userId, email, name, avatarUrl, appRole, appId, properties
+        case userId, email, name, avatarUrl
+        case appRoleSent = "appRole"
+        case appId, properties
     }
 
     public init(from decoder: Decoder) throws {
@@ -47,7 +57,7 @@ public struct UserProfile: Decodable, Sendable, Equatable {
         email = try c.decode(String.self, forKey: .email)
         name = try c.decodeIfPresent(String.self, forKey: .name)
         avatarUrl = try c.decodeIfPresent(String.self, forKey: .avatarUrl)
-        appRole = try c.decode(String.self, forKey: .appRole)
+        appRoleSent = try c.decode(String.self, forKey: .appRoleSent)
         appId = try c.decode(String.self, forKey: .appId)
         properties = try c.decodeIfPresent([String: JSONValue].self, forKey: .properties) ?? [:]
     }

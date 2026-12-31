@@ -111,7 +111,7 @@ An app on an image library sends the object's `downloadRequest(blobId:)` (`clien
 
 ## Blobs
 
-`client.db3.blobs(db3Id)` holds a database's files and `client.blobBuckets.blobs(bucket)` a bucket's, with the same methods: `upload`, `list`, `get`, `read`, `prefetch`, `delete`, `deleteBatch`, `getSignedUrls`, `downloadUrl`, `downloadRequest` and the upload queue (`uploadsAsync`, pause and resume). Bucket administration (`createBucket`, `updateBucket`, …) stays on `client.blobBuckets`.
+`client.db3.blobs(db3Id)` holds a database's files and `client.blobBuckets.blobs(bucket)` a bucket's, with the same methods: `upload`, `list`, `get`, `read`, `prefetch`, `delete`, `deleteBatch`, `getSignedUrls`, `downloadUrl`, `downloadRequest` and the upload queue (`uploadsAsync`, pause and resume). Create or change a bucket in config with `primitive config push` (to delete one, remove its TOML file and run `primitive config push --prune`) and read its settings with `primitive blob-buckets get`, or do either from a server function with `ctx.api.blobBuckets`; no app user's session can.
 
 ```swift
 let avatars = client.blobBuckets.blobs("avatars")

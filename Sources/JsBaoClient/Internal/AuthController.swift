@@ -911,6 +911,23 @@ public final class AuthController: @unchecked Sendable {
         }
     }
 
+    /// Read who the last-user slot names, on the persistence chain: after
+    /// every write of the slot queued before, ahead of every later one.
+    ///
+    /// - Precondition: `lock` is held.
+    private func readLastMemberLocked() -> Task<String?, Never> {
+        let previousWrite = pendingPersistTask
+        let store = offlineStore
+        let appId = appId
+        let namespace = persistConfig.storageKeyPrefix ?? "default"
+        let read = Task { () -> String? in
+            await previousWrite?.value
+            return await store.loadLastUser(appId: appId, namespace: namespace).userId
+        }
+        pendingPersistTask = Task { _ = await read.value }
+        return read
+    }
+
     /// The active record a token's claims make.
     static func activeRecord(from payload: [String: Any], at date: Date = Date()) -> LastUserRecord {
         let user = payload["user"] as? [String: Any]
@@ -2108,6 +2125,16 @@ public final class AuthController: @unchecked Sendable {
         // first statement of `JsBaoClient.logout()`, before any teardown.
         // Every Swift logout path funnels through this method, so emitting
         // here covers `client.logout(...)` and `client.auth.logout(...)`.
+        //
+        // Who signs out is fixed before that: a sign-in from the event's
+        // handler, or landing while the logout runs, changes the known user,
+        // never whose data this logout's wipe deletes (#7212). With nobody
+        // signed in since the launch, a wipe is for whoever the device's
+        // last-user slot names, read ahead of any later write of the slot.
+        let (known, lastMember) = lock.withLock { () -> (String?, Task<String?, Never>?) in
+            if let known = knownUserIdLocked() ?? lastSignedInUserId { return (known, nil) }
+            return (nil, options.wipeLocal ? readLastMemberLocked() : nil)
+        }
         emitter?.emit(AuthLogoutEvent())
 
         // Block any in-flight refresh/restore from re-authenticating after
@@ -2126,21 +2153,19 @@ public final class AuthController: @unchecked Sendable {
         // The last-user slot's ended marker is queued in the same critical
         // section: from now on no launch resumes this user offline, and no
         // grant is unlocked by itself, until somebody signs in again.
-        //
-        // The user signing out is fixed here too, before the logout first
-        // suspends: a sign-in landing while the logout runs changes the
-        // known user, never whose store this logout's wipe deletes (#7212).
-        let signingOutUser = lock.withLock { () -> String? in
+        lock.withLock {
             blockNonInteractiveAuth = true
             heldTokenIsExplicitSignIn = false
             authGeneration &+= 1
             signOutGeneration &+= 1
             scheduleSignedOutRecordLocked(.write)
-            let known = knownUserIdLocked()
-            scheduleLastUserLocked(.endedMarker(userId: known, cause: "logout"))
-            return known ?? lastSignedInUserId
+            scheduleLastUserLocked(.endedMarker(userId: knownUserIdLocked(), cause: "logout"))
         }
         await awaitPendingPersistence()
+        let signingOutUser = if let known { known } else { await lastMember?.value }
+        if options.wipeLocal, signingOutUser == nil {
+            logger.warn("[logout] nobody is known to have been signed in on this device: the wipe deletes no user's data")
+        }
 
         // The signed-out user's analytics go out (or into their own row) while
         // their token and socket are still up (#6597).
@@ -2166,8 +2191,8 @@ public final class AuthController: @unchecked Sendable {
         )
 
         if options.revokeOffline {
-            // revokeOfflineGrant clears the stored grant (and the in-memory
-            // identity) and, when wipeLocal is set, evicts local data.
+            // Clears the stored grant and the in-memory identity. The
+            // cleanup below does the wipe.
             try? await revokeOfflineGrant(options: RevokeOfflineGrantOptions(wipeLocal: options.wipeLocal))
         } else if keychainHelper.exists(key: Self.removeAtSignOutKey) {
             // Enabled with `retention.preserveOnSignOut: false`.
@@ -2230,7 +2255,8 @@ public final class AuthController: @unchecked Sendable {
     /// purge the local stores. Wired by `JsBaoClient` the same way
     /// `onLogoutDisconnect` is; `nil` when the controller is used standalone.
     /// Called with the logout's options and the user it signs out, fixed when
-    /// the logout began (`nil` when no user was ever signed in here).
+    /// the logout began: with nobody signed in, the last user signed in here
+    /// (`nil` when none is known).
     var onLogoutCleanup: (@Sendable (LogoutOptions, String?) async -> Void)?
 
     // MARK: - Network Mode
@@ -2994,7 +3020,7 @@ public final class AuthController: @unchecked Sendable {
                 if preserveOnSignOut == false {
                     try _keychain.save(key: Self.removeAtSignOutKey, data: Data([1]), requireBiometric: false)
                 }
-                try _keychain.save(key: "grant", data: data, requireBiometric: method == "largeBlob")
+                try _keychain.save(key: "grant", data: data, requireBiometric: method == "largeBlob", owner: claims.userId)
                 if preserveOnSignOut != false { try? _keychain.delete(key: Self.removeAtSignOutKey) }
                 return .grant(StoredGrantSummary(record))
             }
@@ -3363,13 +3389,90 @@ public final class AuthController: @unchecked Sendable {
         return grant.isPinWrapped ? .pinOrUnknown : .none
     }
 
+    /// Whose grant is stored, or `nil` when none is. Only the Keychain item
+    /// says, never the offline store's copy: clients of the app may keep
+    /// different stores, so a copy may be of a grant replaced since. Shows no
+    /// prompt. Throws when the item does not say: it cannot be read, does not
+    /// decode or names nobody, or it is a biometric one an earlier build
+    /// stored without its owner beside it.
+    private func storedGrantOwner() throws -> String? {
+        guard keychainHelper.exists(key: "grant") else { return nil }
+        if let owner = try? keychainHelper.owner(key: "grant"), !owner.isEmpty { return owner }
+        if case .grant(let known) = grantCoordinator.known, !known.userId.isEmpty { return known.userId }
+        guard let data = try keychainHelper.loadWithoutPrompt(key: "grant") else { return nil }
+        guard let grant = try? JSONDecoder().decode(OfflineGrant.self, from: data), !grant.userId.isEmpty else {
+            throw JsBaoError(code: .unavailable, message: "The stored offline grant does not say whose it is; nothing was removed")
+        }
+        return grant.userId
+    }
+
     /// Revoke the offline grant, removing it from the Keychain.
     public func revokeOfflineGrant(options: RevokeOfflineGrantOptions = RevokeOfflineGrantOptions()) async throws {
+        _ = try await removeStoredGrant(options: options, ofRevision: nil)
+    }
+
+    /// What a wiping `revokeOfflineGrant` is about, taken as it is called:
+    /// the user signed in then, if any, and the grant stored then.
+    struct WipeTarget: Sendable {
+        fileprivate(set) var user: String?
+        fileprivate let revision: UInt64
+    }
+
+    func wipeTarget() -> WipeTarget {
+        WipeTarget(user: getUserId().flatMap { $0.isEmpty ? nil : $0 }, revision: grantCoordinator.revision)
+    }
+
+    /// `target` once the launch it was taken in is done: the session the
+    /// launch restored is the one it was taken in. A sign-in made meanwhile
+    /// is not.
+    func afterLaunch(_ target: WipeTarget) -> WipeTarget {
+        guard target.user == nil else { return target }
+        let restored = lock.withLock { () -> String? in
+            let resumed = currentToken == nil && offlineIdentity?.method == "lastUser"
+            return resumed || (currentToken != nil && !heldTokenIsExplicitSignIn) ? knownUserIdLocked() : nil
+        }
+        var target = target
+        target.user = restored.flatMap { $0.isEmpty ? nil : $0 }
+        return target
+    }
+
+    /// `revokeOfflineGrant` for `target`, answering whose local data a wipe
+    /// is then to delete: its user's, else those of the removed grant's
+    /// owner; `nil` when it has neither. Throws with nothing removed when
+    /// whose grant is stored is not known, or when it is another user's,
+    /// stored since `target` was taken.
+    func revokeOfflineGrantForWipe(_ target: WipeTarget, options: RevokeOfflineGrantOptions) async throws -> String? {
+        let replaced = JsBaoError(
+            code: .unavailable, message: "Another offline grant was stored while this one was being revoked; nothing was removed"
+        )
+        var (user, revision) = (target.user, target.revision)
+        if user == nil {
+            let owner = try storedGrantOwner()
+            if grantCoordinator.revision == revision {
+                user = owner
+            } else if owner != nil {
+                throw replaced
+            }
+        }
+        while !(try await removeStoredGrant(options: options, ofRevision: revision)) {
+            // The grant changed meanwhile: revoked by another call, or a
+            // renewal of the same user's, which goes too.
+            revision = grantCoordinator.revision
+            guard let user, let owner = try storedGrantOwner() else { return user }
+            guard owner == user else { throw replaced }
+        }
+        return user
+    }
+
+    /// Remove the stored grant; with `ofRevision`, only while it is still the
+    /// one of that revision. Answers whether it was.
+    private func removeStoredGrant(options: RevokeOfflineGrantOptions, ofRevision expected: UInt64?) async throws -> Bool {
         let userId = getUserId() ?? ""
         // The grant and its copy go in one turn, as they are stored in one.
-        try await grantCoordinator.exclusively {
-            try lock.withLock {
-                try grantCoordinator.withRevision { _ in
+        let removed = try await grantCoordinator.exclusively { () -> Bool in
+            let removed = try lock.withLock { () -> Bool in
+                let removed = try grantCoordinator.withRevision { revision in
+                    if let expected, expected != revision { return nil }
                     try _keychain.delete(key: "grant")
                     try? _keychain.delete(key: Self.removeAtSignOutKey)
                     // An unlock or a renewal, by any client of the app, that
@@ -3377,14 +3480,20 @@ public final class AuthController: @unchecked Sendable {
                     // after this.
                     return .nothingUsable
                 }
+                guard removed else { return false }
                 let before = knownUserIdLocked()
                 offlineIdentity = nil
                 if knownUserIdLocked() != before { identityEpoch &+= 1 }
+                return true
             }
+            guard removed else { return false }
             try? await offlineStore.deleteGrant(appId: appId, userId: userId, key: "grant")
+            return true
         }
+        guard removed else { return false }
 
         emitter?.emit(OfflineAuthRevokedEvent(wipeLocal: options.wipeLocal))
+        return true
     }
 
     /// Get the stored offline identity (available after unlockOffline succeeds).

@@ -33,6 +33,7 @@ final class DocumentAccessSubjectHermeticTests: XCTestCase {
 
     /// The subject travels as the body of the same route, and the two
     /// additive fields come back decoded.
+    @available(*, deprecated)
     func testNamedSubjectSendsUserIdAndDecodesTheAddedFields() async throws {
         let transport = RecordingTransport(json: Self.subjectAnswer)
         let api = makeAPI(transport)
@@ -54,6 +55,7 @@ final class DocumentAccessSubjectHermeticTests: XCTestCase {
 
     /// Naming nobody keeps the call exactly as it was: no body at all, and an
     /// answer that carries neither added field.
+    @available(*, deprecated)
     func testBodylessCallStaysBodylessAndDecodesWithoutTheAddedFields() async throws {
         let transport = RecordingTransport(json: """
         { "success": true, "hasAccess": false }

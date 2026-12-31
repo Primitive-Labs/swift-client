@@ -485,12 +485,16 @@ final class Db3Lifecycle: @unchecked Sendable {
     /// One removal of a db3 at a time: a second joins the first. A
     /// `localDelete` ends the subscriptions only once the copy is gone, and a
     /// purge another holder refuses throws `.db3Held`.
-    func removeStore(_ db3Id: String, force: Bool, reason: Db3EvictedEvent.Reason, localDelete: Bool = false) async throws {
+    /// A `wipe` removes the copy from its user's storage only, and throws
+    /// `CancellationError` once that user is not the signed-in one.
+    func removeStore(
+        _ db3Id: String, force: Bool, reason: Db3EvictedEvent.Reason, localDelete: Bool = false, wipe: Wipe? = nil
+    ) async throws {
         let (task, started) = lock.withLock { () -> (Task<Void, Error>, Bool) in
             if let running = removals[db3Id] { return (running, false) }
             let task = Task { [weak self] in
                 guard let self else { return }
-                try await self.removeStoreOnce(db3Id, force: force, reason: reason, localDelete: localDelete)
+                try await self.removeStoreOnce(db3Id, force: force, reason: reason, localDelete: localDelete, wipe: wipe)
             }
             removals[db3Id] = task
             return (task, true)
@@ -501,7 +505,9 @@ final class Db3Lifecycle: @unchecked Sendable {
         try await task.value
     }
 
-    private func removeStoreOnce(_ db3Id: String, force: Bool, reason: Db3EvictedEvent.Reason, localDelete: Bool) async throws {
+    private func removeStoreOnce(
+        _ db3Id: String, force: Bool, reason: Db3EvictedEvent.Reason, localDelete: Bool, wipe: Wipe? = nil
+    ) async throws {
         let event = Db3EvictedEvent(id: db3Id, reason: reason)
         let endSubscriptions = { [self] in
             // The eviction ends a door's open of it too.
@@ -527,8 +533,10 @@ final class Db3Lifecycle: @unchecked Sendable {
             }
         }
         let wasBound = deps.isBound(db3Id)
+        if wipe?.ended() == true { throw CancellationError() }
         if wasBound { await deps.unbind(db3Id) }
-        let outcome = await deps.purge(db3Id, force)
+        let outcome = if let wipe { await deps.purgeOf(db3Id, force, wipe.user) } else { await deps.purge(db3Id, force) }
+        if wipe?.ended() == true { throw CancellationError() }
         guard outcome.purged else {
             if wasBound { try? await deps.bind(db3Id) }
             await refreshState(db3Id)
@@ -551,7 +559,8 @@ final class Db3Lifecycle: @unchecked Sendable {
             // Only the db3's deletion clears the device's index policy for it (#5322).
             await deps.clearIndexPolicy(db3Id)
         }
-        await deps.forget(db3Id)
+        if let wipe { await deps.forgetPurged(db3Id, wipe.ended) } else { await deps.forget(db3Id) }
+        if wipe?.ended() == true { throw CancellationError() }
         lock.withLock {
             localOnlyIds.remove(db3Id)
             last[db3Id] = nil
@@ -895,6 +904,45 @@ final class Db3Lifecycle: @unchecked Sendable {
         }
         deps.emit(Db3EvictedEvent(id: db3Id, reason: .explicit))
         await refreshState(db3Id)
+    }
+
+    /// Whose copies a wipe removes, and whether another user is signed in since.
+    struct Wipe: Sendable {
+        let user: String
+        let ended: @Sendable () -> Bool
+    }
+
+    /// Remove every db3 copy stored here for the signed-in user, for a wipe
+    /// in a running session: the ones subscribed to, held open or living only
+    /// on this device too. Subscriptions end as evicted. A copy that cannot
+    /// be removed is logged and left. Answers `false` when it stopped because
+    /// the user changed.
+    func wipeStored(of user: String) async -> Bool {
+        let asked = currentIdentity
+        let wipe = Wipe(user: user) { [weak self] in
+            guard let self else { return true }
+            return self.currentIdentity != asked || self.deps.user() != user
+        }
+        for removal in lock.withLock({ Array(removals.values) }) { _ = try? await removal.value }
+        var listed = Set(deps.pendingCreates()).union(lock.withLock { Array(handles.keys) })
+        do {
+            listed.formUnion(try await deps.storedIds())
+        } catch {
+            deps.logger?.warn("[db3] the wipe could not list the stored db3s:", error.localizedDescription)
+        }
+        for id in listed.sorted() {
+            if wipe.ended() { return false }
+            do {
+                let localOnly = try await deps.storedState(id)?.localOnly == true || isLocalOnly(id)
+                if wipe.ended() { return false }
+                try await removeStore(id, force: true, reason: .explicit, localDelete: localOnly, wipe: wipe)
+            } catch is CancellationError {
+                return false
+            } catch {
+                deps.logger?.warn("[db3] \(id): its copy was not removed by the wipe:", error.localizedDescription)
+            }
+        }
+        return !wipe.ended()
     }
 
     /// `client.evictAllLocal`'s pass over the db3 copies on this device: each

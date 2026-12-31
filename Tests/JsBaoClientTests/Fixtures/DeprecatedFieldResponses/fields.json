@@ -4,7 +4,7 @@
     "fields: `field` is `<table> <METHOD> <pattern>#<dotted name>` and `status` the response it is declared under. `js` and `swift` name the `Type.property` that reads it (`reads`), or a checked reason none does: `no-caller` (docs/spec/operation-ids.json lists no member of that client on the operation) or `not-declared` with the response `type` that has no such property.",
     "`specLabel: \"missing\"` marks an unlabelled field: the JS client tags the property @deprecated but the route schema declares it without `deprecated: true`. Remove the marker when the schema gains the flag.",
     "Every other entry is derived from the route tables, and tests/unit/workflows/deprecated-response-fields-table-7061.test.ts fails until this list matches them. Delete an entry only when its operation is deprecated or soft-deleted; a field that is soft-deleted keeps its entry.",
-    "fixtures: recorded responses (under swift-client/Tests/JsBaoClientTests/Fixtures) of the operations a client reads, with the JS and Swift type each is read as. exemptTypes: JS interfaces that keep a required @deprecated property, with the reason."
+    "fixtures: recorded responses (under swift-client/Tests/JsBaoClientTests/Fixtures) of the operations a client reads, with the JS and Swift type each is read as. exemptTypes: JS interfaces that keep a required @deprecated property, with the reason. With `properties`, only those properties are exempt, in JS and in the Swift type of the same name: each may stay required, and its field stays in the body when the deprecated fields are removed."
   ],
   "fields": [
     {
@@ -500,6 +500,112 @@
       }
     },
     {
+      "field": "app GET me#appRole",
+      "status": "200",
+      "js": {
+        "reads": [
+          "UserProfile.appRole"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "UserProfile.appRole"
+        ]
+      }
+    },
+    {
+      "field": "app PATCH me#appRole",
+      "status": "200",
+      "js": {
+        "reads": [
+          "UserProfile.appRole"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "UserProfile.appRole"
+        ]
+      }
+    },
+    {
+      "field": "app GET users/:userId/basic#appRole",
+      "status": "200",
+      "js": {
+        "reads": [
+          "BasicUserInfo.appRole"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "BasicUserInfo.appRole"
+        ]
+      }
+    },
+    {
+      "field": "app POST db3/:db3Id/validate-access#appRole",
+      "status": "200",
+      "js": {
+        "reads": [
+          "Db3AccessResult.appRole"
+        ]
+      },
+      "swift": {
+        "reads": [
+          "DocumentAccessResult.appRole"
+        ]
+      }
+    },
+    {
+      "field": "app GET users#items[].role",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "app GET users/:userId#role",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "app PATCH users/:userId/properties#role",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "app POST users/get-by#user.role",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
+      "field": "app POST users/query#items[].role",
+      "status": "200",
+      "js": {
+        "none": "no-caller"
+      },
+      "swift": {
+        "none": "no-caller"
+      }
+    },
+    {
       "field": "admin GET apps/:appId/settings#protected",
       "status": "200",
       "js": {
@@ -634,6 +740,30 @@
       "operation": "app PATCH groups/:groupId",
       "js": "GroupInfo",
       "swift": "GroupInfo"
+    },
+    {
+      "name": "DeprecatedFieldResponses/me.get",
+      "operation": "app GET me",
+      "js": "UserProfile",
+      "swift": "UserProfile"
+    },
+    {
+      "name": "DeprecatedFieldResponses/me.update",
+      "operation": "app PATCH me",
+      "js": "UserProfile",
+      "swift": "UserProfile"
+    },
+    {
+      "name": "DeprecatedFieldResponses/users.getBasic",
+      "operation": "app GET users/:userId/basic",
+      "js": "BasicUserInfo",
+      "swift": "BasicUserInfo"
+    },
+    {
+      "name": "DeprecatedFieldResponses/db3.validateAccess",
+      "operation": "app POST db3/:db3Id/validate-access",
+      "js": "Db3AccessResult",
+      "swift": "DocumentAccessResult"
     }
   ],
   "exemptTypes": [
@@ -644,6 +774,20 @@
     {
       "type": "CollectionMemberInfo",
       "reason": "Returned only by the deprecated getAccess operation, which is withheld whole with its family; the field label never withholds a field from it."
+    },
+    {
+      "type": "UserProfile",
+      "properties": [
+        "appRole"
+      ],
+      "reason": "Making appRole optional would break source that reads it, and an installed Swift or Kotlin build requires the field to decode. It stays required until the batch removal of the deprecated API takes the field and the property together (#7868)."
+    },
+    {
+      "type": "BasicUserInfo",
+      "properties": [
+        "appRole"
+      ],
+      "reason": "Making appRole optional would break source that reads it, and an installed Swift or Kotlin build requires the field to decode. It stays required until the batch removal of the deprecated API takes the field and the property together (#7868)."
     }
   ]
 }

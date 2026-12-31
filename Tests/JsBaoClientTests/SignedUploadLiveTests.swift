@@ -75,7 +75,7 @@ final class SignedUploadLiveTests: XCTestCase {
     }
 
     private func bucket() async throws -> String {
-        try await live.console().blobBuckets.createBucket(params: CreateBlobBucketParams(
+        try await ctx.createBlobBucket(appId: live.app.appId, params: CreateBlobBucketParams(
             bucketKey: "swift6252-\(ULID.generate().lowercased())", name: "Swift 6252", ttlTier: .permanent, preset: .authenticated
         )).bucketId
     }

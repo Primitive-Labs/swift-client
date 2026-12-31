@@ -1,0 +1,20 @@
+{
+  "name": "me.get",
+  "removal": "#7034",
+  "recordedFrom": "local dev",
+  "method": "GET",
+  "path": "/app/<appId>/api/me",
+  "caller": "member",
+  "request": null,
+  "status": 200,
+  "body": {
+    "userId": "<ulid>",
+    "email": "<email>",
+    "name": "<name>",
+    "avatarUrl": "https://example.com/avatar.png",
+    "appRole": "member",
+    "appId": "<appId>",
+    "rootDocId": null,
+    "properties": {}
+  }
+}

@@ -3401,8 +3401,50 @@ public final class DocumentManager: @unchecked Sendable {
     /// after `keeping` was decided keeps its session. Nothing is removed when
     /// `sessionEnded` answers true, asked in the critical section that takes
     /// the rows; the stored rows removed are those of the user it held for.
-    func evictAllLocalData(keeping: Set<String>, keepingOpenDb3s: Bool, sessionEnded: () -> Bool = { false }) async {
-        let claim = lock.withLock { () -> (keep: Set<String>, owner: String)? in
+    /// With `user`, nothing is removed either while what is held here is
+    /// another user's. Answers whether it removed anything.
+    @discardableResult
+    func evictAllLocalData(
+        keeping: Set<String>, keepingOpenDb3s: Bool, of user: String? = nil, sessionEnded: () -> Bool = { false }
+    ) async -> Bool {
+        let claimed = forgetLocalData(keeping: keeping, keepingOpenDb3s: keepingOpenDb3s) {
+            sessionEnded() || (user != nil && userId != user)
+        }
+        guard let claim = claimed else { return false }
+
+        // Purge the on-disk stores at the store level — this user's metadata
+        // store (with the pre-#4829 unscoped `meta` store) AND this user's rows
+        // in the app-wide Yjs CRDT store (`yjs_docs`). A per-document delete
+        // driven by `metadataIndex` (the previous approach) evicted nothing
+        // when nothing was loaded — the index is empty in the
+        // `persistJwtInStorage == false` path — and never touched `yjs_docs`
+        // at all, so a reused document ID reopened later could still hydrate a
+        // prior account's CRDT content (issue #1780). The store-level clear
+        // truncates them regardless of what is in memory. Fast no-op on empty
+        // tables.
+        try? await offlineStore?.clearAllDocumentData(appId: appId, userId: claim.owner, keeping: claim.keep)
+        return true
+    }
+
+    /// Delete everything `user` stored here, for a wipe, whoever is signed in
+    /// by now. What this session holds in memory goes too, unless it is
+    /// another user's; with `nil` (nobody known) nothing stored is deleted.
+    func wipeLocalData(of user: String?) async {
+        _ = forgetLocalData(keeping: [], keepingOpenDb3s: false) { !userId.isEmpty && userId != user }
+        guard let user else { return }
+        do {
+            try await offlineStore?.clearAllDocumentData(appId: appId, userId: user)
+        } catch {
+            logger.warn("[wipe] the user's stored documents were not all removed:", error.localizedDescription)
+        }
+    }
+
+    /// Drop what `evictAllLocalData` removes from memory. Answers what was
+    /// kept and whose documents they are, or `nil` when nothing was dropped.
+    private func forgetLocalData(
+        keeping: Set<String>, keepingOpenDb3s: Bool, sessionEnded: () -> Bool
+    ) -> (keep: Set<String>, owner: String)? {
+        lock.withLock {
             if sessionEnded() { return nil }
             var keep = keeping
             if keepingOpenDb3s {
@@ -3455,19 +3497,6 @@ public final class DocumentManager: @unchecked Sendable {
             }
             return (keep, userId)
         }
-        guard let claim else { return }
-
-        // Purge the on-disk stores at the store level — this user's metadata
-        // store (with the pre-#4829 unscoped `meta` store) AND this user's rows
-        // in the app-wide Yjs CRDT store (`yjs_docs`). A per-document delete
-        // driven by `metadataIndex` (the previous approach) evicted nothing
-        // when nothing was loaded — the index is empty in the
-        // `persistJwtInStorage == false` path — and never touched `yjs_docs`
-        // at all, so a reused document ID reopened later could still hydrate a
-        // prior account's CRDT content (issue #1780). The store-level clear
-        // truncates them regardless of what is in memory. Fast no-op on empty
-        // tables.
-        try? await offlineStore?.clearAllDocumentData(appId: appId, userId: claim.owner, keeping: claim.keep)
     }
 
     // MARK: - Retention Policy
